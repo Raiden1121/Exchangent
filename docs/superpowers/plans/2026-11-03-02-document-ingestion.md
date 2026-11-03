@@ -8,7 +8,7 @@
 
 **Tech Stack:** FastAPI multipart uploads, pypdf for local PDF validation/link annotations, Azure Document Intelligence `prebuilt-layout`, Pydantic, SQLite, pytest.
 
-**Spec:** `docs/superpowers/specs/2026-11-03-exchange-advisor-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-03-exchange-advisor-design.md`; Azure/NLP feature map: `docs/azure-nlp-map.md`.
 
 ## Global Constraints
 
@@ -54,11 +54,11 @@
 
 **Files:** Extend `backend/src/exangent/domain/models.py`, `backend/src/exangent/services/document_ingestion.py`, `backend/src/exangent/adapters/store.py`; implement review route in `backend/src/exangent/api/routes/documents.py`.
 
-**Interfaces:** `draft_rules(raw_text, evidence) -> list[Requirement]` may propose only typed rules supported by the evaluator. Unsupported or ambiguous clauses become `field="unparsed"` with the exact quoted text. `PUT /api/sessions/{id}/documents/{doc_id}/review` accepts corrected candidate rows plus notice-wide home rules; only confirmed rows become eligible for research.
+**Interfaces:** `draft_rules(raw_text, evidence) -> list[Requirement]` uses schema-constrained information extraction to propose only typed rules supported by the evaluator. Unsupported or ambiguous clauses become `field="unparsed"` with the exact quoted text. This PDF-rule extraction is separate from the applicant's free-text preference extraction in plan 03. `PUT /api/sessions/{id}/documents/{doc_id}/review` accepts corrected candidate rows plus notice-wide home rules; only confirmed rows become eligible for research.
 
 - [ ] Write tests that `B2 English or B2 French`, faculty restrictions, and notice-wide grade rules retain source and unresolved alternatives; test review edits, deletions, and session isolation.
 - [ ] Run tests and confirm failure for absent review behavior.
-- [ ] Implement LLM-assisted drafts behind an adapter and a deterministic validation pass; never accept an uncited rule from the model. Save reviewed rows and invalidate derived results after an edit.
+- [ ] Implement schema-constrained LLM drafts behind an adapter and a deterministic validation pass; never accept an uncited rule, hallucinated school, or preference text as a qualification rule. Save reviewed rows and invalidate derived results after an edit.
 - [ ] Rerun targeted and full backend tests. Confirm reviewed data can be listed by the frontend.
 
 **Completion evidence:** Upload, parsing, manual correction, and review status work against fixed fixtures. Real NCU Azure extraction is a separate acceptance item in plan 05.

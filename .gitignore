@@ -1,0 +1,11 @@
+.DS_Store
+.env
+backend/.venv/
+backend/.pytest_cache/
+backend/**/__pycache__/
+backend/.coverage
+backend/src/*.egg-info/
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+.local/

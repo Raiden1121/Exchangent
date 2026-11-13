@@ -1,6 +1,6 @@
 # Superpowers 計畫索引
 
-目前已建立規格與五份分階段實作計畫，**尚未執行完任何一份 plan**。計畫中的勾選框維持未勾選；少量既有程式僅是骨架。
+已完成 Plan 01 的 Task 1–3，以及 Plan 02 的 Task 1。PDF 上傳 API 目前只做本機驗證與保存，回傳待分析狀態；尚未呼叫 Azure Document Intelligence。Plan 02 的 Task 2–3 與 Plans 03–05 尚未執行。
 
 1. [設計規格](specs/2026-11-03-exchange-advisor-design.md)：固定申請事實、自由文字偏好、使用流程、API 契約與三態資格規則。
 2. [Azure／NLP 技術對照](../azure-nlp-map.md)：每項服務的輸入輸出、課程對應、偏好文字處理與技術限制。

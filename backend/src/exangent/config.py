@@ -5,6 +5,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[3]
 
+AZURE_SETTING_FIELDS = {
+    "AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT": "azure_document_intelligence_endpoint",
+    "AZURE_DOCUMENT_INTELLIGENCE_KEY": "azure_document_intelligence_key",
+    "AZURE_LANGUAGE_ENDPOINT": "azure_language_endpoint",
+    "AZURE_LANGUAGE_KEY": "azure_language_key",
+    "AZURE_OPENAI_ENDPOINT": "azure_openai_endpoint",
+    "AZURE_OPENAI_KEY": "azure_openai_key",
+    "AZURE_CHAT_DEPLOYMENT": "azure_chat_deployment",
+    "AZURE_EMBEDDING_DEPLOYMENT": "azure_embedding_deployment",
+    "AZURE_FOUNDRY_PROJECT_ENDPOINT": "azure_foundry_project_endpoint",
+}
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT / ".env", extra="ignore")
@@ -21,18 +33,11 @@ class Settings(BaseSettings):
     azure_foundry_project_endpoint: str = ""
 
     def missing_azure_settings(self) -> list[str]:
-        names = (
-            "AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT",
-            "AZURE_DOCUMENT_INTELLIGENCE_KEY",
-            "AZURE_LANGUAGE_ENDPOINT",
-            "AZURE_LANGUAGE_KEY",
-            "AZURE_OPENAI_ENDPOINT",
-            "AZURE_OPENAI_KEY",
-            "AZURE_CHAT_DEPLOYMENT",
-            "AZURE_EMBEDDING_DEPLOYMENT",
-            "AZURE_FOUNDRY_PROJECT_ENDPOINT",
-        )
-        return [name for name in names if not getattr(self, name.lower())]
+        return [
+            name
+            for name, field in AZURE_SETTING_FIELDS.items()
+            if not getattr(self, field).strip()
+        ]
 
 
 @lru_cache

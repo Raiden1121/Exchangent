@@ -1,1 +1,862 @@
-"""Future API contract tests; see plans 01-04."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from threading import Barrier, Lock
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+
+from exangent import config
+from exangent.adapters.azure import document_intelligence, openai_client
+from exangent.adapters.store import Store
+from exangent.api.main import app
+from exangent.config import Settings
+
+
+def _test_settings(azure_enabled: bool = False) -> Settings:
+    return Settings.model_construct(
+        azure_enabled=azure_enabled,
+        azure_document_intelligence_endpoint="",
+        azure_document_intelligence_key="",
+        azure_language_endpoint="",
+        azure_language_key="",
+        azure_openai_endpoint="",
+        azure_openai_key="",
+        azure_chat_deployment="",
+        azure_embedding_deployment="",
+        azure_foundry_project_endpoint="",
+    )
+
+
+def _enabled_test_settings() -> Settings:
+    return _test_settings(azure_enabled=True).model_copy(
+        update={
+            "azure_document_intelligence_endpoint": "https://di.example.test",
+            "azure_document_intelligence_key": "local-test-key",
+        }
+    )
+
+
+@pytest.fixture
+def session_client(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    previous_store = getattr(app.state, "store", None)
+    app.state.store = store
+    monkeypatch.setattr(config, "get_settings", lambda: _test_settings())
+    try:
+        with TestClient(app) as client:
+            yield client, store
+    finally:
+        app.state.store = previous_store
+
+
+def test_create_session_returns_id_and_expiry(session_client):
+    client, _ = session_client
+
+    response = client.post("/api/sessions")
+
+    assert response.status_code == 201
+    body = response.json()
+    UUID(body["id"])
+    expires_at = datetime.fromisoformat(body["expires_at"])
+    assert expires_at.tzinfo is not None
+    remaining = expires_at - datetime.now(UTC)
+    assert 23 * 60 * 60 < remaining.total_seconds() <= 24 * 60 * 60
+
+
+def test_unknown_session_is_404(session_client):
+    client, _ = session_client
+
+    response = client.delete("/api/sessions/does-not-exist")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "session not found"}
+
+
+def test_delete_is_scoped_to_the_requested_session(session_client):
+    client, store = session_client
+    first_session = client.post("/api/sessions").json()["id"]
+    second_session = client.post("/api/sessions").json()["id"]
+    first_document = store.add_document(first_session, "first.pdf", b"first")
+    second_document = store.add_document(second_session, "second.pdf", b"second")
+    first_path = store.document_path(first_session, first_document["id"])
+    second_path = store.document_path(second_session, second_document["id"])
+
+    response = client.delete(f"/api/sessions/{first_session}")
+
+    assert response.status_code == 204
+    assert not store.session_exists(first_session)
+    assert not first_path.exists()
+    assert store.session_exists(second_session)
+    assert store.document_path(second_session, second_document["id"]) == second_path
+    assert second_path.exists()
+
+
+def test_upload_rejects_non_pdf_before_cloud_preflight(session_client, monkeypatch):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", lambda: _test_settings(azure_enabled=True))
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("notice.pdf", b"not a PDF", "application/pdf")},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_pdf"
+    assert store.get_documents(session_id) == []
+
+
+def test_valid_pdf_is_stored_without_cloud_analysis(session_client, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("../../partner-list.pdf", make_pdf(2), "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == "awaiting_analysis"
+    assert body["candidates"] == []
+    assert body["document_id"] == store.get_documents(session_id)[0]["id"]
+    assert store.get_documents(session_id)[0]["filename"] == "partner-list.pdf"
+    assert store.get_documents(session_id)[0]["page_count"] == 2
+
+
+def test_valid_upload_reports_named_missing_azure_service(session_client, monkeypatch, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", lambda: _test_settings(azure_enabled=True))
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("notice.pdf", make_pdf(), "application/pdf")},
+    )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["code"] == "azure_document_intelligence_not_configured"
+    assert detail["missing"] == [
+        "AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT",
+        "AZURE_DOCUMENT_INTELLIGENCE_KEY",
+    ]
+    assert store.get_documents(session_id) == []
+
+
+def test_upload_settings_are_isolated_from_user_azure_environment(
+    session_client, monkeypatch, make_pdf
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setenv("AZURE_ENABLED", "true")
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("notice.pdf", make_pdf(), "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "awaiting_analysis"
+    assert len(store.get_documents(session_id)) == 1
+
+
+def test_upload_blocks_unknown_legacy_page_count(session_client, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    store.add_document(session_id, "legacy.pdf", make_pdf(49), page_count=0)
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("new.pdf", make_pdf(2), "application/pdf")},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "existing_document_page_count_unknown"
+
+
+def _upload_two_concurrently(store, session_id, files, monkeypatch):
+    original_get_documents = store.get_documents
+    first_reads = 0
+    read_lock = Lock()
+    both_started = Barrier(2)
+
+    def synchronized_get_documents(requested_session_id):
+        nonlocal first_reads
+        documents = original_get_documents(requested_session_id)
+        if requested_session_id == session_id:
+            with read_lock:
+                should_wait = first_reads < 2
+                if should_wait:
+                    first_reads += 1
+            if should_wait:
+                both_started.wait(timeout=5)
+        return documents
+
+    monkeypatch.setattr(store, "get_documents", synchronized_get_documents)
+
+    def upload(file_info):
+        filename, content = file_info
+        with TestClient(app) as concurrent_client:
+            return concurrent_client.post(
+                f"/api/sessions/{session_id}/documents",
+                files={"file": (filename, content, "application/pdf")},
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(upload, file_info) for file_info in files]
+        return [future.result(timeout=10) for future in futures]
+
+
+def test_concurrent_uploads_cannot_exceed_document_limit(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    for page_count in range(1, 5):
+        store.add_document(
+            session_id,
+            f"initial-{page_count}.pdf",
+            make_pdf(page_count),
+            page_count=page_count,
+        )
+
+    responses = _upload_two_concurrently(
+        store,
+        session_id,
+        [("fifth.pdf", make_pdf(5)), ("sixth.pdf", make_pdf(6))],
+        monkeypatch,
+    )
+
+    assert sorted(response.status_code for response in responses) == [201, 413]
+    assert len(store.get_documents(session_id)) == 5
+
+
+def test_concurrent_uploads_cannot_exceed_page_limit(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    store.add_document(
+        session_id,
+        "49-pages.pdf",
+        make_pdf(49),
+        page_count=49,
+    )
+    second_one_page_pdf = make_pdf(1).replace(b"%PDF-1.4", b"%PDF-1.3", 1)
+
+    responses = _upload_two_concurrently(
+        store,
+        session_id,
+        [("one-a.pdf", make_pdf(1)), ("one-b.pdf", second_one_page_pdf)],
+        monkeypatch,
+    )
+
+    assert sorted(response.status_code for response in responses) == [201, 413]
+    assert sum(doc["page_count"] for doc in store.get_documents(session_id)) == 50
+
+
+def test_uploaded_pdf_can_only_be_read_from_its_own_session(session_client, make_pdf):
+    client, _ = session_client
+    first_session = client.post("/api/sessions").json()["id"]
+    second_session = client.post("/api/sessions").json()["id"]
+    content = make_pdf()
+    upload = client.post(
+        f"/api/sessions/{first_session}/documents",
+        files={"file": ("notice.pdf", content, "application/pdf")},
+    )
+    document_id = upload.json()["document_id"]
+
+    own_response = client.get(f"/api/sessions/{first_session}/documents/{document_id}/file")
+    other_response = client.get(f"/api/sessions/{second_session}/documents/{document_id}/file")
+
+    assert own_response.status_code == 200
+    assert own_response.content == content
+    assert other_response.status_code == 404
+
+
+def test_upload_enforces_five_document_limit_per_session(session_client, make_pdf):
+    client, _ = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    for page_count in range(1, 6):
+        response = client.post(
+            f"/api/sessions/{session_id}/documents",
+            files={
+                "file": (
+                    f"notice-{page_count}.pdf",
+                    make_pdf(page_count),
+                    "application/pdf",
+                )
+            },
+        )
+        assert response.status_code == 201
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("sixth.pdf", make_pdf(6), "application/pdf")},
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "document_limit_exceeded"
+
+
+def test_upload_enforces_fifty_page_session_limit(session_client, make_pdf):
+    client, _ = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    first = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("large-notice.pdf", make_pdf(49), "application/pdf")},
+    )
+    assert first.status_code == 201
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partner-list.pdf", make_pdf(2), "application/pdf")},
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "page_limit_exceeded"
+
+
+def test_enabled_upload_returns_review_drafts_and_deduplicates_analysis(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    calls = []
+    analysis = {
+        "content": "school table",
+        "tables": [
+            {
+                "row_count": 2,
+                "column_count": 3,
+                "cells": [
+                    {"row_index": 0, "column_index": 0, "content": "Country", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 1, "content": "Partner University", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 2, "content": "Quota", "kind": "columnHeader"},
+                    {"row_index": 1, "column_index": 0, "content": "Japan", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 1, "content": "National Taiwan University", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 2, "content": "2", "bounding_regions": [{"page_number": 1}]},
+                ],
+                "bounding_regions": [{"page_number": 1}],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        document_intelligence,
+        "analyze_pdf",
+        lambda content: calls.append(content) or analysis,
+    )
+    content = make_pdf()
+
+    first = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partners.pdf", content, "application/pdf")},
+    )
+    duplicate = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("renamed.pdf", content, "application/pdf")},
+    )
+
+    assert first.status_code == duplicate.status_code == 201
+    assert first.json()["status"] == duplicate.json()["status"] == "review_required"
+    assert first.json()["rule_drafting_status"] == "unavailable"
+    assert first.json()["home_requirements"] == []
+    assert first.json()["candidates"][0]["name"] == "National Taiwan University"
+    assert duplicate.json()["candidates"] == first.json()["candidates"]
+    assert len(calls) == 1
+    assert store.get_candidates(session_id, document_id=first.json()["document_id"])
+
+
+def test_enabled_upload_without_a_table_returns_manual_review_state(
+    session_client, make_pdf, monkeypatch
+):
+    client, _ = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    monkeypatch.setattr(
+        document_intelligence,
+        "analyze_pdf",
+        lambda _: {"content": "no table detected", "tables": []},
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("scan.pdf", make_pdf(), "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "needs_manual_review"
+    assert response.json()["candidates"] == []
+    assert response.json()["review_issues"]
+
+
+def test_invalid_analysis_result_sets_failed_state_and_retry_recovers(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    valid_analysis = {
+        "content": "school table",
+        "tables": [
+            {
+                "row_count": 2,
+                "column_count": 2,
+                "cells": [
+                    {"row_index": 0, "column_index": 0, "content": "Country", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 1, "content": "Partner University", "kind": "columnHeader"},
+                    {"row_index": 1, "column_index": 0, "content": "Japan", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 1, "content": "National Taiwan University", "bounding_regions": [{"page_number": 1}]},
+                ],
+                "bounding_regions": [{"page_number": 1}],
+            }
+        ],
+    }
+    responses = [
+        {"tables": [{"row_count": "invalid", "column_count": 1, "cells": []}]},
+        valid_analysis,
+    ]
+    monkeypatch.setattr(
+        document_intelligence,
+        "analyze_pdf",
+        lambda _: responses.pop(0),
+    )
+    content = make_pdf()
+
+    failed = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partners.pdf", content, "application/pdf")},
+    )
+
+    assert failed.status_code == 502
+    assert failed.json()["detail"]["code"] == "document_analysis_result_invalid"
+    document_id = failed.json()["detail"]["document_id"]
+    assert store.get_documents(session_id)[0]["analysis_status"] == "analysis_failed"
+
+    retried = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partners.pdf", content, "application/pdf")},
+    )
+
+    assert retried.status_code == 201
+    assert retried.json()["document_id"] == document_id
+    assert retried.json()["status"] == "review_required"
+    assert retried.json()["candidates"][0]["name"] == "National Taiwan University"
+
+
+def test_adapter_exception_sets_failed_state_and_retry_recovers(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    calls = []
+
+    def analyze(_content):
+        calls.append(True)
+        if len(calls) == 1:
+            raise ValueError("malformed Azure SDK result")
+        return {"content": "no table detected", "tables": []}
+
+    monkeypatch.setattr(document_intelligence, "analyze_pdf", analyze)
+    content = make_pdf()
+
+    failed = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partners.pdf", content, "application/pdf")},
+    )
+
+    assert failed.status_code == 502
+    assert failed.json()["detail"]["code"] == "document_analysis_failed"
+    document_id = failed.json()["detail"]["document_id"]
+    assert store.get_documents(session_id)[0]["analysis_status"] == "analysis_failed"
+
+    retried = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("partners.pdf", content, "application/pdf")},
+    )
+
+    assert retried.status_code == 201
+    assert retried.json()["document_id"] == document_id
+    assert retried.json()["status"] == "needs_manual_review"
+    assert len(calls) == 2
+
+
+def _review_candidate(candidate_id, document_id, *, page, name, country, raw_cells):
+    return {
+        "id": candidate_id,
+        "name": name,
+        "document_id": document_id,
+        "source_page": page,
+        "country": country,
+        "program": "Exchange",
+        "quota": "2",
+        "language_text": raw_cells.get("Language", ""),
+        "notes_text": raw_cells.get("Notes", ""),
+        "raw_cells": raw_cells,
+        "source_cells": [
+            {"header": header, "content": content, "row_index": 1, "column_index": index}
+            for index, (header, content) in enumerate(raw_cells.items())
+        ],
+        "review_issues": ["Confirm the extracted school name."],
+        "source_filename": "partners.pdf",
+        "home_reviewed": False,
+        "host_verified": False,
+        "official_url": None,
+        "requirements": [],
+    }
+
+
+def _rule_proposal(
+    *, field, operator, quote, minimum=None, scale="", alternatives=None
+):
+    return {
+        "field": field,
+        "operator": operator,
+        "quote": quote,
+        "mandatory": True,
+        "minimum": minimum,
+        "scale": scale,
+        "exam": "",
+        "score": None,
+        "sections": [],
+        "alternatives": alternatives or [],
+    }
+
+
+def test_document_review_edits_deletes_and_confirms_only_submitted_rows(
+    session_client,
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    source_text = (
+        "Partner University: Corrected University.\n"
+        "Minimum cumulative GPA is 2.8 on a 4.3 scale.\n"
+        "B2 English or B2 French.\n"
+        "College of Business students are not eligible."
+    )
+    document = store.add_document(
+        session_id,
+        "partners.pdf",
+        b"review-source",
+        page_count=3,
+    )
+    candidates = [
+        _review_candidate(
+            "candidate-a",
+            document["id"],
+            page=2,
+            name="OCR University",
+            country="United Kingdom",
+            raw_cells={"Language": "B2 English or B2 French", "Notes": "No special note"},
+        ),
+        _review_candidate(
+            "candidate-b",
+            document["id"],
+            page=3,
+            name="Unconfirmed University",
+            country="France",
+            raw_cells={"Language": "IELTS 6.5", "Notes": "College of Business students are not eligible"},
+        ),
+        _review_candidate(
+            "candidate-c",
+            document["id"],
+            page=3,
+            name="Deleted University",
+            country="Germany",
+            raw_cells={"Language": "", "Notes": ""},
+        ),
+    ]
+    candidates[0]["host_verified"] = True
+    candidates[0]["official_url"] = "https://old-partner.example.edu"
+    candidates[0]["requirements"] = [
+        {
+            "side": "host",
+            "field": "language",
+            "operator": "gte",
+            "value": {"exam": "IELTS", "score": 6.5},
+            "evidence": {
+                "kind": "host_web",
+                "title": "Old partner requirements",
+                "excerpt": "IELTS 6.5",
+                "url": "https://old-partner.example.edu",
+            },
+        }
+    ]
+    store.save_candidates(session_id, document["id"], candidates)
+    store.set_document_analysis(
+        session_id,
+        document["id"],
+        "review_required",
+        [],
+        extracted_text=source_text,
+    )
+    payload = {
+        "candidates": [
+            {
+                "id": "candidate-a",
+                "name": "Corrected University",
+                "source_page": 2,
+                "country": "France",
+                "program": "Engineering exchange",
+                "quota": "不限",
+                "language_text": "B2 English or B2 French",
+                "notes_text": "No special note",
+                "confirmed": True,
+                "requirements": [
+                    {
+                        "side": "home",
+                        "field": "unparsed",
+                        "operator": "unparsed",
+                        "value": "B2 English or B2 French",
+                        "evidence": {
+                            "kind": "home_pdf",
+                            "title": "partners.pdf",
+                            "excerpt": "B2 English or B2 French",
+                            "page": 2,
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "candidate-b",
+                "name": "Unconfirmed University",
+                "source_page": 3,
+                "country": "France",
+                "program": "Exchange",
+                "quota": "2",
+                "language_text": "IELTS 6.5",
+                "notes_text": "College of Business students are not eligible",
+                "confirmed": False,
+                "requirements": [],
+            },
+        ],
+        "home_requirements": [
+            {
+                "side": "home",
+                "field": "grade",
+                "operator": "gte",
+                "value": {"minimum": 2.8, "scale": "4.3"},
+                "evidence": {
+                    "kind": "home_pdf",
+                    "title": "partners.pdf",
+                    "excerpt": "Minimum cumulative GPA is 2.8 on a 4.3 scale",
+                    "page": 1,
+                },
+            }
+        ],
+    }
+
+    response = client.put(
+        f"/api/sessions/{session_id}/documents/{document['id']}/review",
+        json=payload,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "reviewed"
+    assert body["review_revision"] == 1
+    assert body["home_requirements"][0]["value"] == {"minimum": 2.8, "scale": "4.3"}
+    assert [candidate["id"] for candidate in body["candidates"]] == [
+        "candidate-a",
+        "candidate-b",
+    ]
+    assert body["candidates"][0]["name"] == "Corrected University"
+    assert body["candidates"][0]["country"] == "France"
+    assert body["candidates"][0]["home_reviewed"] is True
+    assert body["candidates"][0]["host_verified"] is False
+    assert body["candidates"][0]["official_url"] is None
+    assert body["candidates"][0]["requirements"][0]["side"] == "home"
+    assert body["candidates"][0]["raw_cells"] == candidates[0]["raw_cells"]
+    assert body["candidates"][1]["home_reviewed"] is False
+    assert store.get_candidates(session_id, document_id=document["id"])[-1]["id"] == "candidate-b"
+
+    payload["home_requirements"] = []
+    revised = client.put(
+        f"/api/sessions/{session_id}/documents/{document['id']}/review",
+        json=payload,
+    )
+
+    assert revised.status_code == 200
+    assert revised.json()["review_revision"] == 2
+    assert revised.json()["home_requirements"] == []
+
+
+def test_document_review_rejects_uncited_rules_and_hallucinated_school_ids(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document = store.add_document(session_id, "notice.pdf", b"review-source", page_count=1)
+    candidate = _review_candidate(
+        "candidate-a",
+        document["id"],
+        page=1,
+        name="Example University",
+        country="Japan",
+        raw_cells={"Language": "IELTS 6.5"},
+    )
+    store.save_candidates(session_id, document["id"], [candidate])
+    store.set_document_analysis(
+        session_id,
+        document["id"],
+        "review_required",
+        [],
+        extracted_text="Example University: IELTS 6.5 required",
+    )
+    candidate_body = {
+        "id": "candidate-a",
+        "name": "Example University",
+        "source_page": 1,
+        "country": "Japan",
+        "program": "Exchange",
+        "quota": "2",
+        "language_text": "IELTS 6.5",
+        "notes_text": "",
+        "confirmed": True,
+        "requirements": [],
+    }
+    uncited = {
+        "side": "home",
+        "field": "grade",
+        "operator": "gte",
+        "value": {"minimum": 4.0, "scale": "4.0"},
+        "evidence": {
+            "kind": "home_pdf",
+            "title": "notice.pdf",
+            "excerpt": "Applicants need GPA 4.0",
+            "page": 1,
+        },
+    }
+
+    invalid_rule = client.put(
+        f"/api/sessions/{session_id}/documents/{document['id']}/review",
+        json={"candidates": [candidate_body], "home_requirements": [uncited]},
+    )
+    unsupported_value = {
+        "side": "home",
+        "field": "grade",
+        "operator": "gte",
+        "value": {"minimum": 4.0, "scale": "4.0"},
+        "evidence": {
+            "kind": "home_pdf",
+            "title": "notice.pdf",
+            "excerpt": "IELTS 6.5",
+            "page": 1,
+        },
+    }
+    unsupported = client.put(
+        f"/api/sessions/{session_id}/documents/{document['id']}/review",
+        json={"candidates": [candidate_body], "home_requirements": [unsupported_value]},
+    )
+    hallucinated = client.put(
+        f"/api/sessions/{session_id}/documents/{document['id']}/review",
+        json={
+            "candidates": [{**candidate_body, "id": "invented-school"}],
+            "home_requirements": [],
+        },
+    )
+
+    assert invalid_rule.status_code == 422
+    assert invalid_rule.json()["detail"]["code"] == "uncited_requirement"
+    assert unsupported.status_code == 422
+    assert unsupported.json()["detail"]["code"] == "unsupported_requirement_value"
+    assert hallucinated.status_code == 422
+    assert hallucinated.json()["detail"]["code"] == "unknown_candidate_id"
+    assert store.get_documents(session_id)[0]["analysis_status"] == "review_required"
+
+
+def test_document_review_is_scoped_to_owning_session(session_client):
+    client, store = session_client
+    owner_session = client.post("/api/sessions").json()["id"]
+    other_session = client.post("/api/sessions").json()["id"]
+    document = store.add_document(owner_session, "notice.pdf", b"review-source", page_count=1)
+    store.set_document_analysis(
+        owner_session,
+        document["id"],
+        "review_required",
+        [],
+        extracted_text="Source clause",
+    )
+
+    response = client.put(
+        f"/api/sessions/{other_session}/documents/{document['id']}/review",
+        json={"candidates": [], "home_requirements": []},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "document_not_found"
+
+
+def test_enabled_upload_attaches_rule_drafts_to_home_or_candidate_scope(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    settings = _enabled_test_settings().model_copy(
+        update={
+            "azure_openai_endpoint": "https://openai.example.test",
+            "azure_openai_key": "local-test-key",
+            "azure_chat_deployment": "chat-test",
+        }
+    )
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    text = "Minimum cumulative GPA is 2.8 on a 4.3 scale. B2 English or B2 French."
+    analysis = {
+        "content": text,
+        "tables": [
+            {
+                "row_count": 2,
+                "column_count": 3,
+                "cells": [
+                    {"row_index": 0, "column_index": 0, "content": "Country", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 1, "content": "Partner University", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 2, "content": "Language requirement", "kind": "columnHeader"},
+                    {"row_index": 1, "column_index": 0, "content": "Japan", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 1, "content": "Example University", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 2, "content": "B2 English or B2 French", "bounding_regions": [{"page_number": 1}]},
+                ],
+                "bounding_regions": [{"page_number": 1}],
+            }
+        ],
+    }
+    monkeypatch.setattr(document_intelligence, "analyze_pdf", lambda _: analysis)
+    proposals = [
+        _rule_proposal(
+            field="grade",
+            operator="gte",
+            quote="Minimum cumulative GPA is 2.8 on a 4.3 scale",
+            minimum=2.8,
+            scale="4.3",
+        ),
+        _rule_proposal(
+            field="unparsed",
+            operator="unparsed",
+            quote="B2 English or B2 French",
+        ),
+    ]
+    model_calls = []
+    monkeypatch.setattr(
+        openai_client,
+        "draft_requirement_proposals",
+        lambda raw_text, evidence: model_calls.append((raw_text, evidence)) or proposals,
+        raising=False,
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("notice.pdf", make_pdf(), "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["rule_drafting_status"] == "drafted"
+    assert len(model_calls) == 1
+    assert model_calls[0][0] == text
+    assert body["home_requirements"][0]["field"] == "grade"
+    assert body["candidates"][0]["requirements"][0]["field"] == "unparsed"
+    assert body["candidates"][0]["requirements"][0]["evidence"]["excerpt"] == (
+        "B2 English or B2 French"
+    )
+    assert store.get_documents(session_id)[0]["extracted_text"] == text

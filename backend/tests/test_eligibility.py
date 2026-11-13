@@ -53,7 +53,7 @@ def test_major_restriction_that_fails_is_ineligible():
 
 
 def test_unparsed_rule_or_missing_host_source_stays_unknown():
-    school = candidate(Requirement(side="home", field="unparsed", operator="unknown", value="see link", evidence=HOME))
+    school = candidate(Requirement(side="home", field="unparsed", operator="unparsed", value="see link", evidence=HOME))
     assert evaluate_candidate(school, Profile()).status == "unknown"
     school.requirements = []
     school.host_verified = False

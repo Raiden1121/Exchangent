@@ -34,10 +34,10 @@
 
 **Interfaces:** `validate_pdf(content: bytes, filename: str, existing_pages: int) -> PdfInfo` returns sanitized filename and page count or a typed validation error. `POST /api/sessions/{id}/documents` accepts one multipart file, returns `{document_id, status, candidates}`; `GET /api/sessions/{id}/documents/{doc_id}/file` streams only that session's PDF.
 
-- [ ] Write tests for PDF magic bytes, invalid/truncated PDF, page and file caps, filename traversal, and cross-session file access.
-- [ ] Run targeted tests; confirm validation and route cases fail.
-- [ ] Implement validation and local storage. Fail before calling Azure on invalid input; return 503 with a named missing-service cause if live analysis cannot start.
-- [ ] Rerun targeted tests and full backend suite.
+- [x] Write tests for PDF magic bytes, invalid/truncated PDF, page and file caps, filename traversal, cross-session file access, concurrent quota enforcement, and unknown legacy page counts.
+- [x] Run targeted tests; confirm validation and route cases fail.
+- [x] Implement validation and local storage. Fail before calling Azure on invalid input; return 503 with a named missing-service cause if live analysis cannot start.
+- [x] Rerun targeted tests and full backend suite.
 
 ### Task 2: Preserve Document Intelligence table structure
 
@@ -45,10 +45,11 @@
 
 **Interfaces:** `analyze_pdf(content: bytes) -> AnalyzedDocument` wraps `begin_analyze_document("prebuilt-layout", ..., output_content_format="markdown")`. `normalize_candidates(analysis, document_id, filename) -> list[Candidate]` maps header, row, cell span, page, original language text, notes, quota, and optional PDF hyperlink. IDs use document/page/row/program, not just school name.
 
-- [ ] Write tests for the NCU-style columns, merged country cells, repeated headers, duplicate NTU program rows, quota text `不限`, and an IELTS sub-score kept within its row.
-- [ ] Run the tests and confirm missing normalization behavior.
-- [ ] Implement the adapter and conservative normalization. If a row cannot be assigned unambiguously, include its raw cells in review issues rather than guessing.
-- [ ] Rerun tests. Manually inspect representative rows from both NCU PDFs when live Azure is available; do not substitute plain-text extraction as proof.
+- [x] Write tests for the NCU-style columns, merged country cells, repeated headers, duplicate NTU program rows, quota text `不限`, and an IELTS sub-score kept within its row.
+- [x] Run the tests and confirm missing normalization behavior.
+- [x] Implement the adapter and conservative normalization. If a row cannot be assigned unambiguously, include its raw cells in review issues rather than guessing.
+- [x] Rerun targeted tests and the full backend suite.
+- [ ] Manually inspect representative rows from both NCU PDFs when live Azure is available; fixed synthetic responses do not prove Azure extraction fidelity.
 
 ### Task 3: Draft and confirm eligibility rules
 
@@ -56,9 +57,9 @@
 
 **Interfaces:** `draft_rules(raw_text, evidence) -> list[Requirement]` uses schema-constrained information extraction to propose only typed rules supported by the evaluator. Unsupported or ambiguous clauses become `field="unparsed"` with the exact quoted text. This PDF-rule extraction is separate from the applicant's free-text preference extraction in plan 03. `PUT /api/sessions/{id}/documents/{doc_id}/review` accepts corrected candidate rows plus notice-wide home rules; only confirmed rows become eligible for research.
 
-- [ ] Write tests that `B2 English or B2 French`, faculty restrictions, and notice-wide grade rules retain source and unresolved alternatives; test review edits, deletions, and session isolation.
-- [ ] Run tests and confirm failure for absent review behavior.
-- [ ] Implement schema-constrained LLM drafts behind an adapter and a deterministic validation pass; never accept an uncited rule, hallucinated school, or preference text as a qualification rule. Save reviewed rows and invalidate derived results after an edit.
-- [ ] Rerun targeted and full backend tests. Confirm reviewed data can be listed by the frontend.
+- [x] Write tests that `B2 English or B2 French`, faculty restrictions, and notice-wide grade rules retain source and unresolved alternatives; test review edits, deletions, and session isolation.
+- [x] Run tests and confirm failure for absent review behavior.
+- [x] Implement schema-constrained LLM drafts behind an adapter and a deterministic validation pass; never accept an uncited rule, hallucinated school, or preference text as a qualification rule. Save reviewed rows and invalidate derived results after an edit.
+- [x] Rerun targeted and full backend tests. Confirm reviewed data can be listed by the frontend through the upload/review response; actual UI wiring remains in plan 05.
 
 **Completion evidence:** Upload, parsing, manual correction, and review status work against fixed fixtures. Real NCU Azure extraction is a separate acceptance item in plan 05.

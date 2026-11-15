@@ -1,9 +1,20 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
 from exangent.adapters.store import Store
-from exangent.domain import eligibility, geography
-from exangent.domain.models import Candidate, Evidence, ProfileFacts, Requirement
+from exangent.domain import eligibility, geography, ranking
+from exangent.domain.models import (
+    Candidate,
+    ConfirmedPreference,
+    EligibilityCoverage,
+    EligibilityCoverageSource,
+    EligibilityResult,
+    Evidence,
+    PreferenceFactor,
+    ProfileFacts,
+    Requirement,
+)
 from exangent.domain.sources import SharedOfficialPage
 
 HOME = Evidence(
@@ -734,3 +745,351 @@ def test_unreviewed_home_document_keeps_session_home_coverage_incomplete(tmp_pat
     assert len(context["evidence_state"]["home_sources"]) == 2
     assert result.status == "unknown"
     assert result.coverage.home_covered is False
+
+
+def _rank_candidate(
+    candidate_id: str,
+    *,
+    name: str = "Host University",
+    country: str = "Germany",
+    program: str = "Exchange Program",
+    raw_cells: dict[str, str] | None = None,
+) -> Candidate:
+    return Candidate(
+        id=candidate_id,
+        name=name,
+        document_id="doc-1",
+        source_page=4,
+        source_filename="partners.pdf",
+        country=country,
+        program=program,
+        raw_cells=raw_cells or {},
+    )
+
+
+def _ranking_context(
+    candidate: Candidate,
+    *,
+    status: str = "eligible",
+    evaluated_revision: int = 3,
+    host_country_verified: bool = False,
+    host_country_code: str | None = None,
+    host_country_evidence: Evidence | None = None,
+    geo_signal=None,
+) -> dict:
+    home_id = f"home_pdf:{candidate.id}"
+    host_id = f"host_web:{candidate.id}"
+    coverage = EligibilityCoverage(
+        home_covered=True,
+        host_covered=True,
+        sources=[
+            EligibilityCoverageSource(
+                side="home", source_id=home_id, status="covered", version="home-v1"
+            ),
+            EligibilityCoverageSource(
+                side="host",
+                source_id=host_id,
+                status="covered",
+                version="host-v1",
+                url="https://host.example.edu/about",
+            ),
+        ],
+    )
+    return {
+        "candidate_id": candidate.id,
+        "evaluated_summary_revision": evaluated_revision,
+        "eligibility": EligibilityResult(
+            status=status,
+            checks=[],
+            coverage=coverage,
+        ),
+        "host_country_verified": host_country_verified,
+        "host_country_code": host_country_code,
+        "host_country_evidence": host_country_evidence,
+        "geo_signal": geo_signal,
+    }
+
+
+def _ranking_snapshot(*contexts: dict, summary_revision: int = 3) -> dict:
+    current_source_versions = {}
+    for context in contexts:
+        for source in context["eligibility"].coverage.sources:
+            current_source_versions[source.source_id] = source.version
+    return {
+        "summary_revision": summary_revision,
+        "current_source_versions": current_source_versions,
+        "candidates": list(contexts),
+    }
+
+
+def _preference(key: str, value: str, *, confirmed: bool = True, negated: bool = False):
+    return PreferenceFactor(
+        key=key,
+        value=value,
+        evidence=value,
+        confirmed=confirmed,
+        negated=negated,
+    )
+
+
+def test_ranker_returns_only_currently_eligible_candidates():
+    eligible = _rank_candidate("eligible")
+    unknown = _rank_candidate("unknown")
+    ineligible = _rank_candidate("ineligible")
+    evidence = _ranking_snapshot(
+        _ranking_context(eligible),
+        _ranking_context(unknown, status="unknown"),
+        _ranking_context(ineligible, status="ineligible"),
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(), [eligible, unknown, ineligible], evidence
+    )
+
+    assert [item.candidate.id for item in ranked] == ["eligible"]
+
+
+def test_ranker_excludes_stale_revision_and_source_versions():
+    current = _rank_candidate("current")
+    old_summary = _rank_candidate("old-summary")
+    changed_source = _rank_candidate("changed-source")
+    current_context = _ranking_context(current)
+    old_context = _ranking_context(old_summary, evaluated_revision=2)
+    changed_context = _ranking_context(changed_source)
+    evidence = _ranking_snapshot(current_context, old_context, changed_context)
+    changed_host_id = changed_context["eligibility"].coverage.sources[1].source_id
+    evidence["current_source_versions"][changed_host_id] = "host-v2"
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        ConfirmedPreference(),
+        [changed_source, old_summary, current],
+        evidence,
+    )
+
+    assert [item.candidate.id for item in ranked] == ["current"]
+
+
+def test_ranker_uses_stable_ties_and_keeps_same_school_programs_separate():
+    later_id = _rank_candidate("program-b", program="Engineering exchange")
+    earlier_id = _rank_candidate("program-a", program="Arts exchange")
+    evidence = _ranking_snapshot(
+        _ranking_context(later_id), _ranking_context(earlier_id)
+    )
+    preferences = ConfirmedPreference(factors=[_preference("destination", "Germany")])
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), preferences, [later_id, earlier_id], evidence
+    )
+
+    assert [item.candidate.id for item in ranked] == ["program-a", "program-b"]
+    assert {item.candidate.name for item in ranked} == {"Host University"}
+    assert {item.candidate.program for item in ranked} == {
+        "Arts exchange",
+        "Engineering exchange",
+    }
+
+
+def test_ranker_scores_only_supported_confirmed_destination_budget_term_and_interest():
+    candidate = _rank_candidate(
+        "supported",
+        program="Data Science exchange, Fall 2027",
+        raw_cells={"Estimated monthly living cost": "EUR 800 per month"},
+    )
+    preferences = ConfirmedPreference(
+        factors=[
+            _preference("destination", "Germany"),
+            _preference("budget", "EUR 900/month"),
+            _preference("course_interest", "Data Science"),
+        ]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(term="Fall 2027"),
+        preferences,
+        [candidate],
+        _ranking_snapshot(_ranking_context(candidate)),
+    )
+
+    assert ranked[0].score == 1.0
+    assert {match.key for match in ranked[0].matches} == {
+        "destination",
+        "budget",
+        "course_interest",
+        "term",
+    }
+    assert all(match.status == "matched" and match.citations for match in ranked[0].matches)
+
+
+def test_ranker_marks_missing_preference_evidence_without_inventing_matches():
+    candidate = _rank_candidate("missing", country="", raw_cells={})
+    preferences = ConfirmedPreference(
+        factors=[
+            _preference("destination", "Germany"),
+            _preference("budget", "EUR 900/month"),
+        ]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        preferences,
+        [candidate],
+        _ranking_snapshot(_ranking_context(candidate)),
+    )
+
+    assert ranked[0].score == 0.0
+    assert [match.status for match in ranked[0].matches] == ["unknown", "unknown"]
+    assert len(ranked[0].missing_data) == 2
+
+
+def test_ranker_does_not_compare_budget_with_ambiguous_currency():
+    candidate = _rank_candidate(
+        "budget", raw_cells={"Estimated monthly living cost": "EUR 800/month"}
+    )
+    preferences = ConfirmedPreference(
+        factors=[_preference("budget", "$1,000/month")]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        preferences,
+        [candidate],
+        _ranking_snapshot(_ranking_context(candidate)),
+    )
+
+    assert ranked[0].score == 0.0
+    assert ranked[0].matches[0].status == "unknown"
+    assert "幣別" in ranked[0].matches[0].explanation
+
+
+def test_ranker_ignores_unconfirmed_and_negated_preference_factors():
+    candidate = _rank_candidate("draft")
+    preferences = ConfirmedPreference.model_construct(
+        factors=[
+            _preference("destination", "Germany", confirmed=False),
+            _preference("budget", "EUR 900/month", negated=True),
+        ]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        preferences,
+        [candidate],
+        _ranking_snapshot(_ranking_context(candidate)),
+    )
+
+    assert ranked[0].score == 0.0
+    assert ranked[0].matches == []
+
+
+def test_generic_nearby_country_preference_uses_verified_versioned_adjacency_only():
+    candidate = _rank_candidate("nearby")
+    host_evidence = Evidence(
+        kind="host_web",
+        title="Host country identity",
+        url="https://host.example.edu/about",
+        excerpt="The host campus is in Germany.",
+        source_version="host-v1",
+    )
+    signal = geography.neighboring_countries("DEU")
+    context = _ranking_context(
+        candidate,
+        host_country_verified=True,
+        host_country_code="DEU",
+        host_country_evidence=host_evidence,
+        geo_signal=signal,
+    )
+    preferences = ConfirmedPreference(
+        factors=[_preference("regional_travel", "附近國家")]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), preferences, [candidate], _ranking_snapshot(context)
+    )
+
+    match = ranked[0].matches[0]
+    assert match.status == "matched"
+    assert match.citations[0].kind == "geo_reference"
+    assert signal.dataset_version in match.citations[0].excerpt
+    assert signal.adjacent_country_names[0] in match.explanation
+
+
+def test_generic_nearby_country_preference_stays_unknown_without_verified_host_country():
+    candidate = _rank_candidate("unverified-nearby")
+    preferences = ConfirmedPreference(
+        factors=[_preference("regional_travel", "nearby countries")]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        preferences,
+        [candidate],
+        _ranking_snapshot(
+            _ranking_context(candidate, geo_signal=geography.neighboring_countries("DEU"))
+        ),
+    )
+
+    assert ranked[0].matches[0].status == "unknown"
+    assert "確認" in ranked[0].matches[0].explanation
+    assert ranked[0].matches[0].citations == []
+
+
+def test_generic_nearby_country_preference_uses_known_empty_island_adjacency():
+    candidate = _rank_candidate("island", country="Japan")
+    host_evidence = Evidence(
+        kind="host_web",
+        title="Host country identity",
+        url="https://host.example.edu/about",
+        excerpt="The host campus is in Japan.",
+        source_version="host-v1",
+    )
+    context = _ranking_context(
+        candidate,
+        host_country_verified=True,
+        host_country_code="JPN",
+        host_country_evidence=host_evidence,
+        geo_signal=geography.neighboring_countries("JPN"),
+    )
+    preferences = ConfirmedPreference(
+        factors=[_preference("regional_travel", "nearby countries")]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), preferences, [candidate], _ranking_snapshot(context)
+    )
+
+    assert ranked[0].matches[0].status == "not_matched"
+    assert ranked[0].matches[0].citations[0].kind == "geo_reference"
+
+
+@pytest.mark.parametrize(
+    "travel_preference",
+    ["I want to travel to France", "nearby countries like France"],
+)
+def test_named_travel_request_is_unscored_without_route_evidence(travel_preference):
+    candidate = _rank_candidate("named-travel")
+    preferences = ConfirmedPreference(
+        factors=[_preference("regional_travel", travel_preference)]
+    )
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(),
+        preferences,
+        [candidate],
+        _ranking_snapshot(_ranking_context(candidate)),
+    )
+
+    assert ranked[0].score == 0.0
+    assert ranked[0].matches[0].status == "not_scored"
+    assert "路線" in ranked[0].matches[0].explanation
+
+
+def test_ranker_caps_results_at_five():
+    candidates = [_rank_candidate(f"candidate-{index}") for index in range(7)]
+    evidence = _ranking_snapshot(*[_ranking_context(candidate) for candidate in candidates])
+
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(), candidates, evidence
+    )
+
+    assert len(ranked) == 5

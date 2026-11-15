@@ -74,10 +74,10 @@
 
 **Interfaces:** `rank_eligible(facts, confirmed_preferences, candidates, evidence) -> list[RankedCandidate]` returns at most five eligible candidates ordered by normalized matches for confirmed destination, budget, term, interests, and `regional_travel`. Inputs share the latest confirmed summary revision and fresh evidence versions. Equal weights are the default for confirmed factors; unknown facts receive no match and a missing-data note. `regional_travel` uses Task 3's adjacency signal only when the host country is verified, names adjacent countries, and cites the dataset version. Unconfirmed or negated draft factors are ignored.
 
-- [ ] Write failing tests for eligible-only input, stale source/revision exclusion, stable tie ordering, missing preference facts, budget currency ambiguity, unconfirmed/negated text, named versus generic nearby-country intent, and separately identified same-school programs.
-- [ ] Run targeted tests and confirm failure.
-- [ ] Implement minimal scoring and evidence-backed explanations; do not score unselected factors.
-- [ ] Rerun targeted tests and the backend suite.
+- [x] Write failing tests for eligible-only input, stale source/revision exclusion, stable tie ordering, missing preference facts, budget currency ambiguity, unconfirmed/negated text, named versus generic nearby-country intent, and separately identified same-school programs.
+- [x] Run targeted tests and confirm failure.
+- [x] Implement minimal scoring and evidence-backed explanations; do not score unselected factors.
+- [x] Rerun targeted tests and the backend suite.
 
 ### Task 5: Expose the recommendation contract
 

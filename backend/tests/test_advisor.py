@@ -3,8 +3,6 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
-
 from exangent import config
 from exangent.adapters.azure import foundry_agent, language
 from exangent.adapters.azure.foundry_agent import FoundryAgentUnavailable
@@ -20,6 +18,7 @@ from exangent.domain.models import (
     ProfileFacts,
     Requirement,
 )
+from fastapi.testclient import TestClient
 
 
 class FakeLanguageAnalyzer:

@@ -1,7 +1,6 @@
-from fastapi.testclient import TestClient
-
 from exangent.api.main import app
 from exangent.config import Settings
+from fastapi.testclient import TestClient
 
 
 def test_health_reports_configuration_without_secret_values():

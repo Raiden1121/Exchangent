@@ -427,6 +427,13 @@ export function clearStoredSession(): void {
   browserSessionStorage()?.removeItem(SESSION_STORAGE_KEY)
 }
 
+/** Delete every private record owned by this browser-tab session. */
+export function deleteSession(sessionId: string) {
+  return requestJson<void>(`sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  })
+}
+
 function jsonRequest<T>(path: string, method: 'POST' | 'PUT', body: unknown) {
   return requestJson<T>(path, {
     method,

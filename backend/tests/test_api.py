@@ -1,5 +1,7 @@
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 from uuid import UUID
 
@@ -8,6 +10,7 @@ from exangent import config
 from exangent.adapters.azure import document_intelligence, openai_client
 from exangent.adapters.azure.language import AzureLanguageAnalyzer
 from exangent.adapters.store import Store
+from exangent.api import main as api_main
 from exangent.api.main import app
 from exangent.config import Settings
 from fastapi.testclient import TestClient
@@ -111,6 +114,157 @@ def test_delete_is_scoped_to_the_requested_session(session_client):
     assert store.session_exists(second_session)
     assert store.document_path(second_session, second_document["id"]) == second_path
     assert second_path.exists()
+
+
+def _seed_session_private_data(store: Store, session_id: str):
+    document = store.add_document(session_id, "partners.pdf", b"private PDF bytes")
+    candidate_id = f"candidate-{session_id}"
+    store.save_candidates(
+        session_id,
+        document["id"],
+        [{"id": candidate_id, "name": "Example University", "home_reviewed": True}],
+    )
+    store.set_document_analysis(session_id, document["id"], "reviewed", [])
+    store.save_profile(session_id, {"major": "Private major"})
+    store.create_advisor_state(session_id, {"turn_count": 0, "summary_revision": 1})
+    store.save_advisor_turn(
+        session_id,
+        {
+            "question": "What is your major?",
+            "raw_text": "private answer",
+            "redacted_text": "redacted answer",
+            "field": "major",
+        },
+        {"turn_count": 1, "summary_revision": 1},
+        expected_turn_count=0,
+    )
+    page = store.save_shared_official_page(
+        {
+            "school_id": "example-university",
+            "school_name": "Example University",
+            "canonical_url": "https://example.edu/exchange/requirements",
+            "topic_class": "condition",
+            "fetched_at": datetime.now(UTC),
+            "public_text": "Public exchange requirements.",
+            "embedding_version": "test-v1",
+        }
+    )
+    store.confirm_candidate_source(session_id, candidate_id, page["id"])
+    store.save_private_pdf_vector(
+        {
+            "session_id": session_id,
+            "candidate_id": candidate_id,
+            "document_id": document["id"],
+            "program_id": candidate_id,
+            "page": 1,
+            "source_filename": "partners.pdf",
+            "title": "Private partner row",
+            "excerpt": "Private PDF excerpt.",
+            "content_hash": "private-hash",
+            "embedding_version": "test-v1",
+            "vector": [0.1, 0.2],
+            "version_at": datetime.now(UTC).isoformat(),
+            "indexed_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    store.save_shared_page_vectors(
+        [
+            {
+                "page_id": page["id"],
+                "chunk_index": 0,
+                "start_char": 0,
+                "end_char": 30,
+                "excerpt": "Public exchange requirements.",
+                "content_hash": page["content_hash"],
+                "embedding_version": "test-v1",
+                "vector": [0.3, 0.4],
+                "indexed_at": datetime.now(UTC).isoformat(),
+            }
+        ]
+    )
+    store.create_research_job(
+        session_id,
+        {"status": "complete", "phase": "ready", "progress": 100, "summary_revision": 1},
+    )
+    return document, page
+
+
+def test_delete_removes_all_private_research_data_and_keeps_public_cache(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document, page = _seed_session_private_data(store, session_id)
+    document_path = store.document_path(session_id, document["id"])
+
+    response = client.delete(f"/api/sessions/{session_id}")
+
+    assert response.status_code == 204
+    assert not document_path.exists()
+    with sqlite3.connect(store.db_path) as db:
+        for table in (
+            "documents",
+            "profiles",
+            "candidates",
+            "session_candidate_sources",
+            "private_pdf_vectors",
+            "advisor_states",
+            "advisor_turns",
+            "research_jobs",
+        ):
+            assert db.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session_id,)
+            ).fetchone()[0] == 0, table
+        assert db.execute(
+            "SELECT COUNT(*) FROM shared_official_pages WHERE id=?", (page["id"],)
+        ).fetchone()[0] == 1
+        assert db.execute(
+            "SELECT COUNT(*) FROM shared_page_vectors WHERE page_id=?", (page["id"],)
+        ).fetchone()[0] == 1
+
+
+def test_expired_session_is_purged_while_api_process_remains_running(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    session_id = store.create_session()
+    document, page = _seed_session_private_data(store, session_id)
+    document_path = store.document_path(session_id, document["id"])
+    previous_store = getattr(app.state, "store", None)
+    app.state.store = store
+    monkeypatch.setattr(config, "get_settings", lambda: _test_settings())
+    monkeypatch.setattr(api_main, "SESSION_CLEANUP_INTERVAL_SECONDS", 0.01, raising=False)
+    try:
+        with TestClient(app):
+            with sqlite3.connect(store.db_path) as db:
+                db.execute(
+                    "UPDATE sessions SET created_at=? WHERE id=?",
+                    ((datetime.now(UTC) - timedelta(hours=25)).strftime("%Y-%m-%d %H:%M:%S"), session_id),
+                )
+            deadline = time.monotonic() + 1
+            while store.session_exists(session_id) and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        assert not store.session_exists(session_id)
+        assert not document_path.exists()
+        with sqlite3.connect(store.db_path) as db:
+            for table in (
+                "documents",
+                "profiles",
+                "candidates",
+                "session_candidate_sources",
+                "private_pdf_vectors",
+                "advisor_states",
+                "advisor_turns",
+                "research_jobs",
+            ):
+                assert db.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE session_id=?", (session_id,)
+                ).fetchone()[0] == 0, table
+            assert db.execute(
+                "SELECT COUNT(*) FROM shared_official_pages WHERE id=?", (page["id"],)
+            ).fetchone()[0] == 1
+            assert db.execute(
+                "SELECT COUNT(*) FROM shared_page_vectors WHERE page_id=?", (page["id"],)
+            ).fetchone()[0] == 1
+    finally:
+        app.state.store = previous_store
 
 
 def test_upload_rejects_non_pdf_before_cloud_preflight(session_client, monkeypatch):

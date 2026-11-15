@@ -1,7 +1,9 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event, local
 
 import pytest
-
 from exangent.adapters.store import Store
 
 
@@ -26,6 +28,115 @@ def test_store_keeps_sessions_isolated_and_deletes_uploaded_files(tmp_path):
     assert not store.session_exists(alice)
     assert not path.exists()
     assert store.session_exists(bob)
+
+
+@pytest.mark.parametrize("operation", ["delete", "expiry"])
+def test_session_cleanup_serializes_file_enumeration_with_document_upload(
+    tmp_path, monkeypatch, operation
+):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    session_id = store.create_session()
+    if operation == "expiry":
+        with sqlite3.connect(store.db_path) as db:
+            db.execute(
+                "UPDATE sessions SET created_at=datetime('now', '-25 hours') WHERE id=?",
+                (session_id,),
+            )
+
+    upload_directory = store.upload_dir / session_id
+    upload_has_written_pdf = Event()
+    release_upload = Event()
+    cleanup_requested_write_lock = Event()
+    operation_context = local()
+    original_write_bytes = Path.write_bytes
+    original_connect = sqlite3.connect
+
+    def pause_pdf_write(path, content):
+        result = original_write_bytes(path, content)
+        if path.parent == upload_directory:
+            upload_has_written_pdf.set()
+            if not release_upload.wait(timeout=5):
+                raise TimeoutError("test did not release the in-progress upload")
+        return result
+
+    class TrackingConnection(sqlite3.Connection):
+        def execute(self, statement, *args, **kwargs):
+            if (
+                getattr(operation_context, "active", False)
+                and statement.strip().upper() == "BEGIN IMMEDIATE"
+            ):
+                cleanup_requested_write_lock.set()
+            return super().execute(statement, *args, **kwargs)
+
+    def tracking_connect(*args, **kwargs):
+        kwargs["factory"] = TrackingConnection
+        return original_connect(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_bytes", pause_pdf_write)
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+
+    def clean_session():
+        operation_context.active = True
+        try:
+            if operation == "expiry":
+                return store.cleanup_expired()
+            store.delete_session(session_id)
+            return None
+        finally:
+            operation_context.active = False
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        upload = workers.submit(store.add_document, session_id, "during-delete.pdf", b"private bytes")
+        assert upload_has_written_pdf.wait(timeout=2)
+        cleanup = workers.submit(clean_session)
+        requested_lock_before_upload_commit = cleanup_requested_write_lock.wait(timeout=2)
+        release_upload.set()
+
+        uploaded_document = upload.result(timeout=5)
+        cleanup_result = cleanup.result(timeout=5)
+
+    assert requested_lock_before_upload_commit
+    assert cleanup_result == (1 if operation == "expiry" else None)
+    assert uploaded_document["created"] is True
+    assert not store.session_exists(session_id)
+    assert not upload_directory.exists()
+
+
+def test_upload_rechecks_session_after_waiting_for_delete(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    session_id = store.create_session()
+    upload_passed_initial_session_check = Event()
+    continue_upload = Event()
+    upload_context = local()
+    original_session_exists = store.session_exists
+
+    def pause_after_initial_session_check(checked_session_id):
+        exists = original_session_exists(checked_session_id)
+        if getattr(upload_context, "active", False) and exists:
+            upload_passed_initial_session_check.set()
+            if not continue_upload.wait(timeout=5):
+                raise TimeoutError("test did not resume the in-progress upload")
+        return exists
+
+    monkeypatch.setattr(store, "session_exists", pause_after_initial_session_check)
+
+    def upload_after_check():
+        upload_context.active = True
+        try:
+            return store.add_document(session_id, "after-delete.pdf", b"private bytes")
+        finally:
+            upload_context.active = False
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        upload = workers.submit(upload_after_check)
+        assert upload_passed_initial_session_check.wait(timeout=2)
+        store.delete_session(session_id)
+        continue_upload.set()
+        with pytest.raises(KeyError, match="session not found"):
+            upload.result(timeout=5)
+
+    assert not store.session_exists(session_id)
+    assert not (store.upload_dir / session_id).exists()
 
 
 def test_store_reuses_identical_pdf_within_session(tmp_path):

@@ -1,7 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-
 from exangent.adapters.store import Store
 from exangent.domain import eligibility, geography, ranking
 from exangent.domain.models import (

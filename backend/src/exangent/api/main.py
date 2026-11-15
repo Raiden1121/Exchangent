@@ -1,5 +1,7 @@
+import asyncio
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
@@ -12,17 +14,34 @@ from exangent.api.routes.sessions import router as sessions_router
 from exangent.config import ROOT, get_settings
 from exangent.services.azure_preflight import readiness
 
+SESSION_CLEANUP_INTERVAL_SECONDS = 60
+logger = logging.getLogger(__name__)
+
+
+async def _cleanup_expired_sessions(store: Store) -> None:
+    while True:
+        await asyncio.sleep(SESSION_CLEANUP_INTERVAL_SECONDS)
+        try:
+            await asyncio.to_thread(store.cleanup_expired)
+        except Exception:
+            logger.exception("Expired local session cleanup failed.")
+
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    if getattr(application.state, "store", None) is None:
+    store = getattr(application.state, "store", None)
+    if store is None:
         local_dir = ROOT / ".local"
         store = Store(local_dir / "exangent.sqlite", local_dir / "uploads")
-        store.cleanup_expired()
-        application.state.store = store
+    store.cleanup_expired()
+    application.state.store = store
+    cleanup_task = asyncio.create_task(_cleanup_expired_sessions(store))
     try:
         yield
     finally:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
         advisor_service = getattr(application.state, "advisor_service", None)
         foundry_agent = getattr(advisor_service, "foundry_agent", None)
         close = getattr(foundry_agent, "close", None)

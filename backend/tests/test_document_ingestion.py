@@ -1,11 +1,10 @@
 from io import BytesIO
 
 import pytest
-from pypdf import PdfWriter
-from pypdf.annotations import Link
-
 from exangent.adapters.azure import document_intelligence
 from exangent.services import document_ingestion
+from pypdf import PdfWriter
+from pypdf.annotations import Link
 
 
 def call_validator(content: bytes, filename: str, existing_pages: int = 0):

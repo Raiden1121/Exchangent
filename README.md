@@ -1,92 +1,107 @@
 # Exangent：交換學校推薦與證據問答
 
-**分階段實作中的交換學校推薦與證據問答專題。**使用者可透過逐題訪談提供 GPA、托福／雅思／英檢等申請事實及自由文字偏好，例如「我想交換的時候可以去附近國家」。申請者可修正並確認摘要，也會上傳母校交換簡章與合作校清單；系統只從核對後的清單推薦學校。研究官網時可共用已擷取的公開頁面，個人資料與 PDF 各自隔離，再以 RAG 提供有 PDF 頁碼或網頁 URL 的回答。
+Exangent 協助交換申請者整理申請資料、核對母校 PDF 中的合作校列、查找主辦校官網條件，再以有來源的資格檢查、偏好排序和問答整理結果。它不是錄取判定，也不提供即時名額保證。
 
-> **目前進度：**Foundation Task 1–3、Plan 02 Task 1–3，以及 Plan 03 Task 1–5 的後端實作與固定資料測試已完成。Plan 03 包含逐題訪談與摘要確認、共用官方頁面及使用階段授權、安全網路研究、SQLite 向量檢索，以及帶來源核對的問答。Plan 02 的真實 Azure 文件解析核對仍待執行；Plan 04 的資格判定與偏好排序尚未開始；Plan 05 的前端流程整合和展示尚未開始。真實 Azure 端到端驗收也尚未執行。固定資料測試不等於前端完整流程或 Azure 服務已驗證。
+## 目前狀態
 
-## 專案結構
+目前本機介面已串接逐題訪談、摘要確認、PDF 上傳及合作校列核對、官網研究與來源審核、必要條件追問、資格結果與偏好排序、引用問答，以及刪除／到期清理工作階段。研究只接受已確認摘要與已核對的 PDF 學校列；官網資料必須由使用者在本次工作階段審核。資格依固定規則判定，偏好只排序符合資格的學校。
 
-```text
-Exangent/
-├── .env.example                 # Azure 服務設定欄位；不含金鑰
-├── backend/
-│   ├── pyproject.toml
-│   ├── src/exangent/
-│   │   ├── api/                  # FastAPI 使用階段、文件、訪談、研究與問答 API
-│   │   ├── domain/               # 資料模型；資格判定與排序待 Plan 04
-│   │   ├── services/             # 文件處理、訪談、網路研究、檢索與回答
-│   │   └── adapters/             # Azure 整合、頁面擷取、SQLite 儲存
-│   └── tests/                   # 使用階段、文件與固定資料 Agent／RAG 測試
-├── frontend/
-│   ├── src/api/                 # API client 骨架
-│   └── src/components/          # 現有靜態版面；完整工作流程待 Plan 05
-├── samples/README.md           # 示範 PDF 來源及人工核對方式
-└── docs/
-    ├── azure-nlp-map.md         # Azure 功能、NLP 技術與使用邊界
-    └── superpowers/
-        ├── specs/               # 專題設計與資料／API 契約
-        └── plans/               # 五階段可執行的 TDD plans
-```
+固定資料測試與本機瀏覽器流程不等於 Azure 服務已驗收。尚未完成的實際驗收包含：用 Azure Document Intelligence 對兩份 NCU 原始 PDF 逐列核對、確認各 Azure 資源與部署可用，以及執行完整的真實 Azure 展示。請勿把測試 fixture 或程式碼中已實作的 adapter 說成已成功呼叫 Azure。後續真實服務驗收依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 單獨記錄。
 
-完整設計見 [設計規格](docs/superpowers/specs/2026-11-03-exchange-advisor-design.md)，Azure 與 NLP 的逐項用途見 [技術對照](docs/azure-nlp-map.md)，依序執行的 plans 見 [計畫索引](docs/superpowers/README.md)。缺少 Azure 服務時，上傳仍可在本機保存 PDF，分析會回報具體服務缺口。
+## 本機需求與啟動
 
-## 輸入方式
-
-使用者流程規劃為 Agent 一次問一題，蒐集母校、學位／年級、科系、GPA 與滿分制、語言考試種類、總分／分項分數及考試日期。國籍、申請學期等條件若在官網研究後才發現，可再補問。國家喜好、預算、課程興趣、生活方式與旅遊想法可用自然語言回答。Plan 03 已完成後端訪談、跳過／修正及確認摘要介面；偏好只影響**符合資格學校的排序**，不會改寫 GPA 或語言門檻。前端尚未接上這段流程，資格判定與排序待 Plan 04。
-
-## 本機啟動與目前介面
-
-需要 Python 3.12、Node.js 20.19 以上（20.x）或 22.12 以上與 npm。以下指令在兩個終端機分別執行；前端和 API 都只綁定本機 `127.0.0.1`。
-
-終端機 A：
+需要 Python 3.12–3.14、Node.js 20.19 以上（20.x）或 22.12 以上，以及 npm。首次設定時在專案根目錄建立 `.env`；預設不會呼叫 Azure：
 
 ```bash
-cd /Users/ray/Desktop/Exangent/backend
+cd /path/to/Exangent
+cp .env.example .env
+```
+
+**終端機 A：後端 API**
+
+```bash
+cd /path/to/Exangent/backend
 python3 -m venv .venv
 .venv/bin/python -m pip install -e '.[azure,dev]'
 .venv/bin/uvicorn exangent.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-終端機 B：
+**終端機 B：前端**
 
 ```bash
-cd /Users/ray/Desktop/Exangent/frontend
+cd /path/to/Exangent/frontend
 npm ci
-npm test
-npm run build
 npm run dev
 ```
 
-開啟 `http://127.0.0.1:5173/`；API 的 `http://127.0.0.1:8000/api/health` 只回報程序與設定欄位狀態，**不代表 Azure 服務連線成功**。前端目前仍是靜態版面，尚未串接後端訪談、上傳核對、研究、推薦與問答流程。
+開啟 <http://127.0.0.1:5173/>。Vite 將同源 `/api` 請求代理至 `127.0.0.1:8000`，所以瀏覽器不需要跨來源設定。後端 API 為 <http://127.0.0.1:8000/api/health>。
 
-## Azure 前置條件與費用界線
-
-實作時預定使用 Azure Document Intelligence `prebuilt-layout` 擷取 PDF 頁碼與表格；Azure Language 的 NER 找出文字中具名地點、Text PII 遮蔽個資、擷取式摘要協助閱讀公開網頁；Azure OpenAI 的結構化輸出理解「附近國家」等偏好、embedding 做語意檢索、chat 模型做引用回答；Foundry Web Search 發現目標校官方頁面。資格判定維持本機規則，向量與文件片段存在本機 SQLite，不建 Azure AI Search。每個功能的輸入、輸出、NLP 技術與限制在 [技術對照](docs/azure-nlp-map.md) 詳列。
-
-`.env.example` 列出需要的端點、金鑰與部署名稱。待有可用的學生／試用額度時，在專案根目錄複製為 `.env` 並填入；`.env` 已忽略，不應加入版本控制。`/api/health` 只檢查設定值是否存在，回傳缺少欄位名稱；它不會連線 Azure，也不代表服務或部署可用。專案不會自動建立付費資源；服務缺少時記錄為受阻，不把固定資料測試當成 Azure 成功紀錄。
-
-### Azure Portal 人工預檢（不送出服務請求）
-
-在開始真實驗收前，先用 Azure Portal 與 Foundry 入口檢查下列資料。此清單只查看現有訂閱與資源；不要建立資源或模型部署，也不要在 Playground 送出提示、執行 Document Intelligence／Language 範例請求，或執行 Web Search。這些操作可能產生用量費用。Foundry Web Search 的[官方文件](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-search)說明其額外費用與資料處理條款；建立或使用前先確認費用與資料流。
-
-- [ ] **訂閱與額度：**在 Azure Portal 確認使用中的訂閱、學生／試用額度餘額與到期日、支出限制及可查看帳單的權限。無法查看的項目標記「未知」，不要用服務請求試探。
-- [ ] **Document Intelligence：**只查看既有資源的狀態、區域、Endpoint／Key 是否可取得，以及目前方案是否支援 Layout。不要建立資源或送出 PDF。
-- [ ] **Azure Language：**只查看既有資源的狀態、區域與 Endpoint／Key；另確認 NER、Text PII、擷取式摘要的支援情形、限制與計價。不要送出含個資或測試文字的請求。
-- [ ] **Azure OpenAI／Foundry 模型：**只查看既有聊天與 embedding 部署的名稱、模型版本、區域、狀態及配額。依目前的[結構化輸出文件](https://learn.microsoft.com/en-us/azure/ai-services/openai/how-to/structured-outputs)確認部署模型與 API 版本是否支援；設定檢查本身不會驗證支援情形。
-- [ ] **Foundry Web Search：**確認專案與搜尋工具是否已存在、帳戶是否有使用權限，並閱讀費用與資料處理條款。健康檢查只知道專案 Endpoint 是否有填，不能判斷搜尋工具已設定或可用。
-- [ ] **本機設定：**只在本機 `.env` 填入已確認的設定；不要把金鑰貼到 README、測試輸出或問題回報。預檢 API 只回傳設定狀態與缺少的環境變數名稱，不會回傳 Endpoint 或 Key。
-
-## 示範資料與驗收邊界
-
-兩份示範 PDF 的路徑與人工核對方式見 [samples/README.md](samples/README.md)。`docs/` 有與 Downloads 原檔內容相同的副本。後端已完成 PDF 上傳驗證、文件解析／規則草稿介面，以及 Plan 03 的研究與 RAG 問答服務；固定資料測試不代表 Azure Document Intelligence 已成功解析這兩份 PDF。真實 Azure 解析核對仍待執行，前端也尚未接通上傳與完整流程。
-
-後端測試（含 PDF 上傳限制、使用階段隔離、訪談、固定資料網路研究、檢索與引用問答）可用以下指令執行：
+測試與正式建置指令：
 
 ```bash
-cd /Users/ray/Desktop/Exangent/backend
-.venv/bin/pytest -q
+cd /path/to/Exangent/backend
+.venv/bin/python -m pytest -q
+.venv/bin/ruff check src tests
 ```
 
-前端測試可用 `cd /Users/ray/Desktop/Exangent/frontend && npm test` 執行：React smoke test 驗證目前靜態版面，API client 測試驗證本機 API 位址及型別化錯誤結果。`npm run build` 驗證 TypeScript 與 Vite 打包。這些檢查不代表前後端完整流程已串接；Plan 04 推薦功能、Plan 05 前端流程，以及真實 Azure 呼叫仍未完成或驗收。
+```bash
+cd /path/to/Exangent/frontend
+npm test
+npm run build
+```
 
-Plan 05 仍須將固定資料自動測試、瀏覽器操作及實際 Azure 呼叫分開記錄。網站的「符合」僅表示依使用者提供且核對的文件、已確認的目標校來源和個人條件比對符合，不代表交換錄取或即時名額保證。
+本機資料存於專案 `.local/exangent.sqlite` 和 `.local/uploads/`。每個瀏覽器分頁在 `sessionStorage` 保存自己的 session ID；關閉分頁只會忘記該 ID，不會立即刪除伺服器資料。使用頁首「刪除本次資料」可刪除並重設目前分頁的工作階段。
+
+## Azure 設定
+
+設定值放在專案根目錄 `.env`，範例欄位見 [`.env.example`](.env.example)。端點請從各資源或 Foundry 專案入口複製，不要把金鑰寫入程式碼或提交 `.env`。
+
+| 環境變數 | 填入內容 |
+| --- | --- |
+| `AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT` | Document Intelligence 資源的 base endpoint（例如 `https://<resource>.cognitiveservices.azure.com/`）；adapter 呼叫 `prebuilt-layout`。 |
+| `AZURE_DOCUMENT_INTELLIGENCE_KEY` | 該資源的 Key。 |
+| `AZURE_LANGUAGE_ENDPOINT` | Language 資源的 endpoint（通常為 `https://<resource>.cognitiveservices.azure.com/`；以 Portal 顯示值為準）。 |
+| `AZURE_LANGUAGE_KEY` | 該資源的 Key；目前 adapter 使用 Text PII、NER 和可選的 extractive summary。[Azure 文件已將 summarization 列入需規劃遷移的 retiring Language 功能](https://learn.microsoft.com/en-us/azure/foundry/how-to/develop/sdk-overview)，真實展示前請確認替代服務與可用性。 |
+| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI 資源 base endpoint（例如 `https://<resource>.openai.azure.com/`），不要填部署 URL。 |
+| `AZURE_OPENAI_KEY` | 該資源的 Key。 |
+| `AZURE_CHAT_DEPLOYMENT` | 已建立且支援本專案所需 chat、工具呼叫／結構化輸出的部署名稱；不是基礎模型名稱。此部署也供 Foundry Agent 使用。 |
+| `AZURE_EMBEDDING_DEPLOYMENT` | 已建立的 embedding 部署名稱。 |
+| `AZURE_FOUNDRY_PROJECT_ENDPOINT` | Foundry **專案** endpoint，格式為 `https://<resource>.services.ai.azure.com/api/projects/<project>`；請以 Portal 提供的值為準，不要只填資源根 endpoint。 |
+| `AZURE_ENABLED` | 預設 `0`。只有確認服務、權限、資料處理條款及費用後，才改為 `true`。 |
+
+Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCredential`，不是 `.env` 金鑰欄位；本機可先以 `az login` 登入，並確認帳號有該 Foundry 專案所需權限。裝好 Python 環境後，若未啟用 Azure，Agent、文件解析、向量生成或問答會回報服務未啟用；有效 PDF 仍可本機保存及人工核對。
+
+`/api/health` 只回報設定欄位是否有值，以及 `verification_status: not_performed`。它不會連線 Azure、確認部署功能或驗證額度；欄位齊全不等於服務可用。模型名稱、API 版本、區域、配額及服務權限須在實際使用前逐項確認。請勿為了讓展示通過而自動建立 Azure 資源或付費部署。
+
+## 資料流、費用與保留期限
+
+- 使用者回答原文會送至 Azure Language 執行 PII 遮蔽與 NER；遮蔽後文字送至 Foundry Agent，仍可能包含 GPA 或考試分數。PII 遮蔽可能漏掉個資，展示時使用假姓名、假電話和假成績。
+- 啟用 PDF 分析時，PDF 內容會送至 Document Intelligence。PDF 片段與公開頁面片段的 embedding 會送至 Azure OpenAI；向量和工作階段資料保存在本機 SQLite。
+- Foundry Web Search 的查詢由核對過的學校名稱和固定的一般主題組成，不送入回答原句、成績、數字預算或 PDF 文字。Web Search 使用 Grounding with Bing，會依 Microsoft 文件所述產生額外費用，且傳送資料適用其獨立條款與隱私聲明；資料會流至 Azure 合規及地理邊界之外。啟用前先閱讀 [Web Search 費用與資料邊界](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-search) 和 [Web grounding 概覽](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-overview)，確認可用額度及資料政策。
+- 後端將私有對話、摘要、PDF、候選校、來源核准、研究工作及私有 PDF 向量保存在本機。手動刪除或到期清理會移除這些資料及 PDF 檔；共用的公開官網版本和向量保留供之後工作階段重用。Azure 服務本身的資料處理與保留仍依各服務條款，不能由本機刪除 API 代替。
+- 工作階段自建立起 24 小時到期。後端啟動時先清理一次，運作中每 60 秒再掃描；後端停機期間不會執行背景工作，重啟時會先清除已到期資料。建立 session 的 API 會回傳 `expires_at`。
+
+## 常見狀況
+
+| 現象或訊息 | 檢查方式 |
+| --- | --- |
+| 「無法連線到本機 Exangent API，請確認後端服務已啟動。」 | 確認終端機 A 正常運行，並以 `http://127.0.0.1:8000/api/health` 檢查 API 程序。 |
+| 健康檢查顯示 `configuration_status: incomplete` | 查看回應的 `missing` 欄位名稱並修正根目錄 `.env`。健康檢查不會回傳 Key。 |
+| `Azure services are disabled. Set AZURE_ENABLED=true ...` | 預設是刻意停用。確認額度、資料邊界與設定後才啟用；不要在未知額度下測試付費服務。 |
+| `Missing Foundry Agent settings`、`Missing Azure OpenAI ... settings` 或 `Missing Foundry Web Search settings` | 補齊錯誤訊息列出的 endpoint／deployment；Foundry 還需可用的 Azure Identity 與專案權限。 |
+| `Install the backend azure extra ...` | 在 `backend/` 重新執行 `.venv/bin/python -m pip install -e '.[azure,dev]'`。 |
+| PDF 顯示解析失敗或人工核對狀態 | 檢查 PDF 格式及 Azure Document Intelligence 設定；原檔仍留在本機工作階段，可人工檢視或稍後重試。 |
+| 「本次工作階段已不存在或已逾期」 | 到期資料已清除；重新載入頁面建立新的分頁工作階段。 |
+| 問答顯示「證據不足」或推薦標為 unknown | 目前核准來源未支持該條件；檢查缺少欄位、來源日期，或先核對更多正式資料，不要把 unknown 當作符合。 |
+
+多數文件、研究和問答業務錯誤會使用 HTTP 狀態與 `detail.code`／`detail.message`；部分 session 404 使用純文字 `detail`。前端不呈現伺服器原始錯誤本文。請回報狀態碼與不含個資、PDF 文字或金鑰的錯誤摘要。
+
+## 文件與展示
+
+- [兩份 NCU 示範 PDF 與核對步驟](samples/README.md)
+- [20 分鐘展示逐段腳本與一頁 NLP 對照投影片](docs/demo-script.md)
+- [Azure／NLP 技術、資料流與驗收狀態](docs/azure-nlp-map.md)
+- [系統設計規格](docs/superpowers/specs/2026-11-03-exchange-advisor-design.md)
+- [實作計畫索引](docs/superpowers/README.md)
+
+資格只根據經核對的母校規則、主辦校官方來源與已確認的個人事實；偏好只影響符合資格學校的排序。「附近國家」是標示清楚的粗略地理鄰接訊號，不代表交通、簽證或旅費可行。

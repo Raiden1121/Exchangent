@@ -3,7 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
-from exangent.adapters.store import Store
+from exangent.adapters.store import SESSION_TTL_HOURS, Store
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -18,7 +18,7 @@ def get_store(request: Request) -> Store:
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_session(store: Annotated[Store, Depends(get_store)]) -> dict[str, str]:
     session_id = store.create_session()
-    expires_at = datetime.now(UTC) + timedelta(hours=24)
+    expires_at = datetime.now(UTC) + timedelta(hours=SESSION_TTL_HOURS)
     return {"id": session_id, "expires_at": expires_at.isoformat()}
 
 

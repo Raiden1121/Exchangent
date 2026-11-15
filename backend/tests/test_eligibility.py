@@ -1,8 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from pydantic import ValidationError
-
 from exangent.domain.eligibility import evaluate_candidate
 from exangent.domain.models import (
     AdvisorDraft,
@@ -13,6 +11,7 @@ from exangent.domain.models import (
     Profile,
     Requirement,
 )
+from pydantic import ValidationError
 
 HOME = Evidence(kind="home_pdf", title="quota.pdf", page=2, excerpt="IELTS 6.5")
 HOST = Evidence(

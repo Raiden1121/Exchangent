@@ -12,6 +12,8 @@ section h2 { margin-top: 0; }
 section p { color: #637189; }
 .privacy-notice { display: block; margin-top: 18px; padding: 16px 18px; border: 1px solid #e2c987; border-radius: 12px; background: #fff8e8; color: #574316; line-height: 1.6; }
 .privacy-notice strong { display: block; margin-bottom: 4px; }
+.session-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 14px; }
+.session-actions p { margin: 0; color: #637189; font-size: .95rem; }
 .page-error, [role="alert"] { padding: 12px 14px; border-radius: 10px; background: #fff0ef; color: #8f2a20; }
 .phase-badge { display: inline-block; padding: 5px 10px; border-radius: 999px; background: #eaf0ff; color: #304b90; font-weight: 700; }
 .unresolved { padding: 10px 12px; border-left: 3px solid #d99b28; background: #fff8e8; }

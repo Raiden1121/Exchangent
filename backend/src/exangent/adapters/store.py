@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,8 @@ from exangent.domain.sources import (
     SourceProvenance,
     canonicalize_https_url,
 )
+
+SESSION_TTL_HOURS = 24
 
 
 class DocumentQuotaError(Exception):
@@ -269,6 +272,10 @@ class Store:
                 # Serialize quota checks with inserts, including requests handled by
                 # separate server workers that read the same earlier snapshot.
                 db.execute("BEGIN IMMEDIATE")
+                if db.execute(
+                    "SELECT 1 FROM sessions WHERE id=?", (session_id,)
+                ).fetchone() is None:
+                    raise KeyError("session not found")
                 documents = db.execute(
                     "SELECT id, filename, sha256, page_count FROM documents "
                     "WHERE session_id=?",
@@ -329,6 +336,10 @@ class Store:
         except BaseException:
             if created_path is not None:
                 created_path.unlink(missing_ok=True)
+                try:
+                    created_path.parent.rmdir()
+                except OSError:
+                    pass
             raise
 
     def get_documents(self, session_id: str) -> list[dict]:
@@ -1438,22 +1449,35 @@ class Store:
     def _candidate_source_dict(row: sqlite3.Row) -> dict:
         return SessionCandidateSource.model_validate(dict(row)).model_dump(mode="json")
 
-    def delete_session(self, session_id: str) -> None:
-        self._require_session(session_id)
-        paths = [self.document_path(session_id, doc["id"]) for doc in self.get_documents(session_id)]
-        with self._db() as db:
-            db.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+    def _remove_session_uploads(self, session_id: str, paths: list[Path]) -> None:
         for path in paths:
             path.unlink(missing_ok=True)
         directory = self.upload_dir / session_id
-        if directory.exists():
-            directory.rmdir()
+        if directory.is_symlink():
+            directory.unlink(missing_ok=True)
+        elif directory.exists():
+            shutil.rmtree(directory)
 
-    def cleanup_expired(self, max_age_hours: int = 24) -> int:
+    def delete_session(self, session_id: str) -> None:
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM sessions WHERE id=?", (session_id,)
+            ).fetchone() is None:
+                raise KeyError("session not found")
+            rows = db.execute(
+                "SELECT path FROM documents WHERE session_id=?", (session_id,)
+            ).fetchall()
+            paths = [Path(row["path"]) for row in rows]
+            db.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            self._remove_session_uploads(session_id, paths)
+
+    def cleanup_expired(self, max_age_hours: int = SESSION_TTL_HOURS) -> int:
         if max_age_hours < 0:
             raise ValueError("max_age_hours must be non-negative")
 
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             expired = db.execute(
                 "SELECT id FROM sessions "
                 "WHERE datetime(created_at) <= datetime('now', ?)",
@@ -1465,19 +1489,16 @@ class Store:
 
             placeholders = ",".join("?" for _ in session_ids)
             rows = db.execute(
-                f"SELECT path FROM documents WHERE session_id IN ({placeholders})",
+                f"SELECT session_id, path FROM documents WHERE session_id IN ({placeholders})",
                 session_ids,
             ).fetchall()
-            paths = [Path(row["path"]) for row in rows]
+            paths_by_session: dict[str, list[Path]] = {session_id: [] for session_id in session_ids}
+            for row in rows:
+                paths_by_session[row["session_id"]].append(Path(row["path"]))
             db.execute(
                 f"DELETE FROM sessions WHERE id IN ({placeholders})",
                 session_ids,
             )
-
-        for path in paths:
-            path.unlink(missing_ok=True)
-        for session_id in session_ids:
-            directory = self.upload_dir / session_id
-            if directory.exists():
-                directory.rmdir()
+            for session_id in session_ids:
+                self._remove_session_uploads(session_id, paths_by_session[session_id])
         return len(session_ids)

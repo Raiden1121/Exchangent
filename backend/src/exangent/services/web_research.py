@@ -11,7 +11,13 @@ from urllib.parse import urlsplit
 from exangent.adapters.azure.foundry_web import FoundryWebSearchUnavailable
 from exangent.adapters.page_reader import PageReadError
 from exangent.adapters.store import ResearchJobConflict, Store
-from exangent.domain.models import AdvisorState, ResearchRequest
+from exangent.domain.eligibility import evaluate
+from exangent.domain.models import (
+    AdvisorState,
+    Evidence,
+    MissingFieldPrompt,
+    ResearchRequest,
+)
 from exangent.domain.sources import (
     PAGE_TOPIC_CLASSES,
     SharedOfficialPage,
@@ -112,6 +118,7 @@ class WebResearchService:
                     "candidate_ids": selected_ids,
                     "outcomes": [],
                     "missing_facts": [],
+                    "missing_fields": [],
                     "approval_requests": [],
                     "source_coverage": {
                         "ready": 0,
@@ -135,7 +142,11 @@ class WebResearchService:
         if state_data is None:
             raise KeyError("advisor state not found")
         state = AdvisorState.model_validate(state_data)
-        if state.summary_revision != job["summary_revision"] or state.confirmed_at is None:
+        if (
+            state.summary_revision != job["summary_revision"]
+            or state.confirmed_at is None
+            or state.confirmed_facts is None
+        ):
             return self.store.update_research_job(
                 session_id,
                 job_id,
@@ -145,6 +156,7 @@ class WebResearchService:
         self.store.update_research_job(session_id, job_id, {"status": "running", "phase": "research"})
         outcomes: list[dict] = []
         missing_slots: list[str] = []
+        missing_fields: list[dict] = []
         for position, candidate_id in enumerate(job["candidate_ids"], start=1):
             latest_state = self.store.get_advisor_state(session_id)
             if (
@@ -171,6 +183,28 @@ class WebResearchService:
                 ]
                 outcome, approved_texts = self._research_candidate(session_id, candidate_for_research)
                 missing_slots.extend(self._missing_fact_slots(state, approved_texts))
+                missing_fields.extend(
+                    prompt.model_dump(mode="json")
+                    for prompt in self._missing_field_prompts(
+                        state,
+                        candidate_id,
+                        approved_texts,
+                        outcome.get("sources", []),
+                    )
+                )
+                context = self.store.get_candidate_eligibility_context(
+                    session_id, candidate_id, now=self.now()
+                )
+                eligibility_result = evaluate(
+                    state.confirmed_facts,
+                    context["candidate"],
+                    context["home_rules"],
+                    context["host_rules"],
+                    context["evidence_state"],
+                )
+                for prompt in eligibility_result.missing_fields:
+                    missing_slots.append(prompt.field)
+                    missing_fields.append(prompt.model_dump(mode="json"))
             outcomes.append(outcome)
             self.store.update_research_job(
                 session_id,
@@ -181,12 +215,22 @@ class WebResearchService:
                     "progress": position,
                     "outcomes": outcomes,
                     "missing_facts": list(dict.fromkeys(missing_slots)),
+                    "missing_fields": self._dedupe_missing_fields(missing_fields),
                 },
             )
 
         missing_slots = list(dict.fromkeys(missing_slots))
+        missing_fields = self._dedupe_missing_fields(missing_fields)
         pending_approval = any(outcome["status"] == "awaiting_approval" for outcome in outcomes)
         next_phase = "research" if pending_approval else ("follow_up" if missing_slots else "ready")
+        pending_prompts = (
+            self._pending_requirement_prompts(missing_fields)
+            if next_phase == "follow_up"
+            else []
+        )
+        next_field = pending_prompts[0].field if pending_prompts else (
+            missing_slots[0] if next_phase == "follow_up" else None
+        )
         latest_state_data = self.store.get_advisor_state(session_id)
         if (
             latest_state_data is None
@@ -205,8 +249,16 @@ class WebResearchService:
         updated_state = state.model_copy(
             update={
                 "phase": next_phase,
-                "pending_field": missing_slots[0] if next_phase == "follow_up" else None,
-                "pending_question": self._follow_up_question(missing_slots[0]) if next_phase == "follow_up" else None,
+                "pending_field": next_field,
+                "pending_question": (
+                    pending_prompts[0].question
+                    if pending_prompts
+                    else self._follow_up_question(next_field)
+                    if next_phase == "follow_up"
+                    else None
+                ),
+                "pending_prompts": pending_prompts,
+                "unresolved": missing_slots,
                 "research_status": "running" if pending_approval else "complete",
                 "research_revision": None if pending_approval else state.summary_revision,
             },
@@ -229,6 +281,7 @@ class WebResearchService:
                 "progress": len(outcomes),
                 "outcomes": outcomes,
                 "missing_facts": missing_slots,
+                "missing_fields": missing_fields,
                 "approval_requests": approval_requests,
                 "source_coverage": coverage,
                 "message": (
@@ -307,6 +360,7 @@ class WebResearchService:
             outcomes = job.get("outcomes", [])
             changed = False
             discovered: list[str] = []
+            discovered_fields: list[dict] = []
             for outcome in outcomes:
                 if outcome.get("candidate_id") != candidate_id:
                     continue
@@ -329,6 +383,31 @@ class WebResearchService:
                             discovered.extend(
                                 self._missing_fact_slots(state, [page["public_text"]])
                             )
+                            discovered_fields.extend(
+                                prompt.model_dump(mode="json")
+                                for prompt in self._missing_field_prompts(
+                                    state,
+                                    candidate_id,
+                                    [page["public_text"]],
+                                    [source_info],
+                                )
+                            )
+                            if state.confirmed_facts is not None:
+                                context = self.store.get_candidate_eligibility_context(
+                                    session_id, candidate_id, now=self.now()
+                                )
+                                eligibility_result = evaluate(
+                                    state.confirmed_facts,
+                                    context["candidate"],
+                                    context["home_rules"],
+                                    context["host_rules"],
+                                    context["evidence_state"],
+                                )
+                                for prompt in eligibility_result.missing_fields:
+                                    discovered.append(prompt.field)
+                                    discovered_fields.append(
+                                        prompt.model_dump(mode="json")
+                                    )
                         else:
                             source_info["freshness"] = "expired"
                     elif decision == "rejected":
@@ -372,6 +451,9 @@ class WebResearchService:
                     ]
 
             missing = list(dict.fromkeys([*job.get("missing_facts", []), *discovered]))
+            missing_fields = self._dedupe_missing_fields(
+                [*job.get("missing_fields", []), *discovered_fields]
+            )
             approval_requests = self._approval_requests(outcomes)
             pending_approval = bool(approval_requests)
             refresh_required = any(
@@ -384,16 +466,28 @@ class WebResearchService:
                 if missing
                 else "ready"
             )
+            pending_prompts = (
+                self._pending_requirement_prompts(missing_fields)
+                if phase == "follow_up"
+                else []
+            )
+            next_field = pending_prompts[0].field if pending_prompts else (
+                missing[0] if phase == "follow_up" else None
+            )
             if state.summary_revision == job.get("summary_revision"):
                 updated_state = state.model_copy(
                     update={
                         "phase": phase,
-                        "pending_field": missing[0] if phase == "follow_up" else None,
+                        "pending_field": next_field,
                         "pending_question": (
-                            self._follow_up_question(missing[0])
+                            pending_prompts[0].question
+                            if pending_prompts
+                            else self._follow_up_question(next_field)
                             if phase == "follow_up"
                             else None
                         ),
+                        "pending_prompts": pending_prompts,
+                        "unresolved": missing,
                         "research_status": (
                             "running"
                             if pending_approval
@@ -430,6 +524,7 @@ class WebResearchService:
                     "phase": phase,
                     "outcomes": outcomes,
                     "missing_facts": missing,
+                    "missing_fields": missing_fields,
                     "approval_requests": approval_requests,
                     "source_coverage": self._coverage(outcomes),
                     "message": (
@@ -681,6 +776,9 @@ class WebResearchService:
 
     @staticmethod
     def _ready_outcome(candidate_id: str, school_id: str, page: dict, *, authorized: bool) -> dict:
+        canonical_url = page["canonical_url"]
+        content_hash = page.get("content_hash") or ""
+        fetched_at = page["fetched_at"]
         return {
             "candidate_id": candidate_id,
             "status": "ready" if authorized else "awaiting_approval",
@@ -688,12 +786,18 @@ class WebResearchService:
             "sources": [
                 {
                     "page_id": page["id"],
+                    "page_version": content_hash or page["id"],
+                    "content_hash": content_hash,
                     "school_id": school_id,
-                    "canonical_url": page["canonical_url"],
+                    "canonical_url": canonical_url,
                     "topic_class": page["topic_class"],
-                    "fetched_at": page["fetched_at"],
+                    "fetched_at": fetched_at,
                     "title": "Official school page",
                     "approval_status": "approved" if authorized else "pending",
+                    "source_read": True,
+                    "readable": bool(page.get("public_text", "").strip()),
+                    "requirements_covered": page["topic_class"] == "condition",
+                    "freshness": "fresh",
                 }
             ],
             "errors": [],
@@ -738,13 +842,114 @@ class WebResearchService:
         ]
 
     @staticmethod
-    def _coverage(outcomes: list[dict]) -> dict[str, int]:
+    def _coverage(outcomes: list[dict]) -> dict[str, Any]:
         return {
             "ready": sum(outcome.get("status") == "ready" for outcome in outcomes),
             "awaiting_approval": sum(outcome.get("status") == "awaiting_approval" for outcome in outcomes),
             "failed": sum(outcome.get("status") == "failed" for outcome in outcomes),
             "stale": sum(outcome.get("status") == "stale" for outcome in outcomes),
+            "pages": [
+                {
+                    "candidate_id": outcome["candidate_id"],
+                    "page_id": source["page_id"],
+                    "page_version": source.get("page_version", source.get("content_hash", "")),
+                    "source_id": f"host_web:{source['canonical_url']}",
+                    "url": source["canonical_url"],
+                    "topic_class": source["topic_class"],
+                    "fetched_at": source["fetched_at"],
+                    "approval_status": source["approval_status"],
+                    "source_read": source.get("source_read", True),
+                    "readable": source.get("readable", True),
+                    "freshness": source.get("freshness", "unknown"),
+                    "requirements_covered": source.get("requirements_covered", False),
+                }
+                for outcome in outcomes
+                for source in outcome.get("sources", [])
+            ],
         }
+
+    @classmethod
+    def _missing_field_prompts(
+        cls,
+        state: AdvisorState,
+        candidate_id: str,
+        texts: list[str],
+        sources: list[dict],
+    ) -> list[MissingFieldPrompt]:
+        if state.confirmed_facts is None:
+            return []
+        eligible_sources = [
+            source
+            for source in sources
+            if source.get("approval_status") == "approved"
+            and source.get("source_read", True)
+            and source.get("readable", True)
+            and source.get("freshness", "fresh") == "fresh"
+        ]
+        if not eligible_sources:
+            return []
+        text = " ".join(texts)
+        source = eligible_sources[0]
+        citation = Evidence(
+            kind="host_web",
+            title=str(source.get("title") or "Official school page"),
+            excerpt=cls._missing_fact_excerpt(text),
+            url=source.get("canonical_url"),
+            observed_at=source.get("fetched_at"),
+        )
+        return [
+            MissingFieldPrompt(
+                field=slot,
+                candidate_id=candidate_id,
+                question=cls._follow_up_question(slot),
+                reason="host_source_mentions_required_applicant_fact",
+                citations=[citation],
+            )
+            for slot in cls._missing_fact_slots(state, texts)
+        ]
+
+    @staticmethod
+    def _missing_fact_excerpt(text: str, *, max_chars: int = 320) -> str:
+        if len(text) <= max_chars:
+            return text
+        cues = (
+            "nationality", "citizenship", "passport", "semester", "academic term",
+            "year of study", "degree program", "major", "gpa", "toefl", "ielts",
+            "cefr", "language level",
+        )
+        folded = text.casefold()
+        position = min((folded.find(cue) for cue in cues if folded.find(cue) >= 0), default=0)
+        start = max(0, position - max_chars // 3)
+        return text[start : start + max_chars]
+
+    @staticmethod
+    def _dedupe_missing_fields(prompts: list[dict]) -> list[dict]:
+        unique: dict[tuple[str, str, str, str], dict] = {}
+        typed_groups: set[tuple[str, str, str]] = set()
+        for prompt in prompts:
+            citations = prompt.get("citations", [])
+            source_id = citations[0].get("url", "") if citations else ""
+            group = (prompt.get("field", ""), prompt.get("candidate_id", ""), source_id)
+            if prompt.get("requirement") is not None:
+                parsed = MissingFieldPrompt.model_validate(prompt)
+                rule_key = parsed.requirement.model_dump_json()
+                typed_groups.add(group)
+            else:
+                rule_key = ""
+            unique.setdefault((*group, rule_key), prompt)
+        return [
+            prompt
+            for (field, candidate_id, source_id, rule_key), prompt in unique.items()
+            if rule_key or (field, candidate_id, source_id) not in typed_groups
+        ]
+
+    @staticmethod
+    def _pending_requirement_prompts(prompts: list[dict]) -> list[MissingFieldPrompt]:
+        result = []
+        for prompt in prompts:
+            if prompt.get("requirement") is not None:
+                result.append(MissingFieldPrompt.model_validate(prompt))
+        return result
 
     @staticmethod
     def _missing_fact_slots(state: AdvisorState, texts: list[str]) -> list[str]:
@@ -760,16 +965,22 @@ class WebResearchService:
             ("major", ("field of study", "academic major", "discipline", "major requirement", "主修", "科系"), not facts.major),
             ("grade", ("gpa", "grade point average", "最低成績", "平均成績"), facts.grade is None),
             ("language_tests", ("toefl", "ielts", "language test", "english proficiency", "英語檢定"), not facts.language_tests),
+            ("language_levels", ("cefr", "language level", "proficiency level", "語言級別"), not facts.language_levels),
         )
         return [slot for slot, words, missing in cues if missing and any(word in combined for word in words)]
 
     @staticmethod
     def _follow_up_question(slot: str) -> str:
         questions = {
+            "home_institution": "你目前就讀哪一所大學？",
+            "degree": "你目前就讀的學位類別是什麼？",
             "nationality": "你的國籍或護照身份是什麼？",
             "term": "你預計申請哪一個交換學期？",
             "year": "你預計出發時會是大學幾年級？",
+            "major": "你的主修科系是什麼？",
             "grade": "你目前可提供的 GPA 或平均成績是多少？",
+            "grade_scale": "你的成績使用哪一種滿分或評分尺度？",
             "language_tests": "你有符合頁面要求的英語檢定成績嗎？",
+            "language_levels": "你目前可直接確認的 CEFR 語言級別與語言是什麼？",
         }
         return questions[slot]

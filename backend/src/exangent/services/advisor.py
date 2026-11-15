@@ -11,6 +11,7 @@ from exangent.adapters.azure.foundry_agent import (
 )
 from exangent.adapters.azure.language import LanguageServiceUnavailable
 from exangent.adapters.store import AdvisorConcurrencyError, Store
+from exangent.domain.eligibility import refresh_missing_requirement_prompts
 from exangent.domain.models import (
     AdvisorAgentProposal,
     AdvisorDraft,
@@ -20,6 +21,7 @@ from exangent.domain.models import (
     AdvisorTurnHistory,
     AdvisorTurnRequest,
     ConfirmedPreference,
+    MissingFieldPrompt,
     NamedEntity,
     ProfileFacts,
 )
@@ -66,7 +68,7 @@ class AdvisorService:
                 "The interview is no longer accepting answers.",
                 409,
             )
-        if (is_follow_up and state.follow_up_turn_count >= 5) or (
+        if (is_follow_up and state.follow_up_turn_count >= 5 and not state.pending_prompts) or (
             not is_follow_up and state.turn_count >= self.max_turns
         ):
             raise AdvisorRequestError(
@@ -130,6 +132,14 @@ class AdvisorService:
                     },
                     "unresolved": state.unresolved,
                     "pending_field": state.pending_field,
+                    "pending_prompts": [
+                        prompt.model_dump(mode="json")
+                        for prompt in state.pending_prompts
+                    ],
+                    "deferred_prompts": [
+                        prompt.model_dump(mode="json")
+                        for prompt in state.deferred_prompts
+                    ],
                 },
             )
             proposal = AdvisorAgentProposal.model_validate(proposed)
@@ -180,9 +190,39 @@ class AdvisorService:
             draft.preference_draft.redacted_texts.append(redacted_text)
         draft.preference_draft.entities.extend(entities)
 
+        pending_prompts = (
+            refresh_missing_requirement_prompts(state.pending_prompts, draft.facts)
+            if is_follow_up and state.pending_prompts
+            else []
+        )
+        deferred_prompts = (
+            refresh_missing_requirement_prompts(state.deferred_prompts, draft.facts)
+            if is_follow_up and state.deferred_prompts
+            else list(state.deferred_prompts)
+        )
+        if request.skip and is_follow_up and state.pending_prompts:
+            skipped_prompt = state.pending_prompts[0]
+            skipped_key = self._requirement_prompt_key(skipped_prompt)
+            skipped_prompts = [
+                prompt
+                for prompt in pending_prompts
+                if self._requirement_prompt_key(prompt) == skipped_key
+            ]
+            if skipped_prompts:
+                deferred_prompts = refresh_missing_requirement_prompts(
+                    [*deferred_prompts, *skipped_prompts], draft.facts
+                )
+                pending_prompts = [
+                    prompt
+                    for prompt in pending_prompts
+                    if self._requirement_prompt_key(prompt) != skipped_key
+                ]
+        deferred_fields = {prompt.field for prompt in deferred_prompts}
+
         unresolved = set(state.unresolved)
         unresolved.update(proposal.unresolved)
         unresolved.difference_update(updated_fields)
+        unresolved.update(deferred_fields)
         if proposal.question_field and proposal.question_field != "preferences":
             unresolved.add(proposal.question_field)
         if request.skip and state.pending_field != "preferences":
@@ -194,23 +234,48 @@ class AdvisorService:
 
         next_question = None if proposal.complete else proposal.question
         next_field = None if proposal.complete else proposal.question_field
+        ignored_deferred_question = (
+            is_follow_up and next_field is not None and next_field in deferred_fields
+        )
+        if ignored_deferred_question:
+            next_question = None
+            next_field = None
         phase = (
             ("ready" if proposal.complete else "follow_up")
             if is_follow_up
             else ("review" if proposal.complete else "intake")
         )
-        if is_follow_up and proposal.complete:
+        if is_follow_up and (proposal.complete or ignored_deferred_question):
             remaining = sorted(
                 field
                 for field in unresolved
-                if field in {"nationality", "term", "year", "grade", "language_tests", "major", "degree"}
+                if field in {
+                    "nationality",
+                    "term",
+                    "year",
+                    "grade",
+                    "grade_scale",
+                    "language_tests",
+                    "language_levels",
+                    "major",
+                    "degree",
+                }
                 and field not in updated_fields
+                and field not in deferred_fields
                 and not (request.skip and field == state.pending_field)
             )
             if remaining:
                 next_field = remaining[0]
                 next_question = self._follow_up_question(next_field)
                 phase = "follow_up"
+            elif ignored_deferred_question:
+                phase = "ready"
+        if pending_prompts:
+            pending_prompt = pending_prompts[0]
+            unresolved.add(pending_prompt.field)
+            next_field = pending_prompt.field
+            next_question = pending_prompt.question
+            phase = "follow_up"
         turn_count = state.turn_count + 1
         follow_up_turn_count = state.follow_up_turn_count + 1 if is_follow_up else state.follow_up_turn_count
         if not is_follow_up and not proposal.complete and turn_count >= self.max_turns:
@@ -219,8 +284,14 @@ class AdvisorService:
             phase = "review"
             next_question = None
             next_field = None
-        if is_follow_up and not proposal.complete and follow_up_turn_count >= 5:
-            if next_field and next_field != "preferences":
+        if is_follow_up and follow_up_turn_count >= 5:
+            if pending_prompts:
+                deferred_prompts = refresh_missing_requirement_prompts(
+                    [*deferred_prompts, *pending_prompts], draft.facts
+                )
+                unresolved.update(prompt.field for prompt in deferred_prompts)
+                pending_prompts = []
+            elif not proposal.complete and next_field and next_field != "preferences":
                 unresolved.add(next_field)
             phase = "ready"
             next_question = None
@@ -243,6 +314,8 @@ class AdvisorService:
                 "phase": phase,
                 "pending_question": next_question,
                 "pending_field": next_field,
+                "pending_prompts": pending_prompts if phase == "follow_up" else [],
+                "deferred_prompts": deferred_prompts,
                 "draft": draft,
                 "history": [
                     *state.history,
@@ -323,6 +396,8 @@ class AdvisorService:
                 "phase": phase,
                 "pending_question": None if phase == "review" else state.pending_question,
                 "pending_field": None if phase == "review" else state.pending_field,
+                "pending_prompts": [] if phase == "review" else state.pending_prompts,
+                "deferred_prompts": [] if phase == "review" else state.deferred_prompts,
                 "draft": AdvisorDraft(
                     facts=request.facts,
                     preference_draft=state.draft.preference_draft,
@@ -412,8 +487,8 @@ class AdvisorService:
         merged = facts.model_dump()
         merged.update(updates)
         validated = ProfileFacts.model_validate(merged)
-        for name, value in validated.model_dump().items():
-            setattr(facts, name, value)
+        for name in validated.__class__.model_fields:
+            setattr(facts, name, getattr(validated, name))
         return set(updates)
 
     def _validated_factors(
@@ -497,11 +572,20 @@ class AdvisorService:
             "term": "你預計申請哪一個交換學期？",
             "year": "你預計出發時會是大學幾年級？",
             "grade": "你目前可提供的 GPA 或平均成績是多少？",
+            "grade_scale": "你的成績使用哪一種滿分或評分尺度？",
             "language_tests": "你有符合頁面要求的英語檢定成績嗎？",
+            "language_levels": "你目前可直接確認的 CEFR 語言級別與語言是什麼？",
             "major": "你的主修科系是什麼？",
             "degree": "你目前就讀的學位類別是什麼？",
         }
         return questions[field]
+
+    @staticmethod
+    def _requirement_prompt_key(prompt: MissingFieldPrompt) -> tuple[str, str]:
+        requirement_key = (
+            prompt.requirement.model_dump_json() if prompt.requirement is not None else ""
+        )
+        return prompt.candidate_id, requirement_key
 
     def _history_entry(
         self,
@@ -558,6 +642,12 @@ class AdvisorService:
             "phase": state.phase,
             "question": state.pending_question,
             "question_field": state.pending_field,
+            "pending_prompts": [
+                prompt.model_dump(mode="json") for prompt in state.pending_prompts
+            ],
+            "deferred_prompts": [
+                prompt.model_dump(mode="json") for prompt in state.deferred_prompts
+            ],
             "draft": state.draft.model_dump(mode="json"),
             "history": [turn.model_dump(mode="json") for turn in state.history],
             "unresolved": state.unresolved,

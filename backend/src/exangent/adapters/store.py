@@ -636,6 +636,174 @@ class Store:
             candidates.append(data)
         return candidates
 
+    def get_candidate_eligibility_context(
+        self, session_id: str, candidate_id: str, *, now: datetime | None = None
+    ) -> dict:
+        """Assemble reviewed rules and current evidence metadata for one session candidate."""
+        self._require_session(session_id)
+        now = now or datetime.now(UTC)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must include a timezone")
+        now = now.astimezone(UTC)
+
+        with self._db() as db:
+            row = db.execute(
+                "SELECT candidates.data, candidates.document_id, documents.filename, "
+                "documents.sha256, documents.analysis_status, documents.rule_drafting_status, "
+                "documents.review_revision, documents.home_requirements, documents.created_at "
+                "FROM candidates JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE candidates.session_id=? AND candidates.id=?",
+                (session_id, candidate_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("candidate not found")
+
+            candidate = json.loads(row["data"])
+            candidate.update(
+                {
+                    "document_id": row["document_id"],
+                    "source_filename": row["filename"],
+                    "document_created_at": row["created_at"],
+                }
+            )
+            candidate_reviewed = (
+                row["analysis_status"] == "reviewed"
+                and candidate.get("home_reviewed") is True
+            )
+            home_document_rows = db.execute(
+                "SELECT id, filename, sha256, analysis_status, rule_drafting_status, "
+                "review_revision, home_requirements FROM documents "
+                "WHERE session_id=? ORDER BY created_at, id",
+                (session_id,),
+            ).fetchall()
+            linked_sources = db.execute(
+                "SELECT link.page_id, link.approval_status, link.provenance, "
+                "link.authorized_at, page.canonical_url, page.school_id, page.topic_class, "
+                "page.content_hash, page.fetched_at, page.public_text "
+                "FROM session_candidate_sources AS link "
+                "JOIN shared_official_pages AS page ON page.id=link.page_id "
+                "WHERE link.session_id=? AND link.candidate_id=? "
+                "ORDER BY page.topic_class, page.fetched_at DESC, page.id DESC",
+                (session_id, candidate_id),
+            ).fetchall()
+
+            host_sources = []
+            for source in linked_sources:
+                latest = db.execute(
+                    "SELECT content_hash, topic_class FROM shared_official_pages "
+                    "WHERE school_id=? AND canonical_url=? "
+                    "ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
+                    (source["school_id"], source["canonical_url"]),
+                ).fetchone()
+                try:
+                    fetched_at = datetime.fromisoformat(source["fetched_at"])
+                except (TypeError, ValueError):
+                    fetched_at = None
+                freshness = self._page_freshness(source["topic_class"], fetched_at, now)
+                host_sources.append(
+                    {
+                        "page_id": source["page_id"],
+                        "source_id": f"host_web:{source['canonical_url']}",
+                        "canonical_url": source["canonical_url"],
+                        "topic_class": source["topic_class"],
+                        "content_hash": source["content_hash"],
+                        "fetched_at": source["fetched_at"],
+                        "approval_status": source["approval_status"],
+                        "provenance": source["provenance"],
+                        "authorized_at": source["authorized_at"],
+                        "readable": bool(source["public_text"].strip()),
+                        "requirements_covered": source["topic_class"] == "condition",
+                        "current_version": (
+                            latest is not None
+                            and latest["content_hash"] == source["content_hash"]
+                            and latest["topic_class"] == source["topic_class"]
+                        ),
+                        "freshness": freshness,
+                    }
+                )
+
+        home_sources = []
+        home_rules = []
+        for document in home_document_rows:
+            home_sources.append(
+                {
+                    "document_id": document["id"],
+                    "source_id": f"home_pdf:document:{document['id']}",
+                    "filename": document["filename"],
+                    "content_hash": document["sha256"],
+                    "review_revision": int(document["review_revision"]),
+                    "reviewed": document["analysis_status"] == "reviewed",
+                    "rules_reviewed": (
+                        document["analysis_status"] == "reviewed"
+                        and document["rule_drafting_status"] == "reviewed"
+                    ),
+                }
+            )
+            home_rules.extend(
+                self._bind_home_rule_sources(
+                    json.loads(document["home_requirements"]), document["id"]
+                )
+            )
+        candidate_rules = candidate.get("requirements", [])
+        home_rules.extend(
+            self._bind_home_rule_sources(
+                [
+                    rule
+                    for rule in candidate_rules
+                    if isinstance(rule, dict) and rule.get("side") == "home"
+                ],
+                row["document_id"],
+            )
+        )
+        host_rules = [
+            rule for rule in candidate_rules if isinstance(rule, dict) and rule.get("side") == "host"
+        ]
+        return {
+            "candidate": candidate,
+            "home_rules": home_rules,
+            "host_rules": host_rules,
+            "evidence_state": {
+                "candidate_reviewed": candidate_reviewed,
+                "home_sources": home_sources,
+                "host_sources": host_sources,
+            },
+        }
+
+    @classmethod
+    def _bind_home_rule_sources(
+        cls, rules: list[dict], document_id: str
+    ) -> list[dict]:
+        source_id = f"home_pdf:document:{document_id}"
+        bound_rules = []
+        for raw_rule in rules:
+            if not isinstance(raw_rule, dict):
+                continue
+            rule = dict(raw_rule)
+            evidence = rule.get("evidence")
+            if (
+                rule.get("side") == "home"
+                and isinstance(evidence, dict)
+                and evidence.get("kind") == "home_pdf"
+            ):
+                rule["source_id"] = source_id
+            for group_name in ("all_of", "any_of"):
+                children = rule.get(group_name)
+                if isinstance(children, list):
+                    rule[group_name] = cls._bind_home_rule_sources(children, document_id)
+            bound_rules.append(rule)
+        return bound_rules
+
+    @staticmethod
+    def _page_freshness(topic_class: str, fetched_at: datetime | None, now: datetime) -> str:
+        if fetched_at is None or fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
+            return "unknown"
+        age = now.astimezone(UTC) - fetched_at.astimezone(UTC)
+        if age < timedelta(0):
+            return "unknown"
+        max_age = timedelta(days=30) if topic_class == "general" else timedelta(hours=24)
+        return "fresh" if age <= max_age else "stale"
+
     def get_private_pdf_vectors(
         self, session_id: str, candidate_ids: list[str], embedding_version: str
     ) -> list[dict]:
@@ -1191,14 +1359,15 @@ class Store:
                     continue
                 row = db.execute(
                     "SELECT * FROM shared_official_pages WHERE school_id=? AND canonical_url=? "
-                    "AND topic_class=? ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
-                    (source["school_id"], source["canonical_url"], source["topic_class"]),
+                    "ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
+                    (source["school_id"], source["canonical_url"]),
                 ).fetchone()
                 # Approval follows an exact fetched content version. A later read of the
                 # same URL is usable only when its content hash is unchanged.
                 if (
                     row is None
                     or row["content_hash"] != source["approved_content_hash"]
+                    or row["topic_class"] != source["topic_class"]
                     or not row["public_text"].strip()
                 ):
                     continue

@@ -52,10 +52,10 @@
 
 **Interfaces:** `evaluate(confirmed_facts, candidate, home_rules, host_rules, evidence_state) -> Eligibility` returns overall `eligible|ineligible|unknown`, per-rule `met|unmet|unknown`, citations, `missing_fields`, and conflict/staleness reasons. Evidence state includes topic freshness, page version, and this session's host-source approval. Explicit coverage records that a confirmed source was read even when it states no extra restriction.
 
-- [ ] Write failing tests for unreviewed rows, missing/unapproved/expired host page, unparsed rule, failed major/degree/year rule, conflict between sources, stale quota or deadline, and a newly found requirement needing one follow-up fact.
-- [ ] Run targeted tests and confirm failure.
-- [ ] Implement precedence, freshness, and coverage checks. A conflict becomes `unknown` with both citations. A clearly failed trusted mandatory condition remains `ineligible` even when other fields are missing. Return typed missing-field prompts to the plan 03 advisor service; a skipped answer keeps `unknown`.
-- [ ] Rerun targeted tests and the backend suite.
+- [x] Write failing tests for unreviewed rows, missing/unapproved/expired host page, unparsed rule, failed major/degree/year rule, conflict between sources, stale quota or deadline, and a newly found requirement needing one follow-up fact.
+- [x] Run targeted tests and confirm failure.
+- [x] Implement precedence, freshness, and coverage checks. A conflict becomes `unknown` with both citations. A clearly failed trusted mandatory condition remains `ineligible` even when other fields are missing. Return typed missing-field prompts to the plan 03 advisor service; a skipped answer keeps `unknown`.
+- [x] Rerun targeted tests and the backend suite.
 
 ### Task 3: Provide a bounded neighboring-country signal
 
@@ -63,10 +63,10 @@
 
 **Interfaces:** `neighboring_countries(host_country_code) -> GeoSignal` returns distinct unambiguous land-adjacent country codes plus dataset name/version/URL. Generate the reference from the [Natural Earth Admin 0 countries dataset](https://www.naturalearthdata.com/downloads/50m-cultural-vectors/) at a pinned version and checksum; do not call a geocoding or travel service at recommendation time. If country identity, border classification, or source version is unresolved, return `unknown`. The signal says only that countries share a land border, not that travel is possible.
 
-- [ ] Write failing fixture tests for a multi-border country, an island/no-land-border country, an unresolved country code, duplicate polygons, disputed-border ambiguity, and source metadata.
-- [ ] Run targeted tests and confirm the missing geography behavior fails.
-- [ ] Generate and review the small country-adjacency reference, implement the lookup and `geo_reference` evidence, and label it a rough proxy in responses. Add candidate-scoped geography evidence to retrieval for travel questions, never to eligibility rules.
-- [ ] Rerun targeted tests and the backend suite; manually inspect representative results before using them in ranking.
+- [x] Write failing fixture tests for a multi-border country, an island/no-land-border country, an unresolved country code, duplicate polygons, disputed-border ambiguity, and source metadata.
+- [x] Run targeted tests and confirm the missing geography behavior fails.
+- [x] Generate and review the small country-adjacency reference, implement the lookup and `geo_reference` evidence, and label it a rough proxy in responses. Add candidate-scoped geography evidence to retrieval for travel questions, never to eligibility rules.
+- [x] Rerun targeted tests and the backend suite; manually inspect representative results before using them in ranking.
 
 ### Task 4: Rank eligible schools by supported preferences
 

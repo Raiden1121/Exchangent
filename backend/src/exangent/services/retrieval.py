@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from exangent.adapters.azure.openai_client import AzureEmbeddingProvider
 from exangent.adapters.store import Store
+from exangent.domain import geography
 from exangent.domain.sources import PAGE_TOPIC_CLASSES, SharedOfficialPage
 
 PRIVATE_KIND = "home_pdf"
@@ -15,6 +16,18 @@ SHARED_KIND = "host_web"
 MAX_RESULTS = 50
 PAGE_CHUNK_SIZE = 1200
 PAGE_CHUNK_OVERLAP = 150
+REGIONAL_TRAVEL_QUERY_MARKERS = (
+    "附近國家",
+    "鄰近國家",
+    "鄰國",
+    "周邊國家",
+    "neighboring countr",
+    "neighbouring countr",
+    "nearby countr",
+    "bordering countr",
+    "adjacent countr",
+    "land border",
+)
 
 
 class EmbeddingProvider(Protocol):
@@ -183,6 +196,9 @@ class RetrievalService:
                     "candidate_not_reviewed", "The candidate is not reviewed in this session."
                 )
 
+        if _is_regional_travel_query(query):
+            return self._geography_evidence(reviewed, limit)
+
         candidate_ids = [str(row["id"]) for row in reviewed]
         for row in reviewed:
             self.index_private_pdf(session_id, row)
@@ -265,6 +281,68 @@ class RetrievalService:
         ranked.sort(key=lambda item: (-item["score"], item["evidence_id"]))
         return ranked[:limit]
 
+    def _geography_evidence(self, candidates: list[dict], limit: int) -> list[dict]:
+        evidence = []
+        for candidate in candidates[:limit]:
+            candidate_id = candidate.get("id")
+            country_input = candidate.get("country")
+            if not isinstance(candidate_id, str) or not isinstance(country_input, str):
+                continue
+            country_code = geography.resolve_country_code(country_input)
+            if country_code is None:
+                continue
+            signal = geography.neighboring_countries(country_code)
+            if signal.status != "known":
+                continue
+
+            candidate_name = str(candidate.get("name") or "合作學校")
+            country_label = signal.country_name or country_input
+            adjacent = "、".join(
+                f"{name} ({code})"
+                for name, code in zip(
+                    signal.adjacent_country_names,
+                    signal.adjacent_country_codes,
+                    strict=True,
+                )
+            )
+            neighbor_text = (
+                f"{adjacent}。"
+                if adjacent
+                else "資料集未記錄可確認的陸地鄰接國家。"
+            )
+            excerpt = (
+                f"候選方案「{candidate_name}」（候選 ID {candidate_id}）的已核對目的地是 "
+                f"{country_label} ({country_code})。依 {signal.dataset_name} "
+                f"{signal.dataset_version}，該國的陸地相鄰國家為：{neighbor_text}"
+                "這是以國家全域幾何彙整的粗略陸地鄰接代理，可能包含海外領地，不代表校區所在地或距離；"
+                "它只表示邊界資料相接，不代表實際可抵達、存在交通路線、"
+                "可取得簽證或旅費可負擔。"
+            )
+            identity = f"{candidate_id}:{country_code}:{signal.dataset_version}:{signal.source_sha256}"
+            evidence.append(
+                {
+                    "evidence_id": "geo:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+                    "kind": "geo_reference",
+                    "title": f"{candidate_name}｜鄰國地理參考",
+                    "excerpt": excerpt,
+                    "candidate_id": candidate_id,
+                    "candidate_ids": [candidate_id],
+                    "document_id": candidate.get("document_id"),
+                    "program_id": str(candidate.get("program_id") or candidate_id),
+                    "page": candidate.get("source_page"),
+                    "url": signal.source_url,
+                    "retrieved_at": _iso_utc(self._current_time()),
+                    "version_at": signal.dataset_version,
+                    "dataset_name": signal.dataset_name,
+                    "dataset_version": signal.dataset_version,
+                    "source_archive_url": signal.source_archive_url,
+                    "source_sha256": signal.source_sha256,
+                    "approximation_label": "rough_land_adjacency_proxy",
+                    "interpretation_scope": "informational_only_not_eligibility",
+                }
+            )
+        return evidence
+
     def _embedding_version(self) -> str:
         try:
             version = self.embeddings.model_version
@@ -326,6 +404,11 @@ def _exact_candidate_excerpt(candidate: Mapping[str, Any]) -> str:
         if cells:
             return "\n".join(cells)
     return ""
+
+
+def _is_regional_travel_query(query: str) -> bool:
+    folded = " ".join(query.casefold().split())
+    return any(marker in folded for marker in REGIONAL_TRAVEL_QUERY_MARKERS)
 
 
 def _page_chunks(text: str) -> list[dict]:

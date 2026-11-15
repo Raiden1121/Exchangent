@@ -158,6 +158,16 @@ class AnsweringService:
             "retrieved_at": evidence.get("retrieved_at"),
             "version_at": evidence.get("version_at"),
         }
+        if evidence.get("kind") == "geo_reference":
+            for field in (
+                "dataset_name",
+                "dataset_version",
+                "source_archive_url",
+                "source_sha256",
+                "approximation_label",
+                "interpretation_scope",
+            ):
+                citation[field] = evidence.get(field)
         if self.summary_provider is not None and evidence.get("kind") == "host_web":
             try:
                 summary_sentences = self.summary_provider.summarize_public_text(

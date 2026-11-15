@@ -1,0 +1,2766 @@
+{
+  "ambiguous_country_reasons": {
+    "ALB": [
+      "Kosovo: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "ATA": [
+      "Antarctica: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "CHN": [
+      "Siachen Glacier: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "CYP": [
+      "Turkish Republic of Northern Cyprus: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "DJI": [
+      "Somaliland: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "ESH": [
+      "Western Sahara: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "ETH": [
+      "Somaliland: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "FLK": [
+      "Falkland Islands: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "IND": [
+      "Siachen Glacier: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "IOT": [
+      "British Indian Ocean Territory: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "ISR": [
+      "Israel: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "MKD": [
+      "Kosovo: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "MNE": [
+      "Kosovo: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "PAK": [
+      "Siachen Glacier: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "PSE": [
+      "Palestine: Natural Earth marks this feature's country identity as disputed."
+    ],
+    "SOM": [
+      "Somaliland: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "SRB": [
+      "Kosovo: unresolved Natural Earth ISO identity touches this border."
+    ],
+    "TWN": [
+      "Taiwan: Natural Earth classifies this feature as an Admin-1 under ISO."
+    ]
+  },
+  "countries": {
+    "ABW": {
+      "adjacent_country_codes": [],
+      "name": "Aruba",
+      "names": [
+        "Aruba"
+      ]
+    },
+    "AFG": {
+      "adjacent_country_codes": [
+        "CHN",
+        "IRN",
+        "PAK",
+        "TJK",
+        "TKM",
+        "UZB"
+      ],
+      "name": "Afghanistan",
+      "names": [
+        "Afghanistan",
+        "Islamic State of Afghanistan"
+      ]
+    },
+    "AGO": {
+      "adjacent_country_codes": [
+        "COD",
+        "COG",
+        "NAM",
+        "ZMB"
+      ],
+      "name": "Angola",
+      "names": [
+        "Angola",
+        "People's Republic of Angola"
+      ]
+    },
+    "AIA": {
+      "adjacent_country_codes": [],
+      "name": "Anguilla",
+      "names": [
+        "Anguilla"
+      ]
+    },
+    "ALA": {
+      "adjacent_country_codes": [],
+      "name": "Aland",
+      "names": [
+        "Aland",
+        "Åland",
+        "Åland Islands"
+      ]
+    },
+    "ALB": {
+      "adjacent_country_codes": [
+        "GRC",
+        "MKD",
+        "MNE"
+      ],
+      "name": "Albania",
+      "names": [
+        "Albania",
+        "Republic of Albania"
+      ]
+    },
+    "AND": {
+      "adjacent_country_codes": [
+        "ESP",
+        "FRA"
+      ],
+      "name": "Andorra",
+      "names": [
+        "Andorra",
+        "Principality of Andorra"
+      ]
+    },
+    "ARE": {
+      "adjacent_country_codes": [
+        "OMN",
+        "SAU"
+      ],
+      "name": "United Arab Emirates",
+      "names": [
+        "United Arab Emirates"
+      ]
+    },
+    "ARG": {
+      "adjacent_country_codes": [
+        "BOL",
+        "BRA",
+        "CHL",
+        "PRY",
+        "URY"
+      ],
+      "name": "Argentina",
+      "names": [
+        "Argentina",
+        "Argentine Republic"
+      ]
+    },
+    "ARM": {
+      "adjacent_country_codes": [
+        "AZE",
+        "GEO",
+        "IRN",
+        "TUR"
+      ],
+      "name": "Armenia",
+      "names": [
+        "Armenia",
+        "Republic of Armenia"
+      ]
+    },
+    "ASM": {
+      "adjacent_country_codes": [],
+      "name": "American Samoa",
+      "names": [
+        "American Samoa"
+      ]
+    },
+    "ATA": {
+      "adjacent_country_codes": [],
+      "name": "Antarctica",
+      "names": [
+        "Antarctica"
+      ]
+    },
+    "ATF": {
+      "adjacent_country_codes": [],
+      "name": "Fr. S. Antarctic Lands",
+      "names": [
+        "Fr. S. Antarctic Lands",
+        "French Southern and Antarctic Lands",
+        "Territory of the French Southern and Antarctic Lands"
+      ]
+    },
+    "ATG": {
+      "adjacent_country_codes": [],
+      "name": "Antigua and Barbuda",
+      "names": [
+        "Antigua and Barb.",
+        "Antigua and Barbuda"
+      ]
+    },
+    "AUS": {
+      "adjacent_country_codes": [],
+      "name": "Australia",
+      "names": [
+        "Australia",
+        "Commonwealth of Australia"
+      ]
+    },
+    "AUT": {
+      "adjacent_country_codes": [
+        "CHE",
+        "CZE",
+        "DEU",
+        "HUN",
+        "ITA",
+        "LIE",
+        "SVK",
+        "SVN"
+      ],
+      "name": "Austria",
+      "names": [
+        "Austria",
+        "Republic of Austria"
+      ]
+    },
+    "AZE": {
+      "adjacent_country_codes": [
+        "ARM",
+        "GEO",
+        "IRN",
+        "RUS",
+        "TUR"
+      ],
+      "name": "Azerbaijan",
+      "names": [
+        "Azerbaijan",
+        "Republic of Azerbaijan"
+      ]
+    },
+    "BDI": {
+      "adjacent_country_codes": [
+        "COD",
+        "RWA",
+        "TZA"
+      ],
+      "name": "Burundi",
+      "names": [
+        "Burundi",
+        "Republic of Burundi"
+      ]
+    },
+    "BEL": {
+      "adjacent_country_codes": [
+        "DEU",
+        "FRA",
+        "LUX",
+        "NLD"
+      ],
+      "name": "Belgium",
+      "names": [
+        "Belgium",
+        "Kingdom of Belgium"
+      ]
+    },
+    "BEN": {
+      "adjacent_country_codes": [
+        "BFA",
+        "NER",
+        "NGA",
+        "TGO"
+      ],
+      "name": "Benin",
+      "names": [
+        "Benin",
+        "Republic of Benin"
+      ]
+    },
+    "BFA": {
+      "adjacent_country_codes": [
+        "BEN",
+        "CIV",
+        "GHA",
+        "MLI",
+        "NER",
+        "TGO"
+      ],
+      "name": "Burkina Faso",
+      "names": [
+        "Burkina Faso"
+      ]
+    },
+    "BGD": {
+      "adjacent_country_codes": [
+        "IND",
+        "MMR"
+      ],
+      "name": "Bangladesh",
+      "names": [
+        "Bangladesh",
+        "People's Republic of Bangladesh"
+      ]
+    },
+    "BGR": {
+      "adjacent_country_codes": [
+        "GRC",
+        "MKD",
+        "ROU",
+        "SRB",
+        "TUR"
+      ],
+      "name": "Bulgaria",
+      "names": [
+        "Bulgaria",
+        "Republic of Bulgaria"
+      ]
+    },
+    "BHR": {
+      "adjacent_country_codes": [],
+      "name": "Bahrain",
+      "names": [
+        "Bahrain",
+        "Kingdom of Bahrain"
+      ]
+    },
+    "BHS": {
+      "adjacent_country_codes": [],
+      "name": "The Bahamas",
+      "names": [
+        "Bahamas",
+        "Commonwealth of the Bahamas",
+        "The Bahamas"
+      ]
+    },
+    "BIH": {
+      "adjacent_country_codes": [
+        "HRV",
+        "MNE",
+        "SRB"
+      ],
+      "name": "Bosnia and Herzegovina",
+      "names": [
+        "Bosnia and Herz.",
+        "Bosnia and Herzegovina"
+      ]
+    },
+    "BLM": {
+      "adjacent_country_codes": [],
+      "name": "Saint Barthelemy",
+      "names": [
+        "Saint Barthelemy",
+        "Saint Barthélemy",
+        "Saint-Barthélemy",
+        "St-Barthélemy"
+      ]
+    },
+    "BLR": {
+      "adjacent_country_codes": [
+        "LTU",
+        "LVA",
+        "POL",
+        "RUS",
+        "UKR"
+      ],
+      "name": "Belarus",
+      "names": [
+        "Belarus",
+        "Republic of Belarus"
+      ]
+    },
+    "BLZ": {
+      "adjacent_country_codes": [
+        "GTM",
+        "MEX"
+      ],
+      "name": "Belize",
+      "names": [
+        "Belize"
+      ]
+    },
+    "BMU": {
+      "adjacent_country_codes": [],
+      "name": "Bermuda",
+      "names": [
+        "Bermuda",
+        "The Bermudas or Somers Isles"
+      ]
+    },
+    "BOL": {
+      "adjacent_country_codes": [
+        "ARG",
+        "BRA",
+        "CHL",
+        "PER",
+        "PRY"
+      ],
+      "name": "Bolivia",
+      "names": [
+        "Bolivia",
+        "Plurinational State of Bolivia"
+      ]
+    },
+    "BRA": {
+      "adjacent_country_codes": [
+        "ARG",
+        "BOL",
+        "COL",
+        "FRA",
+        "GUY",
+        "PER",
+        "PRY",
+        "SUR",
+        "URY",
+        "VEN"
+      ],
+      "name": "Brazil",
+      "names": [
+        "Brazil",
+        "Federative Republic of Brazil"
+      ]
+    },
+    "BRB": {
+      "adjacent_country_codes": [],
+      "name": "Barbados",
+      "names": [
+        "Barbados"
+      ]
+    },
+    "BRN": {
+      "adjacent_country_codes": [
+        "MYS"
+      ],
+      "name": "Brunei",
+      "names": [
+        "Brunei",
+        "Brunei Darussalam",
+        "Negara Brunei Darussalam"
+      ]
+    },
+    "BTN": {
+      "adjacent_country_codes": [
+        "CHN",
+        "IND"
+      ],
+      "name": "Bhutan",
+      "names": [
+        "Bhutan",
+        "Kingdom of Bhutan"
+      ]
+    },
+    "BWA": {
+      "adjacent_country_codes": [
+        "NAM",
+        "ZAF",
+        "ZWE"
+      ],
+      "name": "Botswana",
+      "names": [
+        "Botswana",
+        "Republic of Botswana"
+      ]
+    },
+    "CAF": {
+      "adjacent_country_codes": [
+        "CMR",
+        "COD",
+        "COG",
+        "SDN",
+        "SSD",
+        "TCD"
+      ],
+      "name": "Central African Republic",
+      "names": [
+        "Central African Rep.",
+        "Central African Republic"
+      ]
+    },
+    "CAN": {
+      "adjacent_country_codes": [
+        "USA"
+      ],
+      "name": "Canada",
+      "names": [
+        "Canada"
+      ]
+    },
+    "CHE": {
+      "adjacent_country_codes": [
+        "AUT",
+        "DEU",
+        "FRA",
+        "ITA",
+        "LIE"
+      ],
+      "name": "Switzerland",
+      "names": [
+        "Swiss Confederation",
+        "Switzerland"
+      ]
+    },
+    "CHL": {
+      "adjacent_country_codes": [
+        "ARG",
+        "BOL",
+        "PER"
+      ],
+      "name": "Chile",
+      "names": [
+        "Chile",
+        "Republic of Chile"
+      ]
+    },
+    "CHN": {
+      "adjacent_country_codes": [
+        "AFG",
+        "BTN",
+        "HKG",
+        "IND",
+        "KAZ",
+        "KGZ",
+        "LAO",
+        "MAC",
+        "MMR",
+        "MNG",
+        "NPL",
+        "PAK",
+        "PRK",
+        "RUS",
+        "TJK",
+        "VNM"
+      ],
+      "name": "People's Republic of China",
+      "names": [
+        "China",
+        "People's Republic of China"
+      ]
+    },
+    "CIV": {
+      "adjacent_country_codes": [
+        "BFA",
+        "GHA",
+        "GIN",
+        "LBR",
+        "MLI"
+      ],
+      "name": "Ivory Coast",
+      "names": [
+        "Côte d'Ivoire",
+        "Ivory Coast",
+        "Republic of Ivory Coast"
+      ]
+    },
+    "CMR": {
+      "adjacent_country_codes": [
+        "CAF",
+        "COG",
+        "GAB",
+        "GNQ",
+        "NGA",
+        "TCD"
+      ],
+      "name": "Cameroon",
+      "names": [
+        "Cameroon",
+        "Republic of Cameroon"
+      ]
+    },
+    "COD": {
+      "adjacent_country_codes": [
+        "AGO",
+        "BDI",
+        "CAF",
+        "COG",
+        "RWA",
+        "SSD",
+        "TZA",
+        "UGA",
+        "ZMB"
+      ],
+      "name": "Democratic Republic of the Congo",
+      "names": [
+        "Dem. Rep. Congo",
+        "Democratic Republic of the Congo"
+      ]
+    },
+    "COG": {
+      "adjacent_country_codes": [
+        "AGO",
+        "CAF",
+        "CMR",
+        "COD",
+        "GAB"
+      ],
+      "name": "Republic of the Congo",
+      "names": [
+        "Congo",
+        "Republic of the Congo"
+      ]
+    },
+    "COK": {
+      "adjacent_country_codes": [],
+      "name": "Cook Is.",
+      "names": [
+        "Cook Is.",
+        "Cook Islands"
+      ]
+    },
+    "COL": {
+      "adjacent_country_codes": [
+        "BRA",
+        "ECU",
+        "PAN",
+        "PER",
+        "VEN"
+      ],
+      "name": "Colombia",
+      "names": [
+        "Colombia",
+        "Republic of Colombia"
+      ]
+    },
+    "COM": {
+      "adjacent_country_codes": [],
+      "name": "Comoros",
+      "names": [
+        "Comoros",
+        "Union of the Comoros"
+      ]
+    },
+    "CPV": {
+      "adjacent_country_codes": [],
+      "name": "Cape Verde",
+      "names": [
+        "Cabo Verde",
+        "Cape Verde",
+        "Republic of Cabo Verde"
+      ]
+    },
+    "CRI": {
+      "adjacent_country_codes": [
+        "NIC",
+        "PAN"
+      ],
+      "name": "Costa Rica",
+      "names": [
+        "Costa Rica",
+        "Republic of Costa Rica"
+      ]
+    },
+    "CUB": {
+      "adjacent_country_codes": [],
+      "name": "Cuba",
+      "names": [
+        "Cuba",
+        "Republic of Cuba"
+      ]
+    },
+    "CUW": {
+      "adjacent_country_codes": [],
+      "name": "Curaçao",
+      "names": [
+        "Curaçao"
+      ]
+    },
+    "CYM": {
+      "adjacent_country_codes": [],
+      "name": "Cayman Is.",
+      "names": [
+        "Cayman Is.",
+        "Cayman Islands"
+      ]
+    },
+    "CYP": {
+      "adjacent_country_codes": [],
+      "name": "Cyprus",
+      "names": [
+        "Cyprus",
+        "Republic of Cyprus"
+      ]
+    },
+    "CZE": {
+      "adjacent_country_codes": [
+        "AUT",
+        "DEU",
+        "POL",
+        "SVK"
+      ],
+      "name": "Czech Republic",
+      "names": [
+        "Czech Republic",
+        "Czechia"
+      ]
+    },
+    "DEU": {
+      "adjacent_country_codes": [
+        "AUT",
+        "BEL",
+        "CHE",
+        "CZE",
+        "DNK",
+        "FRA",
+        "LUX",
+        "NLD",
+        "POL"
+      ],
+      "name": "Germany",
+      "names": [
+        "Federal Republic of Germany",
+        "Germany"
+      ]
+    },
+    "DJI": {
+      "adjacent_country_codes": [
+        "ERI",
+        "ETH"
+      ],
+      "name": "Djibouti",
+      "names": [
+        "Djibouti",
+        "Republic of Djibouti"
+      ]
+    },
+    "DMA": {
+      "adjacent_country_codes": [],
+      "name": "Dominica",
+      "names": [
+        "Commonwealth of Dominica",
+        "Dominica"
+      ]
+    },
+    "DNK": {
+      "adjacent_country_codes": [
+        "DEU"
+      ],
+      "name": "Denmark",
+      "names": [
+        "Denmark",
+        "Kingdom of Denmark"
+      ]
+    },
+    "DOM": {
+      "adjacent_country_codes": [
+        "HTI"
+      ],
+      "name": "Dominican Republic",
+      "names": [
+        "Dominican Rep.",
+        "Dominican Republic"
+      ]
+    },
+    "DZA": {
+      "adjacent_country_codes": [
+        "ESH",
+        "LBY",
+        "MAR",
+        "MLI",
+        "MRT",
+        "NER",
+        "TUN"
+      ],
+      "name": "Algeria",
+      "names": [
+        "Algeria",
+        "People's Democratic Republic of Algeria"
+      ]
+    },
+    "ECU": {
+      "adjacent_country_codes": [
+        "COL",
+        "PER"
+      ],
+      "name": "Ecuador",
+      "names": [
+        "Ecuador",
+        "Republic of Ecuador"
+      ]
+    },
+    "EGY": {
+      "adjacent_country_codes": [
+        "ISR",
+        "LBY",
+        "PSE",
+        "SDN"
+      ],
+      "name": "Egypt",
+      "names": [
+        "Arab Republic of Egypt",
+        "Egypt"
+      ]
+    },
+    "ERI": {
+      "adjacent_country_codes": [
+        "DJI",
+        "ETH",
+        "SDN"
+      ],
+      "name": "Eritrea",
+      "names": [
+        "Eritrea",
+        "State of Eritrea"
+      ]
+    },
+    "ESH": {
+      "adjacent_country_codes": [
+        "DZA",
+        "MAR",
+        "MRT"
+      ],
+      "name": "Sahrawi Arab Democratic Republic",
+      "names": [
+        "Sahrawi Arab Democratic Republic",
+        "W. Sahara",
+        "Western Sahara"
+      ]
+    },
+    "ESP": {
+      "adjacent_country_codes": [
+        "AND",
+        "FRA",
+        "PRT"
+      ],
+      "name": "Spain",
+      "names": [
+        "Kingdom of Spain",
+        "Spain"
+      ]
+    },
+    "EST": {
+      "adjacent_country_codes": [
+        "LVA",
+        "RUS"
+      ],
+      "name": "Estonia",
+      "names": [
+        "Estonia",
+        "Republic of Estonia"
+      ]
+    },
+    "ETH": {
+      "adjacent_country_codes": [
+        "DJI",
+        "ERI",
+        "KEN",
+        "SDN",
+        "SOM",
+        "SSD"
+      ],
+      "name": "Ethiopia",
+      "names": [
+        "Ethiopia",
+        "Federal Democratic Republic of Ethiopia"
+      ]
+    },
+    "FIN": {
+      "adjacent_country_codes": [
+        "NOR",
+        "RUS",
+        "SWE"
+      ],
+      "name": "Finland",
+      "names": [
+        "Finland",
+        "Republic of Finland"
+      ]
+    },
+    "FJI": {
+      "adjacent_country_codes": [],
+      "name": "Fiji",
+      "names": [
+        "Fiji",
+        "Republic of Fiji"
+      ]
+    },
+    "FLK": {
+      "adjacent_country_codes": [],
+      "name": "Falkland Is.",
+      "names": [
+        "Falkland Is.",
+        "Falkland Islands",
+        "Falkland Islands / Malvinas"
+      ]
+    },
+    "FRA": {
+      "adjacent_country_codes": [
+        "AND",
+        "BEL",
+        "BRA",
+        "CHE",
+        "DEU",
+        "ESP",
+        "ITA",
+        "LUX",
+        "MCO",
+        "SUR"
+      ],
+      "name": "France",
+      "names": [
+        "France",
+        "French Republic"
+      ]
+    },
+    "FRO": {
+      "adjacent_country_codes": [],
+      "name": "Faeroe Is.",
+      "names": [
+        "Faeroe Is.",
+        "Faeroe Islands",
+        "Faroe Islands",
+        "Føroyar Is. (Faeroe Is.)"
+      ]
+    },
+    "FSM": {
+      "adjacent_country_codes": [],
+      "name": "Federated States of Micronesia",
+      "names": [
+        "Federated States of Micronesia",
+        "Micronesia"
+      ]
+    },
+    "GAB": {
+      "adjacent_country_codes": [
+        "CMR",
+        "COG",
+        "GNQ"
+      ],
+      "name": "Gabon",
+      "names": [
+        "Gabon",
+        "Gabonese Republic"
+      ]
+    },
+    "GBR": {
+      "adjacent_country_codes": [
+        "IRL"
+      ],
+      "name": "United Kingdom",
+      "names": [
+        "United Kingdom",
+        "United Kingdom of Great Britain and Northern Ireland"
+      ]
+    },
+    "GEO": {
+      "adjacent_country_codes": [
+        "ARM",
+        "AZE",
+        "RUS",
+        "TUR"
+      ],
+      "name": "Georgia",
+      "names": [
+        "Georgia"
+      ]
+    },
+    "GGY": {
+      "adjacent_country_codes": [],
+      "name": "Guernsey",
+      "names": [
+        "Bailiwick of Guernsey",
+        "Guernsey"
+      ]
+    },
+    "GHA": {
+      "adjacent_country_codes": [
+        "BFA",
+        "CIV",
+        "TGO"
+      ],
+      "name": "Ghana",
+      "names": [
+        "Ghana",
+        "Republic of Ghana"
+      ]
+    },
+    "GIN": {
+      "adjacent_country_codes": [
+        "CIV",
+        "GNB",
+        "LBR",
+        "MLI",
+        "SEN",
+        "SLE"
+      ],
+      "name": "Guinea",
+      "names": [
+        "Guinea",
+        "Republic of Guinea"
+      ]
+    },
+    "GMB": {
+      "adjacent_country_codes": [
+        "SEN"
+      ],
+      "name": "The Gambia",
+      "names": [
+        "Gambia",
+        "Republic of the Gambia",
+        "The Gambia"
+      ]
+    },
+    "GNB": {
+      "adjacent_country_codes": [
+        "GIN",
+        "SEN"
+      ],
+      "name": "Guinea-Bissau",
+      "names": [
+        "Guinea-Bissau",
+        "Republic of Guinea-Bissau"
+      ]
+    },
+    "GNQ": {
+      "adjacent_country_codes": [
+        "CMR",
+        "GAB"
+      ],
+      "name": "Equatorial Guinea",
+      "names": [
+        "Eq. Guinea",
+        "Equatorial Guinea",
+        "Republic of Equatorial Guinea"
+      ]
+    },
+    "GRC": {
+      "adjacent_country_codes": [
+        "ALB",
+        "BGR",
+        "MKD",
+        "TUR"
+      ],
+      "name": "Greece",
+      "names": [
+        "Greece",
+        "Hellenic Republic"
+      ]
+    },
+    "GRD": {
+      "adjacent_country_codes": [],
+      "name": "Grenada",
+      "names": [
+        "Grenada"
+      ]
+    },
+    "GRL": {
+      "adjacent_country_codes": [],
+      "name": "Greenland",
+      "names": [
+        "Greenland"
+      ]
+    },
+    "GTM": {
+      "adjacent_country_codes": [
+        "BLZ",
+        "HND",
+        "MEX",
+        "SLV"
+      ],
+      "name": "Guatemala",
+      "names": [
+        "Guatemala",
+        "Republic of Guatemala"
+      ]
+    },
+    "GUM": {
+      "adjacent_country_codes": [],
+      "name": "Guam",
+      "names": [
+        "Guam",
+        "Territory of Guam"
+      ]
+    },
+    "GUY": {
+      "adjacent_country_codes": [
+        "BRA",
+        "SUR",
+        "VEN"
+      ],
+      "name": "Guyana",
+      "names": [
+        "Co-operative Republic of Guyana",
+        "Guyana"
+      ]
+    },
+    "HKG": {
+      "adjacent_country_codes": [
+        "CHN"
+      ],
+      "name": "Hong Kong",
+      "names": [
+        "Hong Kong",
+        "Hong Kong S.A.R.",
+        "Hong Kong Special Administrative Region, PRC"
+      ]
+    },
+    "HMD": {
+      "adjacent_country_codes": [],
+      "name": "Heard I. and McDonald Is.",
+      "names": [
+        "Heard I. and McDonald Is.",
+        "Heard I. and McDonald Islands",
+        "Heard Island and McDonald Islands",
+        "Territory of Heard Island and McDonald Islands"
+      ]
+    },
+    "HND": {
+      "adjacent_country_codes": [
+        "GTM",
+        "NIC",
+        "SLV"
+      ],
+      "name": "Honduras",
+      "names": [
+        "Honduras",
+        "Republic of Honduras"
+      ]
+    },
+    "HRV": {
+      "adjacent_country_codes": [
+        "BIH",
+        "HUN",
+        "MNE",
+        "SRB",
+        "SVN"
+      ],
+      "name": "Croatia",
+      "names": [
+        "Croatia",
+        "Republic of Croatia"
+      ]
+    },
+    "HTI": {
+      "adjacent_country_codes": [
+        "DOM"
+      ],
+      "name": "Haiti",
+      "names": [
+        "Haiti",
+        "Republic of Haiti"
+      ]
+    },
+    "HUN": {
+      "adjacent_country_codes": [
+        "AUT",
+        "HRV",
+        "ROU",
+        "SRB",
+        "SVK",
+        "SVN",
+        "UKR"
+      ],
+      "name": "Hungary",
+      "names": [
+        "Hungary",
+        "Republic of Hungary"
+      ]
+    },
+    "IDN": {
+      "adjacent_country_codes": [
+        "MYS",
+        "PNG",
+        "TLS"
+      ],
+      "name": "Indonesia",
+      "names": [
+        "Indonesia",
+        "Republic of Indonesia"
+      ]
+    },
+    "IMN": {
+      "adjacent_country_codes": [],
+      "name": "Isle of Man",
+      "names": [
+        "Isle of Man"
+      ]
+    },
+    "IND": {
+      "adjacent_country_codes": [
+        "BGD",
+        "BTN",
+        "CHN",
+        "MMR",
+        "NPL",
+        "PAK"
+      ],
+      "name": "India",
+      "names": [
+        "India",
+        "Republic of India"
+      ]
+    },
+    "IOT": {
+      "adjacent_country_codes": [],
+      "name": "Br. Indian Ocean Ter.",
+      "names": [
+        "Br. Indian Ocean Ter.",
+        "British Indian Ocean Territory"
+      ]
+    },
+    "IRL": {
+      "adjacent_country_codes": [
+        "GBR"
+      ],
+      "name": "Ireland",
+      "names": [
+        "Ireland"
+      ]
+    },
+    "IRN": {
+      "adjacent_country_codes": [
+        "AFG",
+        "ARM",
+        "AZE",
+        "IRQ",
+        "PAK",
+        "TKM",
+        "TUR"
+      ],
+      "name": "Iran",
+      "names": [
+        "Iran",
+        "Islamic Republic of Iran"
+      ]
+    },
+    "IRQ": {
+      "adjacent_country_codes": [
+        "IRN",
+        "JOR",
+        "KWT",
+        "SAU",
+        "SYR",
+        "TUR"
+      ],
+      "name": "Iraq",
+      "names": [
+        "Iraq",
+        "Republic of Iraq"
+      ]
+    },
+    "ISL": {
+      "adjacent_country_codes": [],
+      "name": "Iceland",
+      "names": [
+        "Iceland",
+        "Republic of Iceland"
+      ]
+    },
+    "ISR": {
+      "adjacent_country_codes": [
+        "EGY",
+        "JOR",
+        "LBN",
+        "PSE",
+        "SYR"
+      ],
+      "name": "Israel",
+      "names": [
+        "Israel",
+        "State of Israel"
+      ]
+    },
+    "ITA": {
+      "adjacent_country_codes": [
+        "AUT",
+        "CHE",
+        "FRA",
+        "SMR",
+        "SVN",
+        "VAT"
+      ],
+      "name": "Italy",
+      "names": [
+        "Italian Republic",
+        "Italy"
+      ]
+    },
+    "JAM": {
+      "adjacent_country_codes": [],
+      "name": "Jamaica",
+      "names": [
+        "Jamaica"
+      ]
+    },
+    "JEY": {
+      "adjacent_country_codes": [],
+      "name": "Jersey",
+      "names": [
+        "Bailiwick of Jersey",
+        "Jersey"
+      ]
+    },
+    "JOR": {
+      "adjacent_country_codes": [
+        "IRQ",
+        "ISR",
+        "PSE",
+        "SAU",
+        "SYR"
+      ],
+      "name": "Jordan",
+      "names": [
+        "Hashemite Kingdom of Jordan",
+        "Jordan"
+      ]
+    },
+    "JPN": {
+      "adjacent_country_codes": [],
+      "name": "Japan",
+      "names": [
+        "Japan"
+      ]
+    },
+    "KAZ": {
+      "adjacent_country_codes": [
+        "CHN",
+        "KGZ",
+        "RUS",
+        "TKM",
+        "UZB"
+      ],
+      "name": "Kazakhstan",
+      "names": [
+        "Kazakhstan",
+        "Republic of Kazakhstan"
+      ]
+    },
+    "KEN": {
+      "adjacent_country_codes": [
+        "ETH",
+        "SOM",
+        "SSD",
+        "TZA",
+        "UGA"
+      ],
+      "name": "Kenya",
+      "names": [
+        "Kenya",
+        "Republic of Kenya"
+      ]
+    },
+    "KGZ": {
+      "adjacent_country_codes": [
+        "CHN",
+        "KAZ",
+        "TJK",
+        "UZB"
+      ],
+      "name": "Kyrgyzstan",
+      "names": [
+        "Kyrgyz Republic",
+        "Kyrgyzstan"
+      ]
+    },
+    "KHM": {
+      "adjacent_country_codes": [
+        "LAO",
+        "THA",
+        "VNM"
+      ],
+      "name": "Cambodia",
+      "names": [
+        "Cambodia",
+        "Kingdom of Cambodia"
+      ]
+    },
+    "KIR": {
+      "adjacent_country_codes": [],
+      "name": "Kiribati",
+      "names": [
+        "Kiribati",
+        "Republic of Kiribati"
+      ]
+    },
+    "KNA": {
+      "adjacent_country_codes": [],
+      "name": "Saint Kitts and Nevis",
+      "names": [
+        "Federation of Saint Kitts and Nevis",
+        "Saint Kitts and Nevis",
+        "St. Kitts and Nevis"
+      ]
+    },
+    "KOR": {
+      "adjacent_country_codes": [
+        "PRK"
+      ],
+      "name": "South Korea",
+      "names": [
+        "Republic of Korea",
+        "South Korea"
+      ]
+    },
+    "KWT": {
+      "adjacent_country_codes": [
+        "IRQ",
+        "SAU"
+      ],
+      "name": "Kuwait",
+      "names": [
+        "Kuwait",
+        "State of Kuwait"
+      ]
+    },
+    "LAO": {
+      "adjacent_country_codes": [
+        "CHN",
+        "KHM",
+        "MMR",
+        "THA",
+        "VNM"
+      ],
+      "name": "Laos",
+      "names": [
+        "Lao PDR",
+        "Lao People's Democratic Republic",
+        "Laos"
+      ]
+    },
+    "LBN": {
+      "adjacent_country_codes": [
+        "ISR",
+        "SYR"
+      ],
+      "name": "Lebanon",
+      "names": [
+        "Lebanese Republic",
+        "Lebanon"
+      ]
+    },
+    "LBR": {
+      "adjacent_country_codes": [
+        "CIV",
+        "GIN",
+        "SLE"
+      ],
+      "name": "Liberia",
+      "names": [
+        "Liberia",
+        "Republic of Liberia"
+      ]
+    },
+    "LBY": {
+      "adjacent_country_codes": [
+        "DZA",
+        "EGY",
+        "NER",
+        "SDN",
+        "TCD",
+        "TUN"
+      ],
+      "name": "Libya",
+      "names": [
+        "Libya"
+      ]
+    },
+    "LCA": {
+      "adjacent_country_codes": [],
+      "name": "Saint Lucia",
+      "names": [
+        "Saint Lucia"
+      ]
+    },
+    "LIE": {
+      "adjacent_country_codes": [
+        "AUT",
+        "CHE"
+      ],
+      "name": "Liechtenstein",
+      "names": [
+        "Liechtenstein",
+        "Principality of Liechtenstein"
+      ]
+    },
+    "LKA": {
+      "adjacent_country_codes": [],
+      "name": "Sri Lanka",
+      "names": [
+        "Democratic Socialist Republic of Sri Lanka",
+        "Sri Lanka"
+      ]
+    },
+    "LSO": {
+      "adjacent_country_codes": [
+        "ZAF"
+      ],
+      "name": "Lesotho",
+      "names": [
+        "Kingdom of Lesotho",
+        "Lesotho"
+      ]
+    },
+    "LTU": {
+      "adjacent_country_codes": [
+        "BLR",
+        "LVA",
+        "POL",
+        "RUS"
+      ],
+      "name": "Lithuania",
+      "names": [
+        "Lithuania",
+        "Republic of Lithuania"
+      ]
+    },
+    "LUX": {
+      "adjacent_country_codes": [
+        "BEL",
+        "DEU",
+        "FRA"
+      ],
+      "name": "Luxembourg",
+      "names": [
+        "Grand Duchy of Luxembourg",
+        "Luxembourg"
+      ]
+    },
+    "LVA": {
+      "adjacent_country_codes": [
+        "BLR",
+        "EST",
+        "LTU",
+        "RUS"
+      ],
+      "name": "Latvia",
+      "names": [
+        "Latvia",
+        "Republic of Latvia"
+      ]
+    },
+    "MAC": {
+      "adjacent_country_codes": [
+        "CHN"
+      ],
+      "name": "Macao",
+      "names": [
+        "Macao",
+        "Macao S.A.R",
+        "Macao Special Administrative Region, PRC",
+        "Macau"
+      ]
+    },
+    "MAF": {
+      "adjacent_country_codes": [
+        "SXM"
+      ],
+      "name": "Saint Martin",
+      "names": [
+        "Saint Martin",
+        "Saint-Martin",
+        "Saint-Martin (French part)",
+        "St-Martin"
+      ]
+    },
+    "MAR": {
+      "adjacent_country_codes": [
+        "DZA",
+        "ESH"
+      ],
+      "name": "Morocco",
+      "names": [
+        "Kingdom of Morocco",
+        "Morocco"
+      ]
+    },
+    "MCO": {
+      "adjacent_country_codes": [
+        "FRA"
+      ],
+      "name": "Monaco",
+      "names": [
+        "Monaco",
+        "Principality of Monaco"
+      ]
+    },
+    "MDA": {
+      "adjacent_country_codes": [
+        "ROU",
+        "UKR"
+      ],
+      "name": "Moldova",
+      "names": [
+        "Moldova",
+        "Republic of Moldova"
+      ]
+    },
+    "MDG": {
+      "adjacent_country_codes": [],
+      "name": "Madagascar",
+      "names": [
+        "Madagascar",
+        "Republic of Madagascar"
+      ]
+    },
+    "MDV": {
+      "adjacent_country_codes": [],
+      "name": "Maldives",
+      "names": [
+        "Maldives",
+        "Republic of Maldives"
+      ]
+    },
+    "MEX": {
+      "adjacent_country_codes": [
+        "BLZ",
+        "GTM",
+        "USA"
+      ],
+      "name": "Mexico",
+      "names": [
+        "Mexico",
+        "United Mexican States"
+      ]
+    },
+    "MHL": {
+      "adjacent_country_codes": [],
+      "name": "Marshall Islands",
+      "names": [
+        "Marshall Is.",
+        "Marshall Islands",
+        "Republic of the Marshall Islands"
+      ]
+    },
+    "MKD": {
+      "adjacent_country_codes": [
+        "ALB",
+        "BGR",
+        "GRC",
+        "SRB"
+      ],
+      "name": "North Macedonia",
+      "names": [
+        "North Macedonia",
+        "Republic of North Macedonia"
+      ]
+    },
+    "MLI": {
+      "adjacent_country_codes": [
+        "BFA",
+        "CIV",
+        "DZA",
+        "GIN",
+        "MRT",
+        "NER",
+        "SEN"
+      ],
+      "name": "Mali",
+      "names": [
+        "Mali",
+        "Republic of Mali"
+      ]
+    },
+    "MLT": {
+      "adjacent_country_codes": [],
+      "name": "Malta",
+      "names": [
+        "Malta",
+        "Republic of Malta"
+      ]
+    },
+    "MMR": {
+      "adjacent_country_codes": [
+        "BGD",
+        "CHN",
+        "IND",
+        "LAO",
+        "THA"
+      ],
+      "name": "Myanmar",
+      "names": [
+        "Myanmar",
+        "Republic of the Union of Myanmar"
+      ]
+    },
+    "MNE": {
+      "adjacent_country_codes": [
+        "ALB",
+        "BIH",
+        "HRV",
+        "SRB"
+      ],
+      "name": "Montenegro",
+      "names": [
+        "Montenegro"
+      ]
+    },
+    "MNG": {
+      "adjacent_country_codes": [
+        "CHN",
+        "RUS"
+      ],
+      "name": "Mongolia",
+      "names": [
+        "Mongolia"
+      ]
+    },
+    "MNP": {
+      "adjacent_country_codes": [],
+      "name": "Commonwealth of the Northern Mariana Islands",
+      "names": [
+        "Commonwealth of the Northern Mariana Islands",
+        "N. Mariana Is.",
+        "Northern Mariana Islands"
+      ]
+    },
+    "MOZ": {
+      "adjacent_country_codes": [
+        "MWI",
+        "SWZ",
+        "TZA",
+        "ZAF",
+        "ZMB",
+        "ZWE"
+      ],
+      "name": "Mozambique",
+      "names": [
+        "Mozambique",
+        "Republic of Mozambique"
+      ]
+    },
+    "MRT": {
+      "adjacent_country_codes": [
+        "DZA",
+        "ESH",
+        "MLI",
+        "SEN"
+      ],
+      "name": "Mauritania",
+      "names": [
+        "Islamic Republic of Mauritania",
+        "Mauritania"
+      ]
+    },
+    "MSR": {
+      "adjacent_country_codes": [],
+      "name": "Montserrat",
+      "names": [
+        "Montserrat"
+      ]
+    },
+    "MUS": {
+      "adjacent_country_codes": [],
+      "name": "Mauritius",
+      "names": [
+        "Mauritius",
+        "Republic of Mauritius"
+      ]
+    },
+    "MWI": {
+      "adjacent_country_codes": [
+        "MOZ",
+        "TZA",
+        "ZMB"
+      ],
+      "name": "Malawi",
+      "names": [
+        "Malawi",
+        "Republic of Malawi"
+      ]
+    },
+    "MYS": {
+      "adjacent_country_codes": [
+        "BRN",
+        "IDN",
+        "THA"
+      ],
+      "name": "Malaysia",
+      "names": [
+        "Malaysia"
+      ]
+    },
+    "NAM": {
+      "adjacent_country_codes": [
+        "AGO",
+        "BWA",
+        "ZAF",
+        "ZMB"
+      ],
+      "name": "Namibia",
+      "names": [
+        "Namibia",
+        "Republic of Namibia"
+      ]
+    },
+    "NCL": {
+      "adjacent_country_codes": [],
+      "name": "New Caledonia",
+      "names": [
+        "New Caledonia"
+      ]
+    },
+    "NER": {
+      "adjacent_country_codes": [
+        "BEN",
+        "BFA",
+        "DZA",
+        "LBY",
+        "MLI",
+        "NGA",
+        "TCD"
+      ],
+      "name": "Niger",
+      "names": [
+        "Niger",
+        "Republic of Niger"
+      ]
+    },
+    "NFK": {
+      "adjacent_country_codes": [],
+      "name": "Norfolk Island",
+      "names": [
+        "Norfolk Island",
+        "Territory of Norfolk Island"
+      ]
+    },
+    "NGA": {
+      "adjacent_country_codes": [
+        "BEN",
+        "CMR",
+        "NER",
+        "TCD"
+      ],
+      "name": "Nigeria",
+      "names": [
+        "Federal Republic of Nigeria",
+        "Nigeria"
+      ]
+    },
+    "NIC": {
+      "adjacent_country_codes": [
+        "CRI",
+        "HND"
+      ],
+      "name": "Nicaragua",
+      "names": [
+        "Nicaragua",
+        "Republic of Nicaragua"
+      ]
+    },
+    "NIU": {
+      "adjacent_country_codes": [],
+      "name": "Niue",
+      "names": [
+        "Niue"
+      ]
+    },
+    "NLD": {
+      "adjacent_country_codes": [
+        "BEL",
+        "DEU"
+      ],
+      "name": "Netherlands",
+      "names": [
+        "Kingdom of the Netherlands",
+        "Netherlands"
+      ]
+    },
+    "NOR": {
+      "adjacent_country_codes": [
+        "FIN",
+        "RUS",
+        "SWE"
+      ],
+      "name": "Norway",
+      "names": [
+        "Kingdom of Norway",
+        "Norway"
+      ]
+    },
+    "NPL": {
+      "adjacent_country_codes": [
+        "CHN",
+        "IND"
+      ],
+      "name": "Nepal",
+      "names": [
+        "Nepal"
+      ]
+    },
+    "NRU": {
+      "adjacent_country_codes": [],
+      "name": "Nauru",
+      "names": [
+        "Nauru",
+        "Republic of Nauru"
+      ]
+    },
+    "NZL": {
+      "adjacent_country_codes": [],
+      "name": "New Zealand",
+      "names": [
+        "New Zealand"
+      ]
+    },
+    "OMN": {
+      "adjacent_country_codes": [
+        "ARE",
+        "SAU",
+        "YEM"
+      ],
+      "name": "Oman",
+      "names": [
+        "Oman",
+        "Sultanate of Oman"
+      ]
+    },
+    "PAK": {
+      "adjacent_country_codes": [
+        "AFG",
+        "CHN",
+        "IND",
+        "IRN"
+      ],
+      "name": "Pakistan",
+      "names": [
+        "Islamic Republic of Pakistan",
+        "Pakistan"
+      ]
+    },
+    "PAN": {
+      "adjacent_country_codes": [
+        "COL",
+        "CRI"
+      ],
+      "name": "Panama",
+      "names": [
+        "Panama",
+        "Republic of Panama"
+      ]
+    },
+    "PCN": {
+      "adjacent_country_codes": [],
+      "name": "Pitcairn Is.",
+      "names": [
+        "Pitcairn Is.",
+        "Pitcairn Islands",
+        "Pitcairn, Henderson, Ducie and Oeno Islands"
+      ]
+    },
+    "PER": {
+      "adjacent_country_codes": [
+        "BOL",
+        "BRA",
+        "CHL",
+        "COL",
+        "ECU"
+      ],
+      "name": "Peru",
+      "names": [
+        "Peru",
+        "Republic of Peru"
+      ]
+    },
+    "PHL": {
+      "adjacent_country_codes": [],
+      "name": "Philippines",
+      "names": [
+        "Philippines",
+        "Republic of the Philippines"
+      ]
+    },
+    "PLW": {
+      "adjacent_country_codes": [],
+      "name": "Palau",
+      "names": [
+        "Palau",
+        "Republic of Palau"
+      ]
+    },
+    "PNG": {
+      "adjacent_country_codes": [
+        "IDN"
+      ],
+      "name": "Papua New Guinea",
+      "names": [
+        "Independent State of Papua New Guinea",
+        "Papua New Guinea"
+      ]
+    },
+    "POL": {
+      "adjacent_country_codes": [
+        "BLR",
+        "CZE",
+        "DEU",
+        "LTU",
+        "RUS",
+        "SVK",
+        "UKR"
+      ],
+      "name": "Poland",
+      "names": [
+        "Poland",
+        "Republic of Poland"
+      ]
+    },
+    "PRI": {
+      "adjacent_country_codes": [],
+      "name": "Commonwealth of Puerto Rico",
+      "names": [
+        "Commonwealth of Puerto Rico",
+        "Puerto Rico"
+      ]
+    },
+    "PRK": {
+      "adjacent_country_codes": [
+        "CHN",
+        "KOR",
+        "RUS"
+      ],
+      "name": "North Korea",
+      "names": [
+        "Dem. Rep. Korea",
+        "Democratic People's Republic of Korea",
+        "North Korea"
+      ]
+    },
+    "PRT": {
+      "adjacent_country_codes": [
+        "ESP"
+      ],
+      "name": "Portugal",
+      "names": [
+        "Portugal",
+        "Portuguese Republic"
+      ]
+    },
+    "PRY": {
+      "adjacent_country_codes": [
+        "ARG",
+        "BOL",
+        "BRA"
+      ],
+      "name": "Paraguay",
+      "names": [
+        "Paraguay",
+        "Republic of Paraguay"
+      ]
+    },
+    "PSE": {
+      "adjacent_country_codes": [
+        "EGY",
+        "ISR",
+        "JOR"
+      ],
+      "name": "Palestine",
+      "names": [
+        "Palestine",
+        "West Bank and Gaza"
+      ]
+    },
+    "PYF": {
+      "adjacent_country_codes": [],
+      "name": "Fr. Polynesia",
+      "names": [
+        "Fr. Polynesia",
+        "French Polynesia"
+      ]
+    },
+    "QAT": {
+      "adjacent_country_codes": [
+        "SAU"
+      ],
+      "name": "Qatar",
+      "names": [
+        "Qatar",
+        "State of Qatar"
+      ]
+    },
+    "ROU": {
+      "adjacent_country_codes": [
+        "BGR",
+        "HUN",
+        "MDA",
+        "SRB",
+        "UKR"
+      ],
+      "name": "Romania",
+      "names": [
+        "Romania"
+      ]
+    },
+    "RUS": {
+      "adjacent_country_codes": [
+        "AZE",
+        "BLR",
+        "CHN",
+        "EST",
+        "FIN",
+        "GEO",
+        "KAZ",
+        "LTU",
+        "LVA",
+        "MNG",
+        "NOR",
+        "POL",
+        "PRK",
+        "UKR"
+      ],
+      "name": "Russia",
+      "names": [
+        "Russia",
+        "Russian Federation"
+      ]
+    },
+    "RWA": {
+      "adjacent_country_codes": [
+        "BDI",
+        "COD",
+        "TZA",
+        "UGA"
+      ],
+      "name": "Rwanda",
+      "names": [
+        "Republic of Rwanda",
+        "Rwanda"
+      ]
+    },
+    "SAU": {
+      "adjacent_country_codes": [
+        "ARE",
+        "IRQ",
+        "JOR",
+        "KWT",
+        "OMN",
+        "QAT",
+        "YEM"
+      ],
+      "name": "Saudi Arabia",
+      "names": [
+        "Kingdom of Saudi Arabia",
+        "Saudi Arabia"
+      ]
+    },
+    "SDN": {
+      "adjacent_country_codes": [
+        "CAF",
+        "EGY",
+        "ERI",
+        "ETH",
+        "LBY",
+        "SSD",
+        "TCD"
+      ],
+      "name": "Sudan",
+      "names": [
+        "Republic of the Sudan",
+        "Sudan"
+      ]
+    },
+    "SEN": {
+      "adjacent_country_codes": [
+        "GIN",
+        "GMB",
+        "GNB",
+        "MLI",
+        "MRT"
+      ],
+      "name": "Senegal",
+      "names": [
+        "Republic of Senegal",
+        "Senegal"
+      ]
+    },
+    "SGP": {
+      "adjacent_country_codes": [],
+      "name": "Singapore",
+      "names": [
+        "Republic of Singapore",
+        "Singapore"
+      ]
+    },
+    "SGS": {
+      "adjacent_country_codes": [],
+      "name": "S. Geo. and the Is.",
+      "names": [
+        "S. Geo. and the Is.",
+        "South Georgia and the Islands",
+        "South Georgia and the South Sandwich Islands"
+      ]
+    },
+    "SHN": {
+      "adjacent_country_codes": [],
+      "name": "Saint Helena",
+      "names": [
+        "Saint Helena"
+      ]
+    },
+    "SLB": {
+      "adjacent_country_codes": [],
+      "name": "Solomon Islands",
+      "names": [
+        "Solomon Is.",
+        "Solomon Islands"
+      ]
+    },
+    "SLE": {
+      "adjacent_country_codes": [
+        "GIN",
+        "LBR"
+      ],
+      "name": "Sierra Leone",
+      "names": [
+        "Republic of Sierra Leone",
+        "Sierra Leone"
+      ]
+    },
+    "SLV": {
+      "adjacent_country_codes": [
+        "GTM",
+        "HND"
+      ],
+      "name": "El Salvador",
+      "names": [
+        "El Salvador",
+        "Republic of El Salvador"
+      ]
+    },
+    "SMR": {
+      "adjacent_country_codes": [
+        "ITA"
+      ],
+      "name": "San Marino",
+      "names": [
+        "Republic of San Marino",
+        "San Marino"
+      ]
+    },
+    "SOM": {
+      "adjacent_country_codes": [
+        "ETH",
+        "KEN"
+      ],
+      "name": "Somalia",
+      "names": [
+        "Federal Republic of Somalia",
+        "Somalia"
+      ]
+    },
+    "SPM": {
+      "adjacent_country_codes": [],
+      "name": "Saint Pierre and Miquelon",
+      "names": [
+        "Saint Pierre and Miquelon",
+        "St. Pierre and Miquelon"
+      ]
+    },
+    "SRB": {
+      "adjacent_country_codes": [
+        "BGR",
+        "BIH",
+        "HRV",
+        "HUN",
+        "MKD",
+        "MNE",
+        "ROU"
+      ],
+      "name": "Serbia",
+      "names": [
+        "Republic of Serbia",
+        "Serbia"
+      ]
+    },
+    "SSD": {
+      "adjacent_country_codes": [
+        "CAF",
+        "COD",
+        "ETH",
+        "KEN",
+        "SDN",
+        "UGA"
+      ],
+      "name": "South Sudan",
+      "names": [
+        "Republic of South Sudan",
+        "S. Sudan",
+        "South Sudan"
+      ]
+    },
+    "STP": {
+      "adjacent_country_codes": [],
+      "name": "São Tomé and Príncipe",
+      "names": [
+        "Democratic Republic of São Tomé and Principe",
+        "São Tomé and Principe",
+        "São Tomé and Príncipe"
+      ]
+    },
+    "SUR": {
+      "adjacent_country_codes": [
+        "BRA",
+        "FRA",
+        "GUY"
+      ],
+      "name": "Suriname",
+      "names": [
+        "Republic of Suriname",
+        "Suriname"
+      ]
+    },
+    "SVK": {
+      "adjacent_country_codes": [
+        "AUT",
+        "CZE",
+        "HUN",
+        "POL",
+        "UKR"
+      ],
+      "name": "Slovakia",
+      "names": [
+        "Slovak Republic",
+        "Slovakia"
+      ]
+    },
+    "SVN": {
+      "adjacent_country_codes": [
+        "AUT",
+        "HRV",
+        "HUN",
+        "ITA"
+      ],
+      "name": "Slovenia",
+      "names": [
+        "Republic of Slovenia",
+        "Slovenia"
+      ]
+    },
+    "SWE": {
+      "adjacent_country_codes": [
+        "FIN",
+        "NOR"
+      ],
+      "name": "Sweden",
+      "names": [
+        "Kingdom of Sweden",
+        "Sweden"
+      ]
+    },
+    "SWZ": {
+      "adjacent_country_codes": [
+        "MOZ",
+        "ZAF"
+      ],
+      "name": "Eswatini",
+      "names": [
+        "eSwatini",
+        "Eswatini",
+        "Kingdom of eSwatini"
+      ]
+    },
+    "SXM": {
+      "adjacent_country_codes": [
+        "MAF"
+      ],
+      "name": "Sint Maarten",
+      "names": [
+        "Sint Maarten",
+        "Sint Maarten (Dutch part)"
+      ]
+    },
+    "SYC": {
+      "adjacent_country_codes": [],
+      "name": "Seychelles",
+      "names": [
+        "Republic of Seychelles",
+        "Seychelles"
+      ]
+    },
+    "SYR": {
+      "adjacent_country_codes": [
+        "IRQ",
+        "ISR",
+        "JOR",
+        "LBN",
+        "TUR"
+      ],
+      "name": "Syria",
+      "names": [
+        "Syria",
+        "Syrian Arab Republic"
+      ]
+    },
+    "TCA": {
+      "adjacent_country_codes": [],
+      "name": "Turks and Caicos Is.",
+      "names": [
+        "Turks and Caicos Is.",
+        "Turks and Caicos Islands"
+      ]
+    },
+    "TCD": {
+      "adjacent_country_codes": [
+        "CAF",
+        "CMR",
+        "LBY",
+        "NER",
+        "NGA",
+        "SDN"
+      ],
+      "name": "Chad",
+      "names": [
+        "Chad",
+        "Republic of Chad"
+      ]
+    },
+    "TGO": {
+      "adjacent_country_codes": [
+        "BEN",
+        "BFA",
+        "GHA"
+      ],
+      "name": "Togo",
+      "names": [
+        "Togo",
+        "Togolese Republic"
+      ]
+    },
+    "THA": {
+      "adjacent_country_codes": [
+        "KHM",
+        "LAO",
+        "MMR",
+        "MYS"
+      ],
+      "name": "Thailand",
+      "names": [
+        "Kingdom of Thailand",
+        "Thailand"
+      ]
+    },
+    "TJK": {
+      "adjacent_country_codes": [
+        "AFG",
+        "CHN",
+        "KGZ",
+        "UZB"
+      ],
+      "name": "Tajikistan",
+      "names": [
+        "Republic of Tajikistan",
+        "Tajikistan"
+      ]
+    },
+    "TKM": {
+      "adjacent_country_codes": [
+        "AFG",
+        "IRN",
+        "KAZ",
+        "UZB"
+      ],
+      "name": "Turkmenistan",
+      "names": [
+        "Turkmenistan"
+      ]
+    },
+    "TLS": {
+      "adjacent_country_codes": [
+        "IDN"
+      ],
+      "name": "East Timor",
+      "names": [
+        "Democratic Republic of Timor-Leste",
+        "East Timor",
+        "Timor-Leste"
+      ]
+    },
+    "TON": {
+      "adjacent_country_codes": [],
+      "name": "Tonga",
+      "names": [
+        "Kingdom of Tonga",
+        "Tonga"
+      ]
+    },
+    "TTO": {
+      "adjacent_country_codes": [],
+      "name": "Trinidad and Tobago",
+      "names": [
+        "Republic of Trinidad and Tobago",
+        "Trinidad and Tobago"
+      ]
+    },
+    "TUN": {
+      "adjacent_country_codes": [
+        "DZA",
+        "LBY"
+      ],
+      "name": "Tunisia",
+      "names": [
+        "Republic of Tunisia",
+        "Tunisia"
+      ]
+    },
+    "TUR": {
+      "adjacent_country_codes": [
+        "ARM",
+        "AZE",
+        "BGR",
+        "GEO",
+        "GRC",
+        "IRN",
+        "IRQ",
+        "SYR"
+      ],
+      "name": "Turkey",
+      "names": [
+        "Republic of Turkey",
+        "Turkey"
+      ]
+    },
+    "TUV": {
+      "adjacent_country_codes": [],
+      "name": "Tuvalu",
+      "names": [
+        "Tuvalu"
+      ]
+    },
+    "TWN": {
+      "adjacent_country_codes": [],
+      "name": "Taiwan",
+      "names": [
+        "Taiwan"
+      ]
+    },
+    "TZA": {
+      "adjacent_country_codes": [
+        "BDI",
+        "COD",
+        "KEN",
+        "MOZ",
+        "MWI",
+        "RWA",
+        "UGA",
+        "ZMB"
+      ],
+      "name": "Tanzania",
+      "names": [
+        "Tanzania",
+        "United Republic of Tanzania"
+      ]
+    },
+    "UGA": {
+      "adjacent_country_codes": [
+        "COD",
+        "KEN",
+        "RWA",
+        "SSD",
+        "TZA"
+      ],
+      "name": "Uganda",
+      "names": [
+        "Republic of Uganda",
+        "Uganda"
+      ]
+    },
+    "UKR": {
+      "adjacent_country_codes": [
+        "BLR",
+        "HUN",
+        "MDA",
+        "POL",
+        "ROU",
+        "RUS",
+        "SVK"
+      ],
+      "name": "Ukraine",
+      "names": [
+        "Ukraine"
+      ]
+    },
+    "URY": {
+      "adjacent_country_codes": [
+        "ARG",
+        "BRA"
+      ],
+      "name": "Uruguay",
+      "names": [
+        "Oriental Republic of Uruguay",
+        "Uruguay"
+      ]
+    },
+    "USA": {
+      "adjacent_country_codes": [
+        "CAN",
+        "MEX"
+      ],
+      "name": "United States of America",
+      "names": [
+        "United States",
+        "United States of America"
+      ]
+    },
+    "UZB": {
+      "adjacent_country_codes": [
+        "AFG",
+        "KAZ",
+        "KGZ",
+        "TJK",
+        "TKM"
+      ],
+      "name": "Uzbekistan",
+      "names": [
+        "Republic of Uzbekistan",
+        "Uzbekistan"
+      ]
+    },
+    "VAT": {
+      "adjacent_country_codes": [
+        "ITA"
+      ],
+      "name": "Vatican City",
+      "names": [
+        "State of the Vatican City",
+        "Vatican",
+        "Vatican City"
+      ]
+    },
+    "VCT": {
+      "adjacent_country_codes": [],
+      "name": "Saint Vincent and the Grenadines",
+      "names": [
+        "Saint Vincent and the Grenadines",
+        "St. Vin. and Gren."
+      ]
+    },
+    "VEN": {
+      "adjacent_country_codes": [
+        "BRA",
+        "COL",
+        "GUY"
+      ],
+      "name": "Venezuela",
+      "names": [
+        "Bolivarian Republic of Venezuela",
+        "Venezuela"
+      ]
+    },
+    "VGB": {
+      "adjacent_country_codes": [],
+      "name": "British Virgin Is.",
+      "names": [
+        "British Virgin Is.",
+        "British Virgin Islands"
+      ]
+    },
+    "VIR": {
+      "adjacent_country_codes": [],
+      "name": "U.S. Virgin Is.",
+      "names": [
+        "U.S. Virgin Is.",
+        "United States Virgin Islands",
+        "Virgin Islands of the United States"
+      ]
+    },
+    "VNM": {
+      "adjacent_country_codes": [
+        "CHN",
+        "KHM",
+        "LAO"
+      ],
+      "name": "Vietnam",
+      "names": [
+        "Socialist Republic of Vietnam",
+        "Vietnam"
+      ]
+    },
+    "VUT": {
+      "adjacent_country_codes": [],
+      "name": "Vanuatu",
+      "names": [
+        "Republic of Vanuatu",
+        "Vanuatu"
+      ]
+    },
+    "WLF": {
+      "adjacent_country_codes": [],
+      "name": "Wallis and Futuna",
+      "names": [
+        "Wallis and Futuna",
+        "Wallis and Futuna Is.",
+        "Wallis and Futuna Islands"
+      ]
+    },
+    "WSM": {
+      "adjacent_country_codes": [],
+      "name": "Samoa",
+      "names": [
+        "Independent State of Samoa",
+        "Samoa"
+      ]
+    },
+    "YEM": {
+      "adjacent_country_codes": [
+        "OMN",
+        "SAU"
+      ],
+      "name": "Yemen",
+      "names": [
+        "Republic of Yemen",
+        "Yemen"
+      ]
+    },
+    "ZAF": {
+      "adjacent_country_codes": [
+        "BWA",
+        "LSO",
+        "MOZ",
+        "NAM",
+        "SWZ",
+        "ZWE"
+      ],
+      "name": "South Africa",
+      "names": [
+        "Republic of South Africa",
+        "South Africa"
+      ]
+    },
+    "ZMB": {
+      "adjacent_country_codes": [
+        "AGO",
+        "COD",
+        "MOZ",
+        "MWI",
+        "NAM",
+        "TZA",
+        "ZWE"
+      ],
+      "name": "Zambia",
+      "names": [
+        "Republic of Zambia",
+        "Zambia"
+      ]
+    },
+    "ZWE": {
+      "adjacent_country_codes": [
+        "BWA",
+        "MOZ",
+        "ZAF",
+        "ZMB"
+      ],
+      "name": "Zimbabwe",
+      "names": [
+        "Republic of Zimbabwe",
+        "Zimbabwe"
+      ]
+    }
+  },
+  "metadata": {
+    "dataset_name": "Natural Earth Admin 0 Countries 1:50m",
+    "dataset_version": "5.1.1",
+    "derivation": {
+      "border_method": "geodesic length of shared polygon boundary",
+      "code_field": "ISO_A3_EH",
+      "minimum_shared_border_meters": 100.0,
+      "point_contacts_count_as_border": false,
+      "unresolved_iso_border_policy": "mark touching ISO-coded country as ambiguous"
+    },
+    "reference_sha256": "f5dbbab21d80cb50a13c7e7f9ac1a3f7bc9d1c3a47dcf2bfcac099a53c431def",
+    "source_archive_url": "https://naciscdn.org/naturalearth/50m/cultural/ne_50m_admin_0_countries.zip",
+    "source_feature_count": 242,
+    "source_sha256": "5fed433373581fa648920435f937d95f2d3c0200e067409c6478dcdf1b853139",
+    "source_url": "https://www.naturalearthdata.com/downloads/50m-cultural-vectors/"
+  },
+  "policy": {
+    "border_method": "geodesic length of shared polygon boundary",
+    "code_field": "ISO_A3_EH",
+    "minimum_shared_border_meters": 100.0,
+    "point_contacts_count_as_border": false,
+    "unresolved_iso_border_policy": "mark touching ISO-coded country as ambiguous"
+  }
+}

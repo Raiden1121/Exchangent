@@ -1,8 +1,27 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from pydantic import ValidationError
+
 from exangent.domain.eligibility import evaluate_candidate
-from exangent.domain.models import Candidate, Evidence, Profile, Requirement
+from exangent.domain.models import (
+    AdvisorDraft,
+    Candidate,
+    Evidence,
+    PreferenceDraft,
+    PreferenceFactor,
+    Profile,
+    Requirement,
+)
 
 HOME = Evidence(kind="home_pdf", title="quota.pdf", page=2, excerpt="IELTS 6.5")
-HOST = Evidence(kind="host_web", title="Example U", url="https://example.edu/exchange", excerpt="IELTS 6.5")
+HOST = Evidence(
+    kind="host_web",
+    title="Example U",
+    url="https://example.edu/exchange",
+    excerpt="IELTS 6.5",
+    observed_at=datetime.now(UTC).isoformat(),
+)
 
 
 def candidate(*requirements: Requirement, host_verified: bool = True) -> Candidate:
@@ -15,6 +34,28 @@ def candidate(*requirements: Requirement, host_verified: bool = True) -> Candida
         host_verified=host_verified,
         requirements=list(requirements),
     )
+
+
+def _cefr_requirement(language: str, minimum_level: str = "B2") -> Requirement:
+    return Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={
+            "framework": "CEFR",
+            "language": language,
+            "minimum_level": minimum_level,
+        },
+        evidence=HOST,
+        source_id="host-page-2",
+    )
+
+
+def _evaluate_group(candidate_: Candidate, profile: Profile):
+    try:
+        return evaluate_candidate(candidate_, profile)
+    except (AttributeError, TypeError) as exc:
+        pytest.fail(f"evaluator should traverse requirement groups without raising: {exc}")
 
 
 def test_both_sources_and_all_known_rules_are_required_for_eligibility():
@@ -32,6 +73,27 @@ def test_both_sources_and_all_known_rules_are_required_for_eligibility():
     result = evaluate_candidate(school, profile)
     assert result.status == "eligible"
     assert [item.status for item in result.checks] == ["met", "met"]
+
+
+def test_legacy_evaluator_does_not_treat_a_known_expired_host_page_as_fresh():
+    stale_host = HOST.model_copy(
+        update={"observed_at": (datetime.now(UTC) - timedelta(days=3)).isoformat()}
+    )
+    school = candidate(
+        Requirement(
+            side="host",
+            field="term",
+            operator="eq",
+            value="Fall 2027",
+            evidence=stale_host,
+        )
+    )
+
+    result = evaluate_candidate(school, Profile(term="Fall 2027"))
+
+    assert result.status == "unknown"
+    assert result.checks[0].status == "unknown"
+    assert any("stale" in reason for reason in result.staleness_reasons)
 
 
 def test_missing_language_score_is_unknown():
@@ -58,3 +120,383 @@ def test_unparsed_rule_or_missing_host_source_stays_unknown():
     school.requirements = []
     school.host_verified = False
     assert evaluate_candidate(school, Profile()).status == "unknown"
+
+
+def test_requirement_model_preserves_any_of_source_and_cefr_language_facts():
+    alternatives = [
+        {
+            "side": "host",
+            "field": "language",
+            "operator": "gte",
+            "value": {
+                "framework": "CEFR",
+                "language": language,
+                "minimum_level": "B2",
+            },
+            "evidence": HOST.model_dump(),
+            "source_id": "host-page-2",
+        }
+        for language in ("English", "French")
+    ]
+
+    try:
+        requirement = Requirement.model_validate(
+            {
+                "side": "host",
+                "value": "B2 English or B2 French",
+                "evidence": HOST.model_dump(),
+                "source_id": "host-page-2",
+                "any_of": alternatives,
+            }
+        )
+    except ValidationError:
+        requirement = None
+
+    assert requirement is not None, "Requirement should support alternatives without discarding the source clause"
+    assert requirement.source_id == "host-page-2"
+    assert requirement.value == "B2 English or B2 French"
+    assert [rule.value["language"] for rule in requirement.any_of] == ["English", "French"]
+
+    profile = Profile.model_validate(
+        {
+            "language_levels": [
+                {"framework": "CEFR", "language": "English", "level": "B2"}
+            ]
+        }
+    )
+    assert len(profile.language_levels) == 1
+    assert profile.language_levels[0].level == "B2"
+
+    with pytest.raises(ValidationError):
+        Requirement.model_validate(
+            {
+                "side": "host",
+                "evidence": HOST.model_dump(),
+                "all_of": alternatives,
+                "any_of": alternatives,
+            }
+        )
+
+
+def test_requirement_derives_a_stable_source_id_from_its_evidence():
+    requirement = Requirement(
+        side="home",
+        field="year",
+        operator="gte",
+        value=3,
+        evidence=HOME,
+    )
+
+    assert requirement.source_id == "home_pdf:quota.pdf#page=2"
+
+
+@pytest.mark.parametrize("value_payload", [{}, {"value": None}, {"value": ""}, {"value": []}])
+def test_leaf_requirement_rejects_missing_or_empty_comparison_values(value_payload):
+    requirement_payload = {
+        "side": "home",
+        "field": "major",
+        "operator": "eq",
+        "evidence": HOME.model_dump(),
+        **value_payload,
+    }
+
+    with pytest.raises(ValidationError):
+        Requirement.model_validate(requirement_payload)
+
+
+def test_any_of_b2_alternatives_is_met_by_either_confirmed_language_level():
+    language_rule = Requirement(
+        side="host",
+        value="B2 English or B2 French",
+        evidence=HOST,
+        source_id="host-page-2",
+        any_of=[_cefr_requirement("English"), _cefr_requirement("French")],
+    )
+
+    result = _evaluate_group(
+        candidate(language_rule),
+        Profile(language_levels=[{"framework": "CEFR", "language": "English", "level": "B2"}]),
+    )
+
+    assert result.status == "eligible"
+    assert result.checks[0].status == "met"
+    assert [check.status for check in result.checks[0].subchecks] == ["met", "unknown"]
+
+
+def test_any_of_remains_unknown_when_no_alternative_is_met_and_one_is_missing():
+    language_rule = Requirement(
+        side="host",
+        value="B2 English or B2 French",
+        evidence=HOST,
+        any_of=[_cefr_requirement("English"), _cefr_requirement("French")],
+    )
+
+    result = _evaluate_group(
+        candidate(language_rule),
+        Profile(language_levels=[{"framework": "CEFR", "language": "English", "level": "B1"}]),
+    )
+
+    assert result.status == "unknown"
+    assert [check.status for check in result.checks[0].subchecks] == ["unmet", "unknown"]
+
+
+def test_all_of_reports_unmet_when_a_confirmed_clause_fails_and_another_is_missing():
+    academic_rule = Requirement(
+        side="home",
+        value="must be an engineering student and in year 3 or later",
+        evidence=HOME,
+        all_of=[
+            Requirement(
+                side="home",
+                field="major",
+                operator="in",
+                value=["Engineering"],
+                evidence=HOME,
+            ),
+            Requirement(side="home", field="year", operator="gte", value=3, evidence=HOME),
+        ],
+    )
+
+    result = _evaluate_group(candidate(academic_rule), Profile(major="Art"))
+
+    assert result.status == "ineligible"
+    assert result.checks[0].status == "unmet"
+    assert [check.status for check in result.checks[0].subchecks] == ["unmet", "unknown"]
+
+
+def test_optional_child_does_not_fail_an_all_of_requirement_group():
+    requirement = Requirement(
+        side="home",
+        value="at least year 3; engineering preferred",
+        evidence=HOME,
+        all_of=[
+            Requirement(side="home", field="year", operator="gte", value=3, evidence=HOME),
+            Requirement(
+                side="home",
+                field="major",
+                operator="in",
+                value=["Engineering"],
+                evidence=HOME,
+                mandatory=False,
+            ),
+        ],
+    )
+
+    result = _evaluate_group(candidate(requirement), Profile(year=3, major="Art"))
+
+    assert result.status == "eligible"
+    assert result.checks[0].status == "met"
+    assert [check.status for check in result.checks[0].subchecks] == ["met", "unmet"]
+
+
+def test_optional_child_cannot_satisfy_an_any_of_requirement_group():
+    requirement = Requirement(
+        side="home",
+        value="must be in Engineering or year 3 is optional context",
+        evidence=HOME,
+        any_of=[
+            Requirement(
+                side="home",
+                field="major",
+                operator="in",
+                value=["Engineering"],
+                evidence=HOME,
+            ),
+            Requirement(
+                side="home",
+                field="year",
+                operator="gte",
+                value=3,
+                evidence=HOME,
+                mandatory=False,
+            ),
+        ],
+    )
+
+    result = _evaluate_group(candidate(requirement), Profile(major="Art", year=3))
+
+    assert result.status == "ineligible"
+    assert result.checks[0].status == "unmet"
+    assert [check.status for check in result.checks[0].subchecks] == ["unmet", "met"]
+
+
+def test_requirement_group_with_only_optional_children_stays_unknown():
+    requirement = Requirement(
+        side="home",
+        value="optional background detail",
+        evidence=HOME,
+        all_of=[
+            Requirement(
+                side="home",
+                field="year",
+                operator="gte",
+                value=3,
+                evidence=HOME,
+                mandatory=False,
+            )
+        ],
+    )
+
+    result = _evaluate_group(candidate(requirement), Profile(year=3))
+
+    assert result.status == "unknown"
+    assert result.checks[0].status == "unknown"
+    assert result.checks[0].subchecks[0].status == "met"
+
+
+def test_ielts_overall_and_each_of_four_subscores_must_meet_their_own_minimum():
+    requirement = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={
+            "exam": "IELTS",
+            "score": 6.5,
+            "sections": {
+                "Listening": 6.0,
+                "Reading": 6.0,
+                "Speaking": 6.0,
+                "Writing": 6.0,
+            },
+        },
+        evidence=HOST,
+    )
+    school = candidate(requirement)
+
+    met = evaluate_candidate(
+        school,
+        Profile(
+            language_tests=[
+                {
+                    "exam": "IELTS",
+                    "score": 7.0,
+                    "sections": {
+                        "Listening": 6.5,
+                        "Reading": 6.5,
+                        "Speaking": 6.0,
+                        "Writing": 6.0,
+                    },
+                }
+            ]
+        ),
+    )
+    missing = evaluate_candidate(
+        school,
+        Profile(language_tests=[{"exam": "IELTS", "score": 7.0, "sections": {"Listening": 6.5}}]),
+    )
+    failed = evaluate_candidate(
+        school,
+        Profile(
+            language_tests=[
+                {
+                    "exam": "IELTS",
+                    "score": 7.0,
+                    "sections": {
+                        "Listening": 6.5,
+                        "Reading": 6.5,
+                        "Speaking": 5.5,
+                        "Writing": 6.5,
+                    },
+                }
+            ]
+        ),
+    )
+
+    assert met.status == "eligible"
+    assert missing.status == "unknown"
+    assert failed.status == "ineligible"
+
+
+def test_language_exam_types_are_not_converted_into_each_other():
+    requirements = [
+        Requirement(
+            side="host",
+            field="language",
+            operator="gte",
+            value={"exam": exam, "score": minimum},
+            evidence=HOST,
+        )
+        for exam, minimum in (("IELTS", 6.5), ("TOEFL", 100), ("TOEIC", 850))
+    ]
+
+    result = evaluate_candidate(
+        candidate(*requirements),
+        Profile(
+            language_tests=[
+                {"exam": "IELTS", "score": 7.0},
+                {"exam": "TOEFL", "score": 105},
+                {"exam": "TOEIC", "score": 900},
+            ]
+        ),
+    )
+    different_exam = evaluate_candidate(
+        candidate(requirements[0]),
+        Profile(language_tests=[{"exam": "TOEFL", "score": 105}]),
+    )
+
+    assert result.status == "eligible"
+    assert [check.status for check in result.checks] == ["met", "met", "met"]
+    assert different_exam.status == "unknown"
+    assert different_exam.checks[0].status == "unknown"
+
+
+def test_grade_on_a_different_scale_stays_unknown():
+    requirement = Requirement(
+        side="home",
+        field="grade",
+        operator="gte",
+        value={"minimum": 2.8, "scale": "4.3"},
+        evidence=HOME,
+    )
+
+    result = evaluate_candidate(candidate(requirement), Profile(grade=3.5, grade_scale="4.0"))
+
+    assert result.status == "unknown"
+    assert result.checks[0].status == "unknown"
+
+
+def test_notice_wide_home_institution_restriction_uses_confirmed_fixed_fact():
+    home_rule = Requirement(
+        side="home",
+        field="home_institution",
+        operator="eq",
+        value="NCU",
+        evidence=HOME,
+        source_id="notice-page-1",
+    )
+
+    matching = evaluate_candidate(candidate(home_rule), Profile(home_institution="NCU"))
+    different = evaluate_candidate(candidate(home_rule), Profile(home_institution="NTHU"))
+
+    assert matching.status == "eligible"
+    assert different.status == "ineligible"
+
+
+def test_free_text_preference_cannot_change_confirmed_gpa_facts():
+    draft = AdvisorDraft(
+        facts=Profile(grade=3.2, grade_scale="4.3"),
+        preference_draft=PreferenceDraft(
+            source_texts=["I want GPA 4.3 and would like to study in France."],
+            factors=[
+                PreferenceFactor(
+                    key="destination",
+                    value="France",
+                    evidence="study in France",
+                    confirmed=False,
+                )
+            ],
+        ),
+    )
+    requirement = Requirement(
+        side="home",
+        field="grade",
+        operator="gte",
+        value={"minimum": 3.5, "scale": "4.3"},
+        evidence=HOME,
+    )
+
+    result = evaluate_candidate(candidate(requirement), draft.facts)
+
+    assert draft.facts.grade == 3.2
+    assert result.status == "ineligible"
+    assert result.checks[0].status == "unmet"

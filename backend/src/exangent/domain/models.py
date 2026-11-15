@@ -5,17 +5,20 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Evidence(BaseModel):
-    kind: Literal["home_pdf", "host_web"]
+    kind: Literal["home_pdf", "host_web", "geo_reference"]
     title: str
     excerpt: str
     page: int | None = None
     url: str | None = None
     observed_at: str | None = None
+    source_version: str | None = None
+    source_sha256: str | None = None
 
 
 class Requirement(BaseModel):
     side: Literal["home", "host"]
     field: Literal[
+        "home_institution",
         "grade",
         "language",
         "major",
@@ -24,11 +27,49 @@ class Requirement(BaseModel):
         "degree",
         "year",
         "unparsed",
-    ]
-    operator: Literal["gte", "eq", "in", "not_in", "unparsed"]
-    value: Any
+    ] | None = None
+    operator: Literal["gte", "eq", "in", "not_in", "unparsed"] | None = None
+    value: Any = None
     evidence: Evidence
     mandatory: bool = True
+    source_id: str | None = None
+    all_of: list["Requirement"] | None = None
+    any_of: list["Requirement"] | None = None
+
+    @model_validator(mode="after")
+    def validate_leaf_or_group(self) -> "Requirement":
+        has_all_of = self.all_of is not None
+        has_any_of = self.any_of is not None
+        if has_all_of and has_any_of:
+            raise ValueError("a requirement cannot use both all_of and any_of")
+
+        if self.source_id is None or not self.source_id.strip():
+            locator = self.evidence.url or self.evidence.title.strip()
+            if locator:
+                self.source_id = f"{self.evidence.kind}:{locator}"
+                if self.evidence.page is not None:
+                    self.source_id += f"#page={self.evidence.page}"
+
+        if self.evidence.kind == "geo_reference":
+            raise ValueError("geography evidence cannot support eligibility requirements")
+
+        if has_all_of or has_any_of:
+            children = self.all_of if has_all_of else self.any_of
+            if not children:
+                raise ValueError("a requirement group must contain at least one child")
+            if self.field is not None or self.operator is not None:
+                raise ValueError("a requirement group cannot also define a leaf field or operator")
+            return self
+
+        if self.field is None or self.operator is None:
+            raise ValueError("a leaf requirement must define both field and operator")
+        if self.value is None:
+            raise ValueError("a leaf requirement must define a comparison value")
+        if isinstance(self.value, str) and not self.value.strip():
+            raise ValueError("a leaf requirement comparison value cannot be blank")
+        if isinstance(self.value, (list, dict, set, tuple)) and not self.value:
+            raise ValueError("a leaf requirement comparison value cannot be empty")
+        return self
 
 
 class RequirementSection(BaseModel):
@@ -99,6 +140,17 @@ class LanguageTest(BaseModel):
     taken_at: str | None = None
 
 
+class LanguageLevel(BaseModel):
+    """A directly reported proficiency level, such as English CEFR B2."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    framework: str = "CEFR"
+    language: str
+    level: str
+    assessed_at: str | None = None
+
+
 class ProfileFacts(BaseModel):
     """Applicant facts used by deterministic eligibility checks."""
 
@@ -111,6 +163,7 @@ class ProfileFacts(BaseModel):
     grade: float | None = None
     grade_scale: str = ""
     language_tests: list[LanguageTest] = Field(default_factory=list)
+    language_levels: list[LanguageLevel] = Field(default_factory=list)
     nationality: str = ""
     term: str = ""
 
@@ -136,10 +189,102 @@ AdvisorSlot = Literal[
     "grade",
     "grade_scale",
     "language_tests",
+    "language_levels",
     "nationality",
     "term",
     "preferences",
 ]
+
+
+class HomeDocumentEvidenceState(BaseModel):
+    """Whether a session reviewed a home-PDF source and its rule coverage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    source_id: str
+    filename: str
+    content_hash: str
+    review_revision: int
+    reviewed: bool
+    rules_reviewed: bool
+
+
+class HostPageEvidenceState(BaseModel):
+    """Version, freshness, readability, and session approval for one host page."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page_id: str
+    source_id: str
+    canonical_url: str
+    topic_class: Literal["general", "condition", "quota", "deadline"]
+    content_hash: str
+    fetched_at: datetime | None = None
+    approval_status: Literal["pending", "approved", "rejected"]
+    provenance: Literal["reviewed_pdf_url", "session_user_confirmation"] | None = None
+    authorized_at: datetime | None = None
+    readable: bool
+    requirements_covered: bool = False
+    current_version: bool
+    freshness: Literal["fresh", "stale", "unknown"]
+
+
+class EligibilityEvidenceState(BaseModel):
+    """Evidence gate snapshot scoped to one reviewed candidate and session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_reviewed: bool = False
+    home_sources: list[HomeDocumentEvidenceState] = Field(default_factory=list)
+    host_sources: list[HostPageEvidenceState] = Field(default_factory=list)
+
+
+class EligibilityCoverageSource(BaseModel):
+    side: Literal["home", "host"]
+    source_id: str
+    status: Literal[
+        "covered",
+        "not_covered",
+        "not_reviewed",
+        "missing",
+        "unapproved",
+        "stale",
+        "version_changed",
+        "unreadable",
+    ]
+    version: str | None = None
+    page_id: str | None = None
+    url: str | None = None
+    topic_class: Literal["general", "condition", "quota", "deadline"] | None = None
+    fetched_at: datetime | None = None
+    approval_status: Literal["pending", "approved", "rejected"] | None = None
+    requirements_covered: bool = False
+
+
+class EligibilityCoverage(BaseModel):
+    home_covered: bool
+    host_covered: bool
+    sources: list[EligibilityCoverageSource] = Field(default_factory=list)
+
+
+class MissingFieldPrompt(BaseModel):
+    """Typed follow-up request linked to the evidence that introduced it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: AdvisorSlot
+    candidate_id: str
+    question: str
+    reason: str
+    requirement: Requirement | None = None
+    citations: list[Evidence] = Field(default_factory=list)
+
+
+class EvidenceConflict(BaseModel):
+    field: str
+    reason: str
+    citations: list[Evidence] = Field(min_length=2)
 
 
 class NamedEntity(BaseModel):
@@ -216,6 +361,8 @@ class AdvisorState(BaseModel):
     phase: Literal["intake", "review", "research", "follow_up", "ready"] = "intake"
     pending_question: str | None = None
     pending_field: AdvisorSlot | None = None
+    pending_prompts: list[MissingFieldPrompt] = Field(default_factory=list)
+    deferred_prompts: list[MissingFieldPrompt] = Field(default_factory=list)
     draft: AdvisorDraft = Field(default_factory=AdvisorDraft)
     history: list[AdvisorTurnHistory] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
@@ -295,6 +442,7 @@ class AdvisorFactUpdates(BaseModel):
     grade: float | None = None
     grade_scale: str | None = None
     language_tests: list[LanguageTest] | None = None
+    language_levels: list[LanguageLevel] | None = None
     nationality: str | None = None
     term: str | None = None
 
@@ -349,9 +497,33 @@ class RequirementCheck(BaseModel):
     requirement: Requirement
     status: Literal["met", "unmet", "unknown"]
     reason: str
+    subchecks: list["RequirementCheck"] = Field(default_factory=list)
 
 
 class EligibilityResult(BaseModel):
     status: Literal["eligible", "ineligible", "unknown"]
     checks: list[RequirementCheck]
     issues: list[str] = Field(default_factory=list)
+    citations: list[Evidence] = Field(default_factory=list)
+    missing_fields: list[MissingFieldPrompt] = Field(default_factory=list)
+    conflicts: list[EvidenceConflict] = Field(default_factory=list)
+    staleness_reasons: list[str] = Field(default_factory=list)
+    coverage: EligibilityCoverage | None = None
+
+
+class GeoSignal(BaseModel):
+    """A bounded, versioned land-adjacency signal, never a travel guarantee."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["known", "unknown"]
+    country_code: str | None = None
+    country_name: str | None = None
+    adjacent_country_codes: list[str] = Field(default_factory=list)
+    adjacent_country_names: list[str] = Field(default_factory=list)
+    dataset_name: str
+    dataset_version: str
+    source_url: str
+    source_archive_url: str
+    source_sha256: str
+    reason: str | None = None

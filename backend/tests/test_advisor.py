@@ -12,7 +12,14 @@ from exangent.adapters.azure.language import LanguageServiceUnavailable
 from exangent.adapters.store import Store
 from exangent.api.main import app
 from exangent.config import Settings
-from exangent.domain.models import AdvisorState, ConfirmedPreference, ProfileFacts
+from exangent.domain.models import (
+    AdvisorState,
+    ConfirmedPreference,
+    Evidence,
+    MissingFieldPrompt,
+    ProfileFacts,
+    Requirement,
+)
 
 
 class FakeLanguageAnalyzer:
@@ -207,6 +214,502 @@ def test_follow_up_answer_updates_confirmed_facts_and_finishes_interview(advisor
     assert final["summary_revision"] == 3
 
 
+def test_follow_up_keeps_missing_grade_scale_after_answering_another_field(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    facts = ProfileFacts(home_institution="Home University", grade=3.5)
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question="你的國籍或護照身份是什麼？",
+            pending_field="nationality",
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["grade_scale", "nationality"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"nationality": "Canadian"},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "加拿大籍"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["phase"] == "follow_up"
+    assert body["question_field"] == "grade_scale"
+    assert "評分尺度" in body["question"]
+    assert body["unresolved"] == ["grade_scale"]
+
+
+def test_requirement_prompt_reaches_agent_and_wrong_exam_does_not_clear_follow_up(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    requirement = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "TOEFL", "score": 100},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url="https://host.example.edu/eligibility",
+            excerpt="TOEFL iBT 100 or higher is required.",
+        ),
+    )
+    facts = ProfileFacts(
+        home_institution="Home University",
+        language_tests=[{"exam": "IELTS", "score": 7.0}],
+    )
+    prompt = MissingFieldPrompt(
+        field="language_tests",
+        candidate_id="school-1",
+        question="你有符合頁面要求的 TOEFL 檢定成績嗎？",
+        reason="required_by_confirmed_eligibility_rule",
+        requirement=requirement,
+        citations=[requirement.evidence],
+    )
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompt.question,
+            pending_field="language_tests",
+            pending_prompts=[prompt],
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["language_tests"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"language_tests": [{"exam": "IELTS", "score": 7.5}]},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "IELTS 7.5"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert agent.seen_drafts[-1]["pending_prompts"][0]["requirement"]["value"]["exam"] == "TOEFL"
+    assert body["phase"] == "follow_up"
+    assert body["question_field"] == "language_tests"
+    assert "TOEFL" in body["question"]
+    assert body["unresolved"] == ["language_tests"]
+    assert body["draft"]["facts"]["language_tests"][0]["exam"] == "IELTS"
+
+
+def test_follow_up_checks_every_rule_for_the_same_language_test_slot(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    toefl_rule = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "TOEFL", "score": 100},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url="https://host.example.edu/eligibility",
+            excerpt="TOEFL iBT 100 or higher is required.",
+        ),
+    )
+    ielts_rule = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "IELTS", "score": 6.5, "sections": {"Reading": 6.0}},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url="https://host.example.edu/eligibility",
+            excerpt="IELTS overall 6.5 and Reading 6.0 are required.",
+        ),
+    )
+    prompts = [
+        MissingFieldPrompt(
+            field="language_tests",
+            candidate_id="school-1",
+            question=f"你有符合頁面要求的 {exam} 檢定成績嗎？",
+            reason="required_by_confirmed_eligibility_rule",
+            requirement=rule,
+            citations=[rule.evidence],
+        )
+        for exam, rule in (("TOEFL", toefl_rule), ("IELTS", ielts_rule))
+    ]
+    facts = ProfileFacts(home_institution="Home University")
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompts[0].question,
+            pending_field="language_tests",
+            pending_prompts=prompts,
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["language_tests"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"language_tests": [{"exam": "TOEFL", "score": 105}]},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "TOEFL iBT 105"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["phase"] == "follow_up"
+    assert body["question_field"] == "language_tests"
+    assert "IELTS" in body["question"]
+    assert body["unresolved"] == ["language_tests"]
+    assert [
+        item["requirement"]["value"]["exam"] for item in body["pending_prompts"]
+    ] == ["IELTS"]
+
+
+def test_skipping_one_typed_prompt_advances_and_keeps_it_unresolved(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    rules = [
+        Requirement(
+            side="host",
+            field="language",
+            operator="gte",
+            value={"exam": exam, "score": minimum, **extra},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url="https://host.example.edu/eligibility",
+                excerpt=f"{exam} is required.",
+            ),
+        )
+        for exam, minimum, extra in (
+            ("TOEFL", 100, {}),
+            ("IELTS", 6.5, {"sections": {"Reading": 6.0}}),
+        )
+    ]
+    prompts = [
+        MissingFieldPrompt(
+            field="language_tests",
+            candidate_id="school-1",
+            question=f"你有符合頁面要求的 {rule.value['exam']} 檢定成績嗎？",
+            reason="required_by_confirmed_eligibility_rule",
+            requirement=rule,
+            citations=[rule.evidence],
+        )
+        for rule in rules
+    ]
+    facts = ProfileFacts(home_institution="Home University")
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompts[0].question,
+            pending_field="language_tests",
+            pending_prompts=prompts,
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["language_tests"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    skipped = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"skip": True}
+    )
+
+    assert skipped.status_code == 200, skipped.text
+    after_skip = skipped.json()
+    assert after_skip["phase"] == "follow_up"
+    assert "IELTS" in after_skip["question"]
+    assert [item["requirement"]["value"]["exam"] for item in after_skip["pending_prompts"]] == ["IELTS"]
+    assert [item["requirement"]["value"]["exam"] for item in after_skip["deferred_prompts"]] == ["TOEFL"]
+    assert after_skip["unresolved"] == ["language_tests"]
+
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {
+                "language_tests": [
+                    {"exam": "IELTS", "score": 7.0, "sections": {"Reading": 6.5}}
+                ]
+            },
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+    answered = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "IELTS 7.0, Reading 6.5"}
+    )
+
+    assert answered.status_code == 200, answered.text
+    final = answered.json()
+    assert final["phase"] == "ready"
+    assert final["pending_prompts"] == []
+    assert [item["requirement"]["value"]["exam"] for item in final["deferred_prompts"]] == ["TOEFL"]
+    assert final["unresolved"] == ["language_tests"]
+
+
+def test_skipping_only_prompt_ends_follow_up_if_agent_repeats_deferred_field(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    requirement = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "TOEFL", "score": 100},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url="https://host.example.edu/eligibility",
+            excerpt="TOEFL iBT 100 or higher is required.",
+        ),
+    )
+    prompt = MissingFieldPrompt(
+        field="language_tests",
+        candidate_id="school-1",
+        question="你有符合頁面要求的 TOEFL 檢定成績嗎？",
+        reason="required_by_confirmed_eligibility_rule",
+        requirement=requirement,
+        citations=[requirement.evidence],
+    )
+    facts = ProfileFacts(home_institution="Home University")
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompt.question,
+            pending_field="language_tests",
+            pending_prompts=[prompt],
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["language_tests"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": "你有 TOEFL 成績嗎？",
+            "question_field": "language_tests",
+            "complete": False,
+            "fact_updates": {},
+            "preference_factors": [],
+            "unresolved": ["language_tests"],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"skip": True}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["phase"] == "ready"
+    assert body["question"] is None
+    assert body["pending_prompts"] == []
+    assert [item["requirement"]["value"]["exam"] for item in body["deferred_prompts"]] == ["TOEFL"]
+    assert body["unresolved"] == ["language_tests"]
+
+
+def test_follow_up_limit_defers_typed_prompts_that_remain_in_queue(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    rules = [
+        Requirement(
+            side="host",
+            field="language",
+            operator="gte",
+            value={"exam": exam, "score": minimum},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url="https://host.example.edu/eligibility",
+                excerpt=f"{exam} is required.",
+            ),
+        )
+        for exam, minimum in (("TOEFL", 100), ("IELTS", 6.5))
+    ]
+    prompts = [
+        MissingFieldPrompt(
+            field="language_tests",
+            candidate_id="school-1",
+            question=f"你有符合頁面要求的 {rule.value['exam']} 檢定成績嗎？",
+            reason="required_by_confirmed_eligibility_rule",
+            requirement=rule,
+            citations=[rule.evidence],
+        )
+        for rule in rules
+    ]
+    facts = ProfileFacts(home_institution="Home University")
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompts[0].question,
+            pending_field="language_tests",
+            pending_prompts=prompts,
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["language_tests"],
+            follow_up_turn_count=4,
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"language_tests": [{"exam": "TOEFL", "score": 105}]},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": "TOEFL iBT 105"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["phase"] == "ready"
+    assert body["pending_prompts"] == []
+    assert [item["requirement"]["value"]["exam"] for item in body["deferred_prompts"]] == ["IELTS"]
+    assert body["unresolved"] == ["language_tests"]
+
+
+def test_follow_up_retargets_missing_gpa_scale_after_grade_is_supplied(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    requirement = Requirement(
+        side="host",
+        field="grade",
+        operator="gte",
+        value={"minimum": 3.0, "scale": "4.3"},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url="https://host.example.edu/eligibility",
+            excerpt="GPA at least 3.0 on a 4.3 scale is required.",
+        ),
+    )
+    prompt = MissingFieldPrompt(
+        field="grade",
+        candidate_id="school-1",
+        question="你目前可提供的 GPA 或平均成績是多少？",
+        reason="required_by_confirmed_eligibility_rule",
+        requirement=requirement,
+        citations=[requirement.evidence],
+    )
+    facts = ProfileFacts(home_institution="Home University")
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question=prompt.question,
+            pending_field="grade",
+            pending_prompts=[prompt],
+            draft={"facts": facts},
+            confirmed_facts=facts,
+            confirmed_preferences=ConfirmedPreference(),
+            confirmed_at="2026-11-14T00:00:00Z",
+            summary_revision=2,
+            research_status="complete",
+            research_revision=2,
+            unresolved=["grade"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"grade": 3.5},
+            "preference_factors": [],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "GPA 3.5"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["phase"] == "follow_up"
+    assert body["question_field"] == "grade_scale"
+    assert "評分尺度" in body["question"]
+    assert body["unresolved"] == ["grade_scale"]
+    assert body["pending_prompts"][0]["field"] == "grade_scale"
+
+
 def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
@@ -392,6 +895,40 @@ def test_missing_gpa_and_language_scores_stay_unresolved_when_skipped(advisor_cl
     assert skipped["draft"]["facts"]["grade"] is None
     assert skipped["draft"]["facts"]["language_tests"] == []
     assert set(skipped["unresolved"]) >= {"grade", "language_tests"}
+
+
+def test_cefr_follow_up_is_not_dropped_after_answering_another_required_fact(advisor_client):
+    client, store, session_id, _language, agent = advisor_client
+    store.create_advisor_state(
+        session_id,
+        AdvisorState(
+            phase="follow_up",
+            pending_question="你的國籍是什麼？",
+            pending_field="nationality",
+            unresolved=["nationality", "language_levels"],
+        ).model_dump(mode="json"),
+    )
+    agent.proposals.append(
+        {
+            "question": None,
+            "question_field": None,
+            "complete": True,
+            "fact_updates": {"nationality": "Taiwan"},
+            "preference_factors": [],
+            "unresolved": ["language_levels"],
+            "tool_call_count": 1,
+        }
+    )
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": "Taiwan"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["phase"] == "follow_up"
+    assert response.json()["question_field"] == "language_levels"
+    assert "CEFR" in response.json()["question"]
 
 
 def test_summary_must_be_confirmed_and_stale_revision_is_rejected(advisor_client):

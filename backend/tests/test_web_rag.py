@@ -4,13 +4,18 @@ from datetime import UTC, datetime, timedelta
 from importlib import import_module
 
 import pytest
-from fastapi.testclient import TestClient
-
 from exangent import config
 from exangent.adapters.store import ResearchJobConflict, Store
 from exangent.api.main import app
 from exangent.config import Settings
-from exangent.domain.models import AdvisorState, ConfirmedPreference, ProfileFacts
+from exangent.domain.models import (
+    AdvisorState,
+    ConfirmedPreference,
+    Evidence,
+    ProfileFacts,
+    Requirement,
+)
+from fastapi.testclient import TestClient
 
 
 @pytest.fixture
@@ -62,13 +67,16 @@ def test_research_requires_a_confirmed_summary(research_client):
     assert response.json()["detail"]["code"] == "confirmed_summary_required"
 
 
-def _confirm_summary(store: Store, session_id: str) -> None:
+def _confirm_summary(
+    store: Store, session_id: str, *, facts: ProfileFacts | None = None
+) -> None:
     store.create_advisor_state(
         session_id,
         AdvisorState(
             phase="review",
             summary_revision=1,
-            confirmed_facts=ProfileFacts(
+            confirmed_facts=facts
+            or ProfileFacts(
                 home_institution="Home University",
                 grade=3.8,
                 grade_scale="4.3",
@@ -96,6 +104,7 @@ def _add_reviewed_candidates(
     official_url: str | None = None,
     home_reviewed: bool = True,
     names: list[str] | None = None,
+    requirements: list[Requirement] | None = None,
 ) -> None:
     document = store.add_document(session_id, "partners.pdf", b"public candidate list")
     store.save_candidates(
@@ -105,10 +114,14 @@ def _add_reviewed_candidates(
             {
                 "id": candidate_id,
                 "name": names[index] if names else f"Partner University {index}",
+                "source_page": index + 1,
                 "country": "Exampleland",
                 "program": f"Program {index}",
                 "home_reviewed": home_reviewed,
                 "official_url": official_url,
+                "requirements": [
+                    item.model_dump(mode="json") for item in (requirements or [])
+                ],
             }
             for index, candidate_id in enumerate(candidate_ids)
         ],
@@ -690,9 +703,252 @@ def test_research_discovered_restriction_creates_one_follow_up_question(research
 
     assert job["phase"] == "follow_up"
     assert job["missing_facts"] == ["nationality", "term"]
+    assert [item["field"] for item in job["missing_fields"]] == ["nationality", "term"]
+    assert all(item["candidate_id"] == "candidate-follow-up" for item in job["missing_fields"])
+    assert all(item["citations"][0]["url"] == url for item in job["missing_fields"])
+    assert job["source_coverage"]["pages"][0]["readable"] is True
+    assert job["source_coverage"]["pages"][0]["approval_status"] == "approved"
     assert state.phase == "follow_up"
     assert state.pending_field == "nationality"
+    assert state.unresolved == ["nationality", "term"]
     assert state.pending_question.count("？") + state.pending_question.count("?") == 1
+
+
+def test_research_uses_evaluator_for_missing_gpa_scale_and_test_sections(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    url = "https://complete-facts.example.edu/exchange/requirements"
+    requirements = [
+        Requirement(
+            side="host",
+            field="grade",
+            operator="gte",
+            value={"minimum": 3.0, "scale": "4.3"},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url=url,
+                excerpt="Minimum GPA: 3.0/4.3.",
+                observed_at=now.isoformat(),
+            ),
+        ),
+        Requirement(
+            side="host",
+            field="language",
+            operator="gte",
+            value={"exam": "IELTS", "score": 6.5, "sections": {"Reading": 6.0}},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url=url,
+                excerpt="IELTS overall 6.5, Reading 6.0.",
+                observed_at=now.isoformat(),
+            ),
+        ),
+    ]
+    _confirm_summary(
+        store,
+        session_id,
+        facts=ProfileFacts(
+            home_institution="Home University",
+            grade=3.5,
+            language_tests=[
+                {"exam": "IELTS", "score": 7.0, "sections": {"Listening": 7.0}}
+            ],
+        ),
+    )
+    _add_reviewed_candidates(
+        store,
+        session_id,
+        ["candidate-complete-facts"],
+        official_url=url,
+        requirements=requirements,
+    )
+    page = _seed_shared_page(
+        store,
+        school_id="complete-facts-school",
+        url=url,
+        topic="condition",
+        fetched_at=now.isoformat(),
+        text="Minimum GPA: 3.0/4.3. IELTS overall 6.5, Reading 6.0.",
+    )
+    _approve_page(store, session_id, "candidate-complete-facts", page)
+    _install_research_service(
+        research_client, FakeWebSearcher(), FakePageReader(), now=lambda: now
+    )
+
+    started = _start_research(client, session_id, ["candidate-complete-facts"])
+    job = _get_job(client, session_id, started["job_id"])
+    state = AdvisorState.model_validate(store.get_advisor_state(session_id))
+
+    assert job["phase"] == "follow_up"
+    assert [item["field"] for item in job["missing_fields"]] == [
+        "grade_scale",
+        "language_tests",
+    ]
+    assert job["missing_facts"] == ["grade_scale", "language_tests"]
+    assert state.phase == "follow_up"
+    assert state.pending_field == "grade_scale"
+    assert state.pending_prompts
+    assert state.pending_prompts[0].requirement.field == "grade"
+    assert state.unresolved == ["grade_scale", "language_tests"]
+
+
+def test_toefl_rule_prompt_is_carried_into_advisor_state(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    url = "https://toefl.example.edu/exchange/requirements"
+    requirement = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "TOEFL", "score": 100},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url=url,
+            excerpt="TOEFL iBT 100 or higher is required.",
+            observed_at=now.isoformat(),
+        ),
+    )
+    ielts_requirement = Requirement(
+        side="host",
+        field="language",
+        operator="gte",
+        value={"exam": "IELTS", "score": 6.5, "sections": {"Reading": 6.0}},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange Requirements",
+            url=url,
+            excerpt="IELTS overall 6.5 and Reading 6.0 are required.",
+            observed_at=now.isoformat(),
+        ),
+    )
+    _confirm_summary(
+        store,
+        session_id,
+        facts=ProfileFacts(home_institution="Home University"),
+    )
+    _add_reviewed_candidates(
+        store,
+        session_id,
+        ["candidate-toefl-prompt"],
+        official_url=url,
+        requirements=[requirement, ielts_requirement],
+    )
+    page = _seed_shared_page(
+        store,
+        school_id="toefl-school",
+        url=url,
+        topic="condition",
+        fetched_at=now.isoformat(),
+        text="TOEFL iBT 100 or higher and IELTS overall 6.5 with Reading 6.0 are required.",
+    )
+    _approve_page(store, session_id, "candidate-toefl-prompt", page)
+    _install_research_service(
+        research_client, FakeWebSearcher(), FakePageReader(), now=lambda: now
+    )
+
+    started = _start_research(client, session_id, ["candidate-toefl-prompt"])
+    job = _get_job(client, session_id, started["job_id"])
+    state = AdvisorState.model_validate(store.get_advisor_state(session_id))
+
+    assert job["phase"] == "follow_up"
+    assert job["missing_fields"][0]["requirement"]["value"]["exam"] == "TOEFL"
+    assert [
+        prompt.requirement.value["exam"] for prompt in state.pending_prompts
+    ] == ["TOEFL", "IELTS"]
+    assert state.pending_prompts[0].requirement.value["exam"] == "TOEFL"
+    assert "TOEFL" in state.pending_question
+
+
+def test_source_approval_rechecks_structured_rules_for_missing_profile_details(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    url = "https://approval-facts.example.edu/exchange/requirements"
+    requirements = [
+        Requirement(
+            side="host",
+            field="grade",
+            operator="gte",
+            value={"minimum": 3.0, "scale": "4.3"},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url=url,
+                excerpt="Minimum GPA: 3.0/4.3.",
+                observed_at=now.isoformat(),
+            ),
+        ),
+        Requirement(
+            side="host",
+            field="language",
+            operator="gte",
+            value={"exam": "IELTS", "score": 6.5, "sections": {"Reading": 6.0}},
+            evidence=Evidence(
+                kind="host_web",
+                title="Exchange Requirements",
+                url=url,
+                excerpt="IELTS overall 6.5, Reading 6.0.",
+                observed_at=now.isoformat(),
+            ),
+        ),
+    ]
+    _confirm_summary(
+        store,
+        session_id,
+        facts=ProfileFacts(
+            home_institution="Home University",
+            grade=3.5,
+            language_tests=[{"exam": "IELTS", "score": 7.0}],
+        ),
+    )
+    _add_reviewed_candidates(
+        store,
+        session_id,
+        ["candidate-approval-facts"],
+        requirements=requirements,
+    )
+    _install_research_service(
+        research_client,
+        FakeWebSearcher([{"title": "Exchange Requirements", "url": url}]),
+        FakePageReader(
+            {
+                url: _public_page(
+                    url,
+                    "Minimum GPA: 3.0/4.3. IELTS overall 6.5, Reading 6.0.",
+                )
+            }
+        ),
+        now=lambda: now,
+    )
+
+    started = _start_research(client, session_id, ["candidate-approval-facts"])
+    pending = _get_job(client, session_id, started["job_id"])
+    assert pending["phase"] == "research"
+    assert pending["missing_fields"] == []
+
+    approval = client.put(
+        f"/api/sessions/{session_id}/advisor/sources/candidate-approval-facts",
+        json={"canonical_url": url, "decision": "approve"},
+    )
+    assert approval.status_code == 200, approval.text
+
+    complete = _get_job(client, session_id, started["job_id"])
+    state = AdvisorState.model_validate(store.get_advisor_state(session_id))
+    assert complete["phase"] == "follow_up"
+    assert [item["field"] for item in complete["missing_fields"]] == [
+        "grade_scale",
+        "language_tests",
+    ]
+    assert state.phase == "follow_up"
+    assert state.pending_field == "grade_scale"
+    assert state.pending_prompts
+    assert state.pending_prompts[0].requirement.field == "grade"
+    assert state.unresolved == ["grade_scale", "language_tests"]
 
 
 def test_unapproved_web_text_cannot_trigger_follow_up_until_source_is_approved(research_client):
@@ -772,6 +1028,7 @@ def _add_indexable_candidate(
     *,
     page: int = 2,
     program_id: str | None = None,
+    country: str = "Exampleland",
 ) -> dict:
     document = store.add_document(
         session_id, f"{candidate_id}.pdf", f"PDF fixture for {candidate_id}".encode()
@@ -782,7 +1039,7 @@ def _add_indexable_candidate(
         "document_id": document["id"],
         "source_filename": document["filename"],
         "source_page": page,
-        "country": "Exampleland",
+        "country": country,
         "program": source_text,
         "program_id": program_id or candidate_id,
         "quota": "",
@@ -1016,6 +1273,51 @@ def test_retrieval_can_filter_by_candidate_id(research_client):
     assert all(result["candidate_id"] != second["id"] for result in results)
 
 
+def test_nearby_country_retrieval_is_candidate_scoped_and_versioned(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    germany = _add_indexable_candidate(
+        store, session_id, "candidate-germany", "Partner program", country="Germany"
+    )
+    japan = _add_indexable_candidate(
+        store, session_id, "candidate-japan", "Partner program", country="Japan"
+    )
+    service, _ = _retrieval(research_client, FakeEmbeddingProvider())
+
+    results = service.retrieve(session_id, "附近國家有哪些？")
+    filtered = service.retrieve(
+        session_id, "鄰近國家有哪些？", candidate_id=germany["id"]
+    )
+
+    assert len(results) == 2
+    assert {item["candidate_id"] for item in results} == {germany["id"], japan["id"]}
+    assert all(item["kind"] == "geo_reference" for item in results)
+    germany_evidence = next(item for item in results if item["candidate_id"] == germany["id"])
+    assert "Austria (AUT)" in germany_evidence["excerpt"]
+    assert "粗略陸地鄰接代理" in germany_evidence["excerpt"]
+    assert "不代表校區所在地或距離" in germany_evidence["excerpt"]
+    assert "不代表實際可抵達" in germany_evidence["excerpt"]
+    assert germany_evidence["dataset_name"] == "Natural Earth Admin 0 Countries 1:50m"
+    assert germany_evidence["dataset_version"] == "5.1.1"
+    assert len(germany_evidence["source_sha256"]) == 64
+    assert germany_evidence["approximation_label"] == "rough_land_adjacency_proxy"
+    assert [item["candidate_id"] for item in filtered] == [germany["id"]]
+
+
+def test_non_regional_question_does_not_add_geography_evidence(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(
+        store, session_id, "candidate-germany-pdf", "Partner program exchange", country="Germany"
+    )
+    service, _ = _retrieval(research_client, FakeEmbeddingProvider())
+
+    results = service.retrieve(session_id, "partner program", candidate_id=candidate["id"])
+
+    assert results
+    assert all(item["kind"] == "home_pdf" for item in results)
+
+
 def test_retrieval_omits_unapproved_and_stale_shared_pages(research_client):
     client, store = research_client
     session_id = _new_session(client)
@@ -1206,6 +1508,27 @@ def test_answer_returns_private_pdf_page_citation(research_client):
     assert citation["document_id"]
     assert "[1]" in result["answer"]
     assert citation["label"] == 1
+
+
+def test_nearby_country_answer_citation_keeps_bounded_source_metadata(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(
+        store, session_id, "candidate-answer-germany", "Partner program", country="Germany"
+    )
+    service, _ = _answering(research_client, FakeGroundedAnswerGenerator())
+
+    result = service.answer(session_id, "德國附近國家有哪些？")
+
+    assert result["insufficient_evidence"] is False
+    citation = result["citations"][0]
+    assert citation["kind"] == "geo_reference"
+    assert citation["dataset_name"] == "Natural Earth Admin 0 Countries 1:50m"
+    assert citation["dataset_version"] == "5.1.1"
+    assert len(citation["source_sha256"]) == 64
+    assert citation["approximation_label"] == "rough_land_adjacency_proxy"
+    assert citation["interpretation_scope"] == "informational_only_not_eligibility"
+    assert "簽證" in citation["excerpt"]
 
 
 def test_answer_returns_approved_official_url_citation(research_client):

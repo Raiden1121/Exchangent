@@ -41,10 +41,10 @@
 
 **Interfaces:** `Requirement` has side, field, operator, value, mandatory flag, source ID, and optional `all_of`/`any_of` groups. `ProfileFacts` comes from the latest confirmed advisor summary and supports home institution, degree, year, major, nationality if needed, GPA with stated scale, test type with overall/sub-scores and date, and intended term if needed. Budget/country/lifestyle/travel interests come from `ConfirmedPreference`, not `ProfileFacts`. Unknown clauses remain `unparsed`.
 
-- [ ] Write failing tests for `B2 English or B2 French`, IELTS overall plus four sub-scores, distinct TOEFL/IELTS/TOEIC tests, incompatible GPA scales, notice-wide restrictions, and a free-text preference that must not change score facts.
-- [ ] Run targeted tests and confirm failure.
-- [ ] Implement typed conditions and three-state group evaluation without guessing conversions.
-- [ ] Rerun targeted tests and the backend suite.
+- [x] Write failing tests for `B2 English or B2 French`, IELTS overall plus four sub-scores, distinct TOEFL/IELTS/TOEIC tests, incompatible GPA scales, notice-wide restrictions, and a free-text preference that must not change score facts.
+- [x] Run targeted tests and confirm failure.
+- [x] Implement typed conditions and three-state group evaluation without guessing conversions.
+- [x] Rerun targeted tests and the backend suite.
 
 ### Task 2: Enforce complete home and host evidence
 
@@ -85,9 +85,9 @@
 
 **Interfaces:** `POST /api/sessions/{id}/recommendations` requires the plan 03 confirmed summary, reviewed list, and completed research/follow-up state. It returns `{eligible, unknown, ineligible, evaluated_at, summary_revision}` with each candidate's school/program, checks, missing fields, reasons, source URL/page and fetched date, and preference matches. Pending follow-up returns typed missing-field guidance; unavailable Azure/web evidence is a typed 503/partial `unknown`, never fabricated eligibility.
 
-- [ ] Write failing API tests for unconfirmed or revised summary, pending follow-up, grouping, citation/source-date shape, cross-session isolation, and an empty eligible set with needed next evidence.
-- [ ] Run targeted tests and confirm failure.
-- [ ] Implement route orchestration and response models while keeping rule decisions in the domain layer.
-- [ ] Rerun targeted and full backend tests.
+- [x] Write failing API tests for unconfirmed or revised summary, pending follow-up, grouping, citation/source-date shape, cross-session isolation, and an empty eligible set with needed next evidence.
+- [x] Run targeted tests and confirm failure.
+- [x] Implement route orchestration and response models while keeping rule decisions in the domain layer.
+- [x] Rerun targeted and full backend tests.
 
 **Completion evidence:** Fixed-data tests cover three statuses, source conflicts, language sub-scores, fixed-fact versus free-text separation, geographic source limits, and ranked-only eligible results. Live-service evidence is handled in plan 05.

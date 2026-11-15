@@ -1093,3 +1093,4 @@ def test_ranker_caps_results_at_five():
     )
 
     assert len(ranked) == 5
+    assert [item.rank for item in ranked] == [1, 2, 3, 4, 5]

@@ -944,3 +944,312 @@ def test_question_endpoint_wires_optional_azure_language_summary(session_client)
     assert response.status_code == 200
     service = app.state.chat_answer_service
     assert isinstance(service.summary_provider, AzureLanguageAnalyzer)
+
+
+def _seed_recommendation_state(
+    store,
+    session_id,
+    *,
+    phase="ready",
+    summary_revision=1,
+    research_status="complete",
+    research_revision=1,
+    pending_prompts=None,
+):
+    from exangent.domain.models import AdvisorState, ConfirmedPreference, ProfileFacts
+
+    state = AdvisorState(
+        phase=phase,
+        summary_revision=summary_revision,
+        confirmed_facts=ProfileFacts(year=3),
+        confirmed_preferences=ConfirmedPreference(
+            factors=[{"key": "destination", "value": "Japan", "confirmed": True}]
+        ),
+        confirmed_at=datetime.now(UTC),
+        research_status=research_status,
+        research_revision=research_revision,
+        pending_prompts=pending_prompts or [],
+    )
+    store.create_advisor_state(session_id, state.model_dump(mode="json"))
+
+
+def _seed_recommendation_candidates(store, session_id, rows):
+    from exangent.adapters.store import Store
+    from exangent.domain.models import Requirement
+    from exangent.domain.sources import SharedOfficialPage
+
+    assert isinstance(store, Store)
+    document = store.add_document(session_id, "partners.pdf", b"reviewed partner rows")
+    candidates = []
+    for index, row in enumerate(rows, start=1):
+        url = row.get("url", f"https://{row['id']}.example.edu/exchange/conditions")
+        requirements = [
+            rule.model_dump(mode="json") if isinstance(rule, Requirement) else rule
+            for rule in row.get("requirements", [])
+        ]
+        candidates.append(
+            {
+                "id": row["id"],
+                "name": row.get("name", "Host University"),
+                "source_page": index,
+                "country": row.get("country", "Japan"),
+                "program": row.get("program", f"Program {index}"),
+                "quota": "2 students",
+                "language_text": "",
+                "notes_text": "",
+                "home_reviewed": True,
+                "official_url": None,
+                "requirements": requirements,
+            }
+        )
+    store.save_document_review(session_id, document["id"], candidates, [], [])
+
+    for row in rows:
+        if row.get("with_host_source", True) is False:
+            continue
+        url = row.get("url", f"https://{row['id']}.example.edu/exchange/conditions")
+        page = store.save_shared_official_page(
+            SharedOfficialPage(
+                school_id=row.get("school_id", row["id"]),
+                school_name=row.get("name", "Host University"),
+                canonical_url=url,
+                topic_class="condition",
+                fetched_at=datetime.now(UTC),
+                public_text="Official exchange requirements were reviewed.",
+                embedding_version="recommendation-api-test-v1",
+            )
+        )
+        store.confirm_candidate_source(session_id, row["id"], page["id"])
+
+
+def _recommendations(client, session_id):
+    return client.post(f"/api/sessions/{session_id}/recommendations")
+
+
+def test_recommendations_requires_a_confirmed_summary(session_client):
+    client, _store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "confirmed_summary_required"
+
+
+def test_recommendations_rejects_revised_summary_until_researched(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _seed_recommendation_state(
+        store,
+        session_id,
+        phase="review",
+        summary_revision=2,
+        research_status="stale",
+        research_revision=1,
+    )
+    _seed_recommendation_candidates(store, session_id, [{"id": "candidate-stale"}])
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "research_not_current"
+
+
+def test_recommendations_returns_typed_pending_follow_up(session_client):
+    from exangent.domain.models import MissingFieldPrompt
+
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _seed_recommendation_state(
+        store,
+        session_id,
+        phase="follow_up",
+        pending_prompts=[
+            MissingFieldPrompt(
+                field="grade",
+                candidate_id="candidate-1",
+                question="What is your GPA?",
+                reason="required_by_confirmed_eligibility_rule",
+            )
+        ],
+    )
+    _seed_recommendation_candidates(store, session_id, [{"id": "candidate-1"}])
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "follow_up_required"
+    assert detail["missing_fields"][0]["field"] == "grade"
+
+
+def test_recommendations_group_three_statuses_and_keep_program_rows_distinct(
+    session_client,
+):
+    from exangent.domain.models import Evidence, Requirement
+
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    shared_name = "Same Host University"
+    eligible_url = "https://same.example.edu/exchange/conditions"
+    eligible_rule = Requirement(
+        side="host",
+        field="year",
+        operator="gte",
+        value=2,
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange requirements",
+            excerpt="Applicants must be at least in year two.",
+            url=eligible_url,
+        ),
+    )
+    ineligible_url = "https://restricted.example.edu/exchange/conditions"
+    ineligible_rule = Requirement(
+        side="host",
+        field="year",
+        operator="gte",
+        value=4,
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange requirements",
+            excerpt="Applicants must be in year four.",
+            url=ineligible_url,
+        ),
+    )
+    unknown_url = "https://gpa.example.edu/exchange/conditions"
+    unknown_rule = Requirement(
+        side="host",
+        field="grade",
+        operator="gte",
+        value={"minimum": 3.0, "scale": "4.3"},
+        evidence=Evidence(
+            kind="host_web",
+            title="Exchange requirements",
+            excerpt="GPA must be at least 3.0 on a 4.3 scale.",
+            url=unknown_url,
+        ),
+    )
+    rows = [
+        {
+            "id": "same-fall",
+            "name": shared_name,
+            "program": "Fall exchange",
+            "school_id": "same-host",
+            "url": eligible_url,
+            "requirements": [eligible_rule],
+        },
+        {
+            "id": "same-spring",
+            "name": shared_name,
+            "program": "Spring exchange",
+            "school_id": "same-host",
+            "url": eligible_url,
+            "requirements": [eligible_rule],
+        },
+        {
+            "id": "restricted",
+            "program": "Restricted exchange",
+            "url": ineligible_url,
+            "requirements": [ineligible_rule],
+        },
+        {
+            "id": "missing-gpa",
+            "program": "GPA exchange",
+            "url": unknown_url,
+            "requirements": [unknown_rule],
+        },
+    ]
+    _seed_recommendation_state(store, session_id)
+    _seed_recommendation_candidates(store, session_id, rows)
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["summary_revision"] == 1
+    assert [item["candidate_id"] for item in body["eligible"]] == [
+        "same-fall",
+        "same-spring",
+    ]
+    assert [item["rank"] for item in body["eligible"]] == [1, 2]
+    assert {item["program"] for item in body["eligible"]} == {
+        "Fall exchange",
+        "Spring exchange",
+    }
+    assert body["ineligible"][0]["candidate_id"] == "restricted"
+    assert body["unknown"][0]["candidate_id"] == "missing-gpa"
+    assert body["unknown"][0]["missing_fields"][0]["field"] == "grade"
+
+    host_source = next(
+        source
+        for source in body["eligible"][0]["sources"]
+        if source["kind"] == "host_web"
+    )
+    assert host_source["url"] == eligible_url
+    assert host_source["fetched_at"]
+    assert body["eligible"][0]["preference_matches"][0]["key"] == "destination"
+
+
+def test_recommendations_are_scoped_to_the_requested_session(session_client):
+    client, store = session_client
+    first_session = client.post("/api/sessions").json()["id"]
+    second_session = client.post("/api/sessions").json()["id"]
+    _seed_recommendation_state(store, first_session)
+    _seed_recommendation_candidates(store, first_session, [{"id": "private-candidate"}])
+    _seed_recommendation_state(store, second_session)
+
+    response = _recommendations(client, second_session)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "reviewed_candidate_list_required"
+    assert "private-candidate" not in response.text
+
+
+def test_recommendations_return_needed_evidence_for_an_empty_eligible_set(
+    session_client,
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _seed_recommendation_state(store, session_id)
+    _seed_recommendation_candidates(
+        store,
+        session_id,
+        [{"id": "host-unavailable", "with_host_source": False}],
+    )
+    store.create_research_job(
+        session_id,
+        {
+            "summary_revision": 1,
+            "status": "complete",
+            "phase": "ready",
+            "candidate_ids": ["host-unavailable"],
+            "outcomes": [
+                {
+                    "candidate_id": "host-unavailable",
+                    "status": "failed",
+                    "errors": [
+                        {
+                            "code": "web_search_unavailable",
+                            "message": "Search unavailable.",
+                        }
+                    ],
+                }
+            ],
+            "source_coverage": {"failed": 1},
+        },
+    )
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["eligible"] == []
+    assert body["unknown"][0]["candidate_id"] == "host-unavailable"
+    assert any(
+        item["side"] == "host" and item["status"] == "missing"
+        for item in body["unknown"][0]["needed_evidence"]
+    )
+    assert body["partial"] is True
+    assert body["warnings"][0]["code"] == "web_evidence_unavailable"
+    assert body["warnings"][0]["candidate_ids"] == ["host-unavailable"]

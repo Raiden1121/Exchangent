@@ -7,6 +7,7 @@ from exangent.adapters.store import Store
 from exangent.api.routes.advisor import router as advisor_router
 from exangent.api.routes.chat import router as chat_router
 from exangent.api.routes.documents import router as documents_router
+from exangent.api.routes.recommendations import router as recommendations_router
 from exangent.api.routes.sessions import router as sessions_router
 from exangent.config import ROOT, get_settings
 from exangent.services.azure_preflight import readiness
@@ -39,6 +40,7 @@ app.include_router(sessions_router)
 app.include_router(documents_router)
 app.include_router(advisor_router)
 app.include_router(chat_router)
+app.include_router(recommendations_router)
 
 
 @app.get("/api/health")

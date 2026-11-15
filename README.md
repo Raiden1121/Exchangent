@@ -1,8 +1,8 @@
 # Exangent：交換學校推薦與證據問答
 
-**專案骨架與實作計畫**。規劃由 AI Agent 逐題詢問 GPA、托福／雅思／英檢等申請事實及自由文字偏好，例如「我想交換的時候可以去附近國家」。申請者可修正並確認摘要，也會上傳母校交換簡章與合作校清單；系統只從核對後的清單推薦學校。研究官網時可共用已擷取的公開頁面，個人資料與 PDF 各自隔離，再以 RAG 提供有 PDF 頁碼或網頁 URL 的回答。
+**分階段實作中的交換學校推薦與證據問答專題。**使用者可透過逐題訪談提供 GPA、托福／雅思／英檢等申請事實及自由文字偏好，例如「我想交換的時候可以去附近國家」。申請者可修正並確認摘要，也會上傳母校交換簡章與合作校清單；系統只從核對後的清單推薦學校。研究官網時可共用已擷取的公開頁面，個人資料與 PDF 各自隔離，再以 RAG 提供有 PDF 頁碼或網頁 URL 的回答。
 
-> 專案仍在分階段實作。Foundation Task 1–3 與 Plan 02 Task 1–3 的本機程式／固定資料測試已完成；Plan 02 的真實 Azure 表格核對仍待執行。前端仍是靜態版面；對話 Agent、共用官網快取、網路研究、RAG、推薦與問答 **尚未完成**。單元測試不代表完整流程或真實 Azure 驗收。
+> **目前進度：**Foundation Task 1–3、Plan 02 Task 1–3，以及 Plan 03 Task 1–5 的後端實作與固定資料測試已完成。Plan 03 包含逐題訪談與摘要確認、共用官方頁面及使用階段授權、安全網路研究、SQLite 向量檢索，以及帶來源核對的問答。Plan 02 的真實 Azure 文件解析核對仍待執行；Plan 04 的資格判定與偏好排序尚未開始；Plan 05 的前端流程整合和展示尚未開始。真實 Azure 端到端驗收也尚未執行。固定資料測試不等於前端完整流程或 Azure 服務已驗證。
 
 ## 專案結構
 
@@ -12,14 +12,14 @@ Exangent/
 ├── backend/
 │   ├── pyproject.toml
 │   ├── src/exangent/
-│   │   ├── api/                  # FastAPI 使用階段與 PDF 上傳／下載 API
-│   │   ├── domain/               # 資料模型、資格與排序骨架
-│   │   ├── services/             # 文件、網路研究、檢索、回答骨架
-│   │   └── adapters/             # Azure、頁面擷取、SQLite 骨架
-│   └── tests/                   # 使用階段、Azure 預檢與 PDF 上傳驗證
+│   │   ├── api/                  # FastAPI 使用階段、文件、訪談、研究與問答 API
+│   │   ├── domain/               # 資料模型；資格判定與排序待 Plan 04
+│   │   ├── services/             # 文件處理、訪談、網路研究、檢索與回答
+│   │   └── adapters/             # Azure 整合、頁面擷取、SQLite 儲存
+│   └── tests/                   # 使用階段、文件與固定資料 Agent／RAG 測試
 ├── frontend/
-│   ├── src/api/                 # API client 位置
-│   └── src/components/          # 現有靜態版面；待改成對話、摘要核對與研究流程
+│   ├── src/api/                 # API client 骨架
+│   └── src/components/          # 現有靜態版面；完整工作流程待 Plan 05
 ├── samples/README.md           # 示範 PDF 來源及人工核對方式
 └── docs/
     ├── azure-nlp-map.md         # Azure 功能、NLP 技術與使用邊界
@@ -32,9 +32,9 @@ Exangent/
 
 ## 輸入方式
 
-規劃由 Agent 一次問一題，蒐集母校、學位／年級、科系、GPA 與滿分制、語言考試種類、總分／分項分數及考試日期。國籍、申請學期等條件若在官網研究後才發現，可再補問。國家喜好、預算、課程興趣、生活方式與旅遊想法可用自然語言回答。使用者能跳過或修正，並須確認固定事實與偏好的摘要後才開始研究。偏好只影響**符合資格學校的排序**，不會改寫 GPA 或語言門檻。現有 `Profile` 程式仍是初步骨架，後續須依 Plan 03–04 拆分欄位。
+使用者流程規劃為 Agent 一次問一題，蒐集母校、學位／年級、科系、GPA 與滿分制、語言考試種類、總分／分項分數及考試日期。國籍、申請學期等條件若在官網研究後才發現，可再補問。國家喜好、預算、課程興趣、生活方式與旅遊想法可用自然語言回答。Plan 03 已完成後端訪談、跳過／修正及確認摘要介面；偏好只影響**符合資格學校的排序**，不會改寫 GPA 或語言門檻。前端尚未接上這段流程，資格判定與排序待 Plan 04。
 
-## 本機啟動骨架
+## 本機啟動與目前介面
 
 需要 Python 3.12、Node.js 20.19 以上（20.x）或 22.12 以上與 npm。以下指令在兩個終端機分別執行；前端和 API 都只綁定本機 `127.0.0.1`。
 
@@ -57,7 +57,7 @@ npm run build
 npm run dev
 ```
 
-開啟 `http://127.0.0.1:5173/`；骨架 API 的 `http://127.0.0.1:8000/api/health` 只回報程序與設定欄位狀態，**不代表 Azure 服務連線成功**。目前按鈕沒有完整工作流程。
+開啟 `http://127.0.0.1:5173/`；API 的 `http://127.0.0.1:8000/api/health` 只回報程序與設定欄位狀態，**不代表 Azure 服務連線成功**。前端目前仍是靜態版面，尚未串接後端訪談、上傳核對、研究、推薦與問答流程。
 
 ## Azure 前置條件與費用界線
 
@@ -78,15 +78,15 @@ npm run dev
 
 ## 示範資料與驗收邊界
 
-兩份示範 PDF 的路徑與人工核對方式見 [samples/README.md](samples/README.md)。`docs/` 有與 Downloads 原檔內容相同的副本；前端尚未接通上傳流程，後端目前只驗證並保存 PDF，沒有執行 Document Intelligence 或真實 Azure 端到端驗收。
+兩份示範 PDF 的路徑與人工核對方式見 [samples/README.md](samples/README.md)。`docs/` 有與 Downloads 原檔內容相同的副本。後端已完成 PDF 上傳驗證、文件解析／規則草稿介面，以及 Plan 03 的研究與 RAG 問答服務；固定資料測試不代表 Azure Document Intelligence 已成功解析這兩份 PDF。真實 Azure 解析核對仍待執行，前端也尚未接通上傳與完整流程。
 
-後端測試（含 PDF 上傳限制與使用階段隔離）可用以下指令執行：
+後端測試（含 PDF 上傳限制、使用階段隔離、訪談、固定資料網路研究、檢索與引用問答）可用以下指令執行：
 
 ```bash
 cd /Users/ray/Desktop/Exangent/backend
 .venv/bin/pytest -q
 ```
 
-前端測試可用 `cd /Users/ray/Desktop/Exangent/frontend && npm test` 執行：React smoke test 驗證骨架提示與區塊標題，API client 測試驗證本機 API 位址及型別化錯誤結果。`npm run build` 驗證 TypeScript 與 Vite 打包。這些檢查都不代表上傳、推薦、RAG 或 Azure 功能已完成。
+前端測試可用 `cd /Users/ray/Desktop/Exangent/frontend && npm test` 執行：React smoke test 驗證目前靜態版面，API client 測試驗證本機 API 位址及型別化錯誤結果。`npm run build` 驗證 TypeScript 與 Vite 打包。這些檢查不代表前後端完整流程已串接；Plan 04 推薦功能、Plan 05 前端流程，以及真實 Azure 呼叫仍未完成或驗收。
 
-日後完成 plan 05 時，應將固定資料的自動測試、瀏覽器操作，以及實際 Azure 呼叫分開記錄。網站的「符合」僅表示依使用者提供且核對的文件、已確認的目標校來源和個人條件比對符合，不代表交換錄取或即時名額保證。
+Plan 05 仍須將固定資料自動測試、瀏覽器操作及實際 Azure 呼叫分開記錄。網站的「符合」僅表示依使用者提供且核對的文件、已確認的目標校來源和個人條件比對符合，不代表交換錄取或即時名額保證。

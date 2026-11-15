@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/chat.tsx","./src/components/documentreview.tsx","./src/components/profileform.tsx","./src/components/recommendations.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/chat.tsx","./src/components/documentreview.tsx","./src/components/preferenceinput.tsx","./src/components/preferencereview.tsx","./src/components/profileform.tsx","./src/components/recommendations.tsx","./tests/app.test.tsx","./tests/client.test.ts"],"version":"5.9.3"}

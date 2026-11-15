@@ -1,4 +1,5 @@
 import socket
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
 
@@ -727,3 +728,656 @@ def test_unapproved_web_text_cannot_trigger_follow_up_until_source_is_approved(r
     complete = _get_job(client, session_id, started["job_id"])
     assert complete["phase"] == "follow_up"
     assert complete["missing_facts"] == ["nationality"]
+
+
+class FakeEmbeddingProvider:
+    model_version = "test-embedding-v1"
+
+    def __init__(self, *, fail=False):
+        self.fail = fail
+        self.batches: list[list[str]] = []
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        self.batches.append(list(texts))
+        if self.fail:
+            raise RuntimeError("embedding service unavailable")
+        vocabulary = (
+            "first", "second", "third", "budget", "course", "travel", "quota",
+            "program", "tuition", "updated", "stale", "fresh", "private", "shared",
+        )
+        vectors = []
+        for text in texts:
+            lowered = text.casefold()
+            vector = [float(lowered.count(token)) for token in vocabulary]
+            if not any(vector):
+                vector[0] = 1.0
+            vectors.append(vector)
+        return vectors
+
+
+def _load_retrieval_service():
+    module = import_module("exangent.services.retrieval")
+    service_type = getattr(module, "RetrievalService", None)
+    error_type = getattr(module, "RetrievalError", None)
+    assert service_type is not None, "Task 4 RetrievalService has not been implemented"
+    assert error_type is not None, "Task 4 retrieval errors have not been implemented"
+    return service_type, error_type
+
+
+def _add_indexable_candidate(
+    store: Store,
+    session_id: str,
+    candidate_id: str,
+    source_text: str,
+    *,
+    page: int = 2,
+    program_id: str | None = None,
+) -> dict:
+    document = store.add_document(
+        session_id, f"{candidate_id}.pdf", f"PDF fixture for {candidate_id}".encode()
+    )
+    candidate = {
+        "id": candidate_id,
+        "name": "Example University",
+        "document_id": document["id"],
+        "source_filename": document["filename"],
+        "source_page": page,
+        "country": "Exampleland",
+        "program": source_text,
+        "program_id": program_id or candidate_id,
+        "quota": "",
+        "language_text": "",
+        "notes_text": "",
+        "home_reviewed": True,
+        "raw_cells": {"Partner program": source_text},
+    }
+    store.save_candidates(session_id, document["id"], [candidate])
+    store.set_document_analysis(session_id, document["id"], "reviewed", [])
+    return candidate
+
+
+def _retrieval(research_client, embeddings, *, now=None):
+    _client, store = research_client
+    service_type, error_type = _load_retrieval_service()
+    return service_type(store, embeddings, now=now), error_type
+
+
+def _approve_page(store: Store, session_id: str, candidate_id: str, page: dict) -> dict:
+    return store.confirm_candidate_source(session_id, candidate_id, page["id"])
+
+
+def test_retrieval_keeps_private_pdf_vectors_isolated_by_session(research_client):
+    client, store = research_client
+    first_session = _new_session(client)
+    second_session = _new_session(client)
+    first = _add_indexable_candidate(store, first_session, "candidate-first-private", "first private program")
+    second = _add_indexable_candidate(store, second_session, "candidate-second-private", "second private program")
+    service, _ = _retrieval(research_client, FakeEmbeddingProvider())
+
+    first_results = service.retrieve(first_session, "first")
+    second_results = service.retrieve(second_session, "second")
+
+    assert first_results
+    assert second_results
+    assert all(result["candidate_id"] == first["id"] for result in first_results)
+    assert all("second private program" not in result["excerpt"] for result in first_results)
+    assert all(result["candidate_id"] == second["id"] for result in second_results)
+    evidence = first_results[0]
+    assert evidence["kind"] == "home_pdf"
+    assert evidence["document_id"] == first["document_id"]
+    assert evidence["program_id"] == first["id"]
+    assert evidence["page"] == 2
+    assert evidence["evidence_id"]
+    assert evidence["retrieved_at"]
+    assert evidence["version_at"]
+
+
+def test_session_deletion_removes_private_vectors_and_keeps_shared_page_vectors(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(
+        store, session_id, "candidate-delete-vectors", "private exchange program"
+    )
+    page = _seed_shared_page(
+        store,
+        school_id="shared-survives-deletion",
+        url="https://shared.example.edu/exchange",
+        text="Reusable official exchange information.",
+    )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+    service.index_private_pdf(session_id, candidate)
+    service.index_shared_page(page)
+
+    store.delete_session(session_id)
+
+    with sqlite3.connect(store.db_path) as db:
+        private_count = db.execute(
+            "SELECT COUNT(*) FROM private_pdf_vectors WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
+    shared_vectors = store.get_shared_page_vectors([page["id"]], embeddings.model_version)
+    assert private_count == 0
+    assert len(shared_vectors) == 1
+
+
+def test_shared_page_is_embedded_once_for_same_content_and_model(research_client):
+    _client, store = research_client
+    page = _seed_shared_page(
+        store,
+        school_id="example-school",
+        url="https://example.edu/exchange",
+        text="Official shared page with course information.",
+    )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    service.index_shared_page(page)
+    service.index_shared_page(page)
+
+    vectors = store.get_shared_page_vectors([page["id"]], embeddings.model_version)
+    assert len(vectors) == 1
+    assert sum(len(batch) for batch in embeddings.batches) == 1
+
+
+def test_shared_page_chunks_preserve_exact_text_spans(research_client):
+    _client, store = research_client
+    source_text = ("Course details and tuition. " * 80).rstrip()
+    page = _seed_shared_page(
+        store,
+        school_id="chunked-school",
+        url="https://chunked.example.edu/exchange",
+        text=source_text,
+    )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    vectors = service.index_shared_page(page)
+
+    assert len(vectors) > 1
+    assert all(
+        vector["excerpt"] == source_text[vector["start_char"] : vector["end_char"]]
+        for vector in vectors
+    )
+
+
+def test_retrieval_returns_cited_shared_evidence_after_session_approval(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(
+        store, session_id, "candidate-approved-page", "Partner program: course available."
+    )
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    page = _seed_shared_page(
+        store,
+        school_id="approved-school",
+        url="https://approved.example.edu/exchange",
+        text="Official course information, tuition, and application details.",
+        fetched_at=now.isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], page)
+    service, _ = _retrieval(
+        research_client,
+        FakeEmbeddingProvider(),
+        now=lambda: now + timedelta(minutes=1),
+    )
+
+    results = service.retrieve(session_id, "course tuition", candidate_id=candidate["id"])
+
+    assert {item["kind"] for item in results} == {"home_pdf", "host_web"}
+    evidence = next(item for item in results if item["kind"] == "host_web")
+    assert evidence["kind"] == "host_web"
+    assert evidence["candidate_id"] == candidate["id"]
+    assert evidence["excerpt"] == page["public_text"]
+    assert evidence["url"] == page["canonical_url"]
+    assert evidence["start_char"] == 0
+    assert evidence["end_char"] == len(page["public_text"])
+    assert evidence["retrieved_at"]
+    assert evidence["version_at"] == page["fetched_at"]
+    assert evidence["evidence_id"]
+
+
+def test_new_shared_page_version_gets_its_own_embedding(research_client):
+    _client, store = research_client
+    url = "https://versioned.example.edu/exchange"
+    first = _seed_shared_page(
+        store,
+        school_id="versioned-school",
+        url=url,
+        text="First official course page.",
+    )
+    updated = _seed_shared_page(
+        store,
+        school_id="versioned-school",
+        url=url,
+        text="Updated official course page.",
+    )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    service.index_shared_page(first)
+    service.index_shared_page(updated)
+
+    assert first["id"] != updated["id"]
+    assert len(store.get_shared_page_vectors([first["id"], updated["id"]], embeddings.model_version)) == 2
+    assert sum(len(batch) for batch in embeddings.batches) == 2
+
+
+def test_duplicate_private_program_indexing_is_idempotent(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-duplicate", "first course program")
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    service.index_private_pdf(session_id, candidate)
+    service.index_private_pdf(session_id, candidate)
+
+    vectors = store.get_private_pdf_vectors(session_id, [candidate["id"]], embeddings.model_version)
+    assert len(vectors) == 1
+    assert sum(len(batch) for batch in embeddings.batches) == 1
+
+
+def test_distinct_pdf_rows_with_duplicate_program_ids_keep_distinct_evidence(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    first = _add_indexable_candidate(
+        store,
+        session_id,
+        "candidate-shared-program-a",
+        "first version of partner listing",
+        program_id="same-program-id",
+    )
+    second = _add_indexable_candidate(
+        store,
+        session_id,
+        "candidate-shared-program-b",
+        "second version of partner listing",
+        program_id="same-program-id",
+    )
+    service, _ = _retrieval(research_client, FakeEmbeddingProvider())
+
+    results = service.retrieve(session_id, "partner listing")
+
+    assert {item["candidate_id"] for item in results} == {first["id"], second["id"]}
+    assert {item["program_id"] for item in results} == {"same-program-id"}
+
+
+def test_retrieval_can_filter_by_candidate_id(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    first = _add_indexable_candidate(store, session_id, "candidate-filter-first", "first course")
+    second = _add_indexable_candidate(store, session_id, "candidate-filter-second", "second travel")
+    service, _ = _retrieval(research_client, FakeEmbeddingProvider())
+
+    results = service.retrieve(session_id, "program", candidate_id=first["id"])
+
+    assert results
+    assert all(result["candidate_id"] == first["id"] for result in results)
+    assert all(result["candidate_id"] != second["id"] for result in results)
+
+
+def test_retrieval_omits_unapproved_and_stale_shared_pages(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(store, session_id, "candidate-unapproved", "")
+    stale_candidate = _add_indexable_candidate(store, session_id, "candidate-stale", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    unapproved = _seed_shared_page(
+        store,
+        school_id="unapproved-school",
+        url="https://unapproved.example.edu/exchange",
+        text="Fresh but unapproved public course information.",
+        fetched_at=now.isoformat(),
+    )
+    stale = _seed_shared_page(
+        store,
+        school_id="stale-school",
+        url="https://stale.example.edu/exchange",
+        text="Stale approved public course information.",
+        fetched_at=(now - timedelta(days=31)).isoformat(),
+    )
+    _approve_page(store, session_id, stale_candidate["id"], stale)
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings, now=lambda: now)
+    service.index_shared_page(unapproved)
+    service.index_shared_page(stale)
+
+    results = service.retrieve(session_id, "course")
+
+    assert results == []
+    assert store.get_shared_page_vectors([unapproved["id"], stale["id"]], embeddings.model_version)
+
+
+def test_retrieval_returns_empty_without_embedding_when_no_evidence_exists(research_client):
+    client, _store = research_client
+    session_id = _new_session(client)
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    assert service.retrieve(session_id, "course") == []
+    assert embeddings.batches == []
+
+
+def test_retrieval_reports_embedding_failure_without_saving_partial_vectors(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-embed-failure", "first private program")
+    embeddings = FakeEmbeddingProvider(fail=True)
+    service, error_type = _retrieval(research_client, embeddings)
+
+    with pytest.raises(error_type) as error:
+        service.index_private_pdf(session_id, candidate)
+
+    assert error.value.code == "embedding_unavailable"
+    assert store.get_private_pdf_vectors(session_id, [candidate["id"]], embeddings.model_version) == []
+
+
+def test_retrieval_reindexes_private_rows_after_review_edits(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-edited", "first program")
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+    before = service.retrieve(session_id, "first")
+    edited = {**candidate, "program": "second program", "raw_cells": {"Partner program": "second program"}}
+    store.save_document_review(session_id, candidate["document_id"], [edited], [], [])
+
+    after = service.retrieve(session_id, "second")
+
+    assert before and after
+    assert "first program" in before[0]["excerpt"]
+    assert "second program" in after[0]["excerpt"]
+    # Each pass embeds one query; the source row is embedded once initially
+    # and once after the reviewed row changes.
+    assert sum(len(batch) for batch in embeddings.batches) == 4
+
+
+def test_new_shared_page_version_needs_its_own_session_approval(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-version-approval", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    url = "https://version-approval.example.edu/exchange"
+    first = _seed_shared_page(
+        store,
+        school_id="version-approval-school",
+        url=url,
+        text="First fresh official page.",
+        fetched_at=now.isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], first)
+    updated = _seed_shared_page(
+        store,
+        school_id="version-approval-school",
+        url=url,
+        text="Updated fresh official page.",
+        fetched_at=(now + timedelta(minutes=1)).isoformat(),
+    )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings, now=lambda: now + timedelta(minutes=2))
+    service.index_shared_page(first)
+    service.index_shared_page(updated)
+
+    assert store.get_usable_page(session_id, candidate["id"], "general", now + timedelta(minutes=2)) is None
+    assert service.retrieve(session_id, "official", candidate_id=candidate["id"]) == []
+
+
+def test_approval_for_an_old_page_version_does_not_authorize_new_content(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-exact-version", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    url = "https://exact-version.example.edu/exchange"
+    old_page = _seed_shared_page(
+        store,
+        school_id="exact-version-school",
+        url=url,
+        text="Previously approved official requirements.",
+        fetched_at=now.isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], old_page)
+    new_page = _seed_shared_page(
+        store,
+        school_id="exact-version-school",
+        url=url,
+        text="Changed official requirements.",
+        fetched_at=(now + timedelta(minutes=1)).isoformat(),
+    )
+
+    usable = store.get_usable_page(
+        session_id, candidate["id"], "general", now + timedelta(minutes=2)
+    )
+
+    assert usable is None
+    assert new_page["id"] != old_page["id"]
+
+
+class FakeGroundedAnswerGenerator:
+    def __init__(self, *, claim=None, citation_ids=None, error=None):
+        self.claim = claim
+        self.citation_ids = citation_ids
+        self.error = error
+        self.calls: list[dict] = []
+
+    def generate(self, question: str, evidence: list[dict]) -> dict:
+        self.calls.append({"question": question, "evidence": evidence})
+        if self.error:
+            raise self.error
+        ids = self.citation_ids if self.citation_ids is not None else [evidence[0]["evidence_id"]]
+        return {"claims": [{"text": self.claim or evidence[0]["excerpt"], "evidence_ids": ids}]}
+
+
+def _load_answering_service():
+    module = import_module("exangent.services.answering")
+    service_type = getattr(module, "AnsweringService", None)
+    error_type = getattr(module, "AnsweringError", None)
+    assert service_type is not None, "Task 5 AnsweringService has not been implemented"
+    assert error_type is not None, "Task 5 answer errors have not been implemented"
+    return service_type, error_type
+
+
+def _answering(research_client, generator, *, now=None, summary_provider=None):
+    _client, store = research_client
+    retrieval_type, _error_type = _load_retrieval_service()
+    answering_type, error_type = _load_answering_service()
+    retrieval_service = retrieval_type(store, FakeEmbeddingProvider(), now=now)
+    return answering_type(
+        store,
+        retrieval_service=retrieval_service,
+        answer_generator=generator,
+        summary_provider=summary_provider,
+    ), error_type
+
+
+def test_answer_returns_private_pdf_page_citation(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(store, session_id, "candidate-answer-pdf", "Country: Japan; GPA: 2.8")
+    generator = FakeGroundedAnswerGenerator(claim="Country: Japan; GPA: 2.8")
+    service, _ = _answering(research_client, generator)
+
+    result = service.answer(session_id, "What does the PDF say?")
+
+    assert result["insufficient_evidence"] is False
+    assert len(result["citations"]) == 1
+    citation = result["citations"][0]
+    assert citation["kind"] == "home_pdf"
+    assert citation["page"] == 2
+    assert citation["document_id"]
+    assert "[1]" in result["answer"]
+    assert citation["label"] == 1
+
+
+def test_answer_returns_approved_official_url_citation(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-answer-web", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    page = _seed_shared_page(
+        store,
+        school_id="answer-web-school",
+        url="https://answer.example.edu/exchange",
+        text="Official exchange students may enroll in English courses.",
+        fetched_at=now.isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], page)
+    generator = FakeGroundedAnswerGenerator(claim="Official exchange students may enroll in English courses.")
+    service, _ = _answering(research_client, generator, now=lambda: now + timedelta(minutes=1))
+
+    result = service.answer(session_id, "Which courses are available?", candidate["id"])
+
+    citation = result["citations"][0]
+    assert citation["kind"] == "host_web"
+    assert citation["url"] == page["canonical_url"]
+    assert citation["excerpt"] == page["public_text"]
+    assert "[1]" in result["answer"]
+    assert citation["label"] == 1
+
+
+def test_optional_extractive_summary_links_back_to_original_web_span(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-answer-summary", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    text = "Official exchange courses are taught in English. Tuition is separate."
+    page = _seed_shared_page(
+        store,
+        school_id="answer-summary-school",
+        url="https://summary.example.edu/exchange",
+        text=text,
+        fetched_at=now.isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], page)
+
+    class FakePublicSummarizer:
+        def summarize_public_text(self, excerpt, *, max_sentences=3):
+            assert max_sentences == 3
+            start = excerpt.index("Tuition")
+            sentence = "Tuition is separate."
+            return [{"text": sentence, "offset": start, "length": len(sentence)}]
+
+    generator = FakeGroundedAnswerGenerator(claim="Official exchange courses are taught in English.")
+    service, _ = _answering(
+        research_client,
+        generator,
+        now=lambda: now + timedelta(minutes=1),
+        summary_provider=FakePublicSummarizer(),
+    )
+
+    result = service.answer(session_id, "How is tuition handled?", candidate["id"])
+
+    citation = result["citations"][0]
+    summary = citation["display_summary"]
+    sentence = summary["sentences"][0]
+    assert summary["is_display_aid"] is True
+    assert text[sentence["start_char"] : sentence["end_char"]] == sentence["text"]
+    assert citation["url"] == page["canonical_url"]
+    assert result["answer"].startswith("Official exchange courses are taught in English.")
+
+
+def test_answer_refuses_when_retrieval_has_no_evidence(research_client):
+    client, _store = research_client
+    session_id = _new_session(client)
+    generator = FakeGroundedAnswerGenerator()
+    service, _ = _answering(research_client, generator)
+
+    result = service.answer(session_id, "Can I get a visa?")
+
+    assert result == {
+        "answer": "證據不足：目前核准的文件與學校資料沒有足夠資訊回答這個問題。",
+        "citations": [],
+        "insufficient_evidence": True,
+    }
+    assert generator.calls == []
+
+
+def test_answer_rejects_fabricated_evidence_ids(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(store, session_id, "candidate-fabricated-citation", "Partner program: exchange")
+    generator = FakeGroundedAnswerGenerator(
+        claim="You are guaranteed admission.", citation_ids=["pdf:made-up-id"]
+    )
+    service, _ = _answering(research_client, generator)
+
+    result = service.answer(session_id, "Am I guaranteed admission?")
+
+    assert result["insufficient_evidence"] is True
+    assert result["answer"].startswith("證據不足：")
+    assert result["citations"] == []
+    assert "guaranteed admission" not in result["answer"]
+
+
+def test_answer_rejects_unsupported_claim_even_when_evidence_id_is_valid(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(
+        store,
+        session_id,
+        "candidate-unsupported-claim",
+        "Partner program: exchange",
+    )
+    generator = FakeGroundedAnswerGenerator(
+        claim="You are guaranteed admission."
+    )
+    service, _ = _answering(research_client, generator)
+
+    result = service.answer(session_id, "Am I guaranteed admission?")
+
+    assert result["insufficient_evidence"] is True
+    assert result["citations"] == []
+    assert "guaranteed admission" not in result["answer"]
+
+
+def test_answer_does_not_use_stale_approved_page(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-answer-stale", "")
+    now = datetime(2026, 11, 15, tzinfo=UTC)
+    stale = _seed_shared_page(
+        store,
+        school_id="answer-stale-school",
+        url="https://stale-answer.example.edu/exchange",
+        text="Old application deadline information.",
+        fetched_at=(now - timedelta(days=31)).isoformat(),
+    )
+    _approve_page(store, session_id, candidate["id"], stale)
+    generator = FakeGroundedAnswerGenerator()
+    service, _ = _answering(research_client, generator, now=lambda: now)
+
+    result = service.answer(session_id, "What is the deadline?")
+
+    assert result["insufficient_evidence"] is True
+    assert result["citations"] == []
+    assert generator.calls == []
+
+
+def test_answer_generation_isolated_to_requested_session(research_client):
+    client, store = research_client
+    first_session = _new_session(client)
+    second_session = _new_session(client)
+    _add_indexable_candidate(store, first_session, "candidate-answer-first", "First session private GPA rule")
+    _add_indexable_candidate(store, second_session, "candidate-answer-second", "Second session private GPA rule")
+    generator = FakeGroundedAnswerGenerator()
+    service, _ = _answering(research_client, generator)
+
+    result = service.answer(first_session, "What does my PDF say?")
+
+    evidence = generator.calls[0]["evidence"]
+    assert result["citations"]
+    assert all(item["candidate_id"] == "candidate-answer-first" for item in evidence)
+    assert all("Second session" not in item["excerpt"] for item in evidence)
+
+
+def test_answer_propagates_sanitized_azure_failure(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _add_indexable_candidate(store, session_id, "candidate-answer-failure", "Private exchange program")
+    generator = FakeGroundedAnswerGenerator(error=RuntimeError("secret service response"))
+    service, error_type = _answering(research_client, generator)
+
+    with pytest.raises(error_type) as error:
+        service.answer(session_id, "Summarize my options")
+
+    assert error.value.code == "azure_unavailable"
+    assert "secret service response" not in str(error.value)

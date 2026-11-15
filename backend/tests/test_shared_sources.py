@@ -359,6 +359,14 @@ def test_new_page_version_is_selected_and_prior_versions_remain_auditable(store)
         "general",
         fetched_at + timedelta(days=2),
     )
+    assert usable is None  # A refreshed content hash requires a new session approval.
+    _authorize(store, session_id, "candidate-versioned", second)
+    usable = store.get_usable_page(
+        session_id,
+        "candidate-versioned",
+        "general",
+        fetched_at + timedelta(days=2),
+    )
     versions = store.get_shared_official_page_versions(
         "exampleland:university-1",
         "https://exchange.example.edu/visiting",

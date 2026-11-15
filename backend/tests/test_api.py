@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from exangent import config
 from exangent.adapters.azure import document_intelligence, openai_client
+from exangent.adapters.azure.language import AzureLanguageAnalyzer
 from exangent.adapters.store import Store
 from exangent.api.main import app
 from exangent.config import Settings
@@ -881,3 +882,65 @@ def test_enabled_upload_attaches_rule_drafts_to_home_or_candidate_scope(
         "B2 English or B2 French"
     )
     assert store.get_documents(session_id)[0]["extracted_text"] == text
+
+
+def test_question_endpoint_returns_checked_citations(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+
+    class FakeChatAnswerService:
+        def __init__(self):
+            self.store = store
+            self.calls = []
+
+        def answer(self, received_session_id, question, candidate_id=None):
+            self.calls.append((received_session_id, question, candidate_id))
+            return {
+                "answer": "The PDF row lists Japan [1].",
+                "citations": [
+                    {
+                        "label": 1,
+                        "evidence_id": "pdf:test-evidence",
+                        "kind": "home_pdf",
+                        "title": "Example University",
+                        "excerpt": "Country: Japan",
+                        "page": 2,
+                        "url": None,
+                        "version_at": "2026-11-15T00:00:00Z",
+                    }
+                ],
+                "insufficient_evidence": False,
+            }
+
+    old_service = getattr(app.state, "chat_answer_service", None)
+    fake_service = FakeChatAnswerService()
+    app.state.chat_answer_service = fake_service
+    try:
+        response = client.post(
+            f"/api/sessions/{session_id}/questions",
+            json={"question": "Which country is in the reviewed row?", "candidate_id": "candidate-1"},
+        )
+    finally:
+        if old_service is None:
+            delattr(app.state, "chat_answer_service")
+        else:
+            app.state.chat_answer_service = old_service
+
+    assert response.status_code == 200
+    assert response.json()["citations"][0]["page"] == 2
+    assert response.json()["insufficient_evidence"] is False
+    assert fake_service.calls == [(session_id, "Which country is in the reviewed row?", "candidate-1")]
+
+
+def test_question_endpoint_wires_optional_azure_language_summary(session_client):
+    client, _store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+
+    response = client.post(
+        f"/api/sessions/{session_id}/questions",
+        json={"question": "What evidence is available?"},
+    )
+
+    assert response.status_code == 200
+    service = app.state.chat_answer_service
+    assert isinstance(service.summary_provider, AzureLanguageAnalyzer)

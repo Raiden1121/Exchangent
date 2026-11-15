@@ -106,3 +106,70 @@ class AzureLanguageAnalyzer:
             close = getattr(client, "close", None)
             if callable(close):
                 close()
+
+    def summarize_public_text(
+        self, text: str, *, max_sentences: int = 3
+    ) -> list[dict[str, Any]]:
+        """Return Azure Language's original sentence spans for display-only summaries."""
+        if not text.strip():
+            raise LanguageServiceUnavailable("Public page text is empty.")
+        if not 1 <= max_sentences <= 5:
+            raise ValueError("max_sentences must be between 1 and 5")
+        settings = config.get_settings()
+        error = _settings_error(settings)
+        if error:
+            raise LanguageServiceUnavailable(error)
+
+        client = _create_client(settings)
+        try:
+            poller = client.begin_extract_summary(
+                [text],
+                max_sentence_count=max_sentences,
+                order_by="Offset",
+                string_index_type="UnicodeCodePoint",
+                disable_service_logs=True,
+            )
+            documents = list(poller.result())
+            if not documents or getattr(documents[0], "is_error", False):
+                raise LanguageServiceUnavailable(
+                    "Azure Language could not summarize the public page text."
+                )
+            sentences = []
+            for sentence in getattr(documents[0], "sentences", []):
+                offset = getattr(sentence, "offset", None)
+                length = getattr(sentence, "length", None)
+                if (
+                    not isinstance(offset, int)
+                    or not isinstance(length, int)
+                    or offset < 0
+                    or length <= 0
+                    or offset + length > len(text)
+                ):
+                    raise LanguageServiceUnavailable(
+                        "Azure Language returned invalid summary source offsets."
+                    )
+                source_text = text[offset : offset + length]
+                sentence_text = getattr(sentence, "text", None)
+                if not isinstance(sentence_text, str) or source_text.strip() != sentence_text.strip():
+                    raise LanguageServiceUnavailable(
+                        "Azure Language summary sentence did not match its source span."
+                    )
+                sentences.append(
+                    {
+                        "text": source_text,
+                        "offset": offset,
+                        "length": length,
+                        "rank_score": getattr(sentence, "rank_score", None),
+                    }
+                )
+            return sentences[:max_sentences]
+        except LanguageServiceUnavailable:
+            raise
+        except Exception as exc:
+            raise LanguageServiceUnavailable(
+                "Azure Language extractive summarization failed."
+            ) from exc
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()

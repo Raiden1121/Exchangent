@@ -263,6 +263,19 @@ class ResearchRequest(BaseModel):
     candidate_ids: list[str] = Field(min_length=1, max_length=100)
 
 
+class QuestionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=2000)
+    candidate_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def reject_blank_question(self) -> "QuestionRequest":
+        if not self.question.strip():
+            raise ValueError("question must not be blank")
+        return self
+
+
 class CandidateSourceDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

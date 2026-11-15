@@ -103,6 +103,42 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_session_candidate_sources_lookup
                     ON session_candidate_sources(session_id, candidate_id, approval_status);
+                CREATE TABLE IF NOT EXISTS private_pdf_vectors (
+                    session_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    program_id TEXT NOT NULL,
+                    page INTEGER,
+                    source_filename TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    excerpt TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    embedding_version TEXT NOT NULL,
+                    vector TEXT NOT NULL,
+                    version_at TEXT NOT NULL,
+                    indexed_at TEXT NOT NULL,
+                    PRIMARY KEY(session_id, candidate_id, embedding_version),
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(candidate_id) REFERENCES candidates(id) ON DELETE CASCADE,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_private_pdf_vectors_session
+                    ON private_pdf_vectors(session_id, candidate_id, embedding_version);
+                CREATE TABLE IF NOT EXISTS shared_page_vectors (
+                    page_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    start_char INTEGER NOT NULL,
+                    end_char INTEGER NOT NULL,
+                    excerpt TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    embedding_version TEXT NOT NULL,
+                    vector TEXT NOT NULL,
+                    indexed_at TEXT NOT NULL,
+                    PRIMARY KEY(page_id, chunk_index, embedding_version),
+                    FOREIGN KEY(page_id) REFERENCES shared_official_pages(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_shared_page_vectors_page
+                    ON shared_page_vectors(page_id, embedding_version);
                 CREATE TABLE IF NOT EXISTS advisor_states (
                     session_id TEXT PRIMARY KEY, data TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -181,6 +217,14 @@ class Store:
                 db.execute(
                     "ALTER TABLE session_candidate_sources ADD COLUMN authorized_at TEXT"
                 )
+            vector_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(private_pdf_vectors)").fetchall()
+            }
+            if "version_at" not in vector_columns:
+                db.execute(
+                    "ALTER TABLE private_pdf_vectors ADD COLUMN version_at TEXT NOT NULL DEFAULT ''"
+                )
+                db.execute("UPDATE private_pdf_vectors SET version_at=indexed_at WHERE version_at=''")
 
     @contextmanager
     def _db(self):
@@ -573,18 +617,147 @@ class Store:
         self._require_session(session_id)
         with self._db() as db:
             rows = db.execute(
-                "SELECT candidates.data FROM candidates "
+                "SELECT candidates.data, candidates.document_id, documents.filename, "
+                "documents.created_at FROM candidates "
                 "JOIN documents ON documents.id=candidates.document_id "
                 "AND documents.session_id=candidates.session_id "
                 "WHERE candidates.session_id=? AND documents.analysis_status='reviewed' "
                 "ORDER BY candidates.rowid",
                 (session_id,),
             ).fetchall()
-        return [
-            data
-            for row in rows
-            if (data := json.loads(row["data"])).get("home_reviewed") is True
-        ]
+        candidates = []
+        for row in rows:
+            data = json.loads(row["data"])
+            if data.get("home_reviewed") is not True:
+                continue
+            data.setdefault("document_id", row["document_id"])
+            data.setdefault("source_filename", row["filename"])
+            data.setdefault("document_created_at", row["created_at"])
+            candidates.append(data)
+        return candidates
+
+    def get_private_pdf_vectors(
+        self, session_id: str, candidate_ids: list[str], embedding_version: str
+    ) -> list[dict]:
+        """Read current-session vectors for the supplied reviewed candidates only."""
+        self._require_session(session_id)
+        if not candidate_ids:
+            return []
+        placeholders = ",".join("?" for _ in candidate_ids)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT vectors.* FROM private_pdf_vectors AS vectors "
+                "JOIN candidates ON candidates.id=vectors.candidate_id "
+                "AND candidates.session_id=vectors.session_id "
+                "JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE vectors.session_id=? AND vectors.candidate_id IN (" + placeholders + ") "
+                "AND vectors.embedding_version=? AND documents.analysis_status='reviewed' "
+                "AND json_extract(candidates.data, '$.home_reviewed')=1 "
+                "ORDER BY vectors.candidate_id",
+                (session_id, *candidate_ids, embedding_version),
+            ).fetchall()
+        return [self._vector_dict(row) for row in rows]
+
+    def save_private_pdf_vector(self, vector: dict) -> None:
+        """Upsert a vector only for a currently reviewed, session-owned PDF row."""
+        session_id = vector["session_id"]
+        self._require_session(session_id)
+        with self._db() as db:
+            candidate = db.execute(
+                "SELECT candidates.document_id, candidates.data, documents.analysis_status "
+                "FROM candidates JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE candidates.session_id=? AND candidates.id=?",
+                (session_id, vector["candidate_id"]),
+            ).fetchone()
+            if (
+                candidate is None
+                or candidate["analysis_status"] != "reviewed"
+                or json.loads(candidate["data"]).get("home_reviewed") is not True
+            ):
+                raise ValueError("private PDF vector requires a reviewed candidate in this session")
+            if vector["document_id"] != candidate["document_id"]:
+                raise ValueError("private PDF vector document does not match its candidate")
+            db.execute(
+                "INSERT INTO private_pdf_vectors(session_id, candidate_id, document_id, "
+                "program_id, page, source_filename, title, excerpt, content_hash, "
+                "embedding_version, vector, version_at, indexed_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id, candidate_id, embedding_version) DO UPDATE SET "
+                "document_id=excluded.document_id, program_id=excluded.program_id, "
+                "page=excluded.page, source_filename=excluded.source_filename, "
+                "title=excluded.title, excerpt=excluded.excerpt, content_hash=excluded.content_hash, "
+                "vector=excluded.vector, version_at=excluded.version_at, indexed_at=excluded.indexed_at",
+                (
+                    session_id,
+                    vector["candidate_id"],
+                    vector["document_id"],
+                    vector["program_id"],
+                    vector.get("page"),
+                    vector.get("source_filename", ""),
+                    vector["title"],
+                    vector["excerpt"],
+                    vector["content_hash"],
+                    vector["embedding_version"],
+                    json.dumps(vector["vector"], allow_nan=False),
+                    vector["version_at"],
+                    vector["indexed_at"],
+                ),
+            )
+
+    def get_shared_page_vectors(
+        self, page_ids: list[str], embedding_version: str
+    ) -> list[dict]:
+        """Read reusable public vectors; session authorization is checked separately."""
+        if not page_ids:
+            return []
+        placeholders = ",".join("?" for _ in page_ids)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT vectors.*, page.school_id, page.school_name, page.canonical_url, "
+                "page.topic_class, page.content_hash AS page_content_hash, page.fetched_at "
+                "FROM shared_page_vectors AS vectors "
+                "JOIN shared_official_pages AS page ON page.id=vectors.page_id "
+                "WHERE vectors.page_id IN (" + placeholders + ") "
+                "AND vectors.embedding_version=? ORDER BY vectors.page_id, vectors.chunk_index",
+                (*page_ids, embedding_version),
+            ).fetchall()
+        return [self._vector_dict(row) for row in rows]
+
+    def save_shared_page_vectors(self, vectors: list[dict]) -> None:
+        """Save public page chunks atomically so a failed batch cannot be partial."""
+        if not vectors:
+            return
+        with self._db() as db:
+            db.executemany(
+                "INSERT INTO shared_page_vectors(page_id, chunk_index, start_char, end_char, "
+                "excerpt, content_hash, embedding_version, vector, indexed_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(page_id, chunk_index, embedding_version) "
+                "DO UPDATE SET start_char=excluded.start_char, end_char=excluded.end_char, "
+                "excerpt=excluded.excerpt, content_hash=excluded.content_hash, "
+                "vector=excluded.vector, indexed_at=excluded.indexed_at",
+                [
+                    (
+                        vector["page_id"],
+                        vector["chunk_index"],
+                        vector["start_char"],
+                        vector["end_char"],
+                        vector["excerpt"],
+                        vector["content_hash"],
+                        vector["embedding_version"],
+                        json.dumps(vector["vector"], allow_nan=False),
+                        vector["indexed_at"],
+                    )
+                    for vector in vectors
+                ],
+            )
+
+    @staticmethod
+    def _vector_dict(row: sqlite3.Row) -> dict:
+        result = dict(row)
+        result["vector"] = json.loads(result["vector"])
+        return result
 
     def create_research_job(self, session_id: str, data: dict) -> dict:
         self._require_session(session_id)
@@ -991,7 +1164,8 @@ class Store:
                 return None
             candidate_data = json.loads(candidate["data"])
             approved_sources = db.execute(
-                "SELECT DISTINCT page.school_id, page.canonical_url, page.topic_class, "
+                "SELECT DISTINCT page.id AS approved_page_id, page.school_id, "
+                "page.canonical_url, page.topic_class, page.content_hash AS approved_content_hash, "
                 "link.provenance, link.authorized_at "
                 "FROM session_candidate_sources AS link "
                 "JOIN shared_official_pages AS page ON page.id=link.page_id "
@@ -1020,7 +1194,13 @@ class Store:
                     "AND topic_class=? ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
                     (source["school_id"], source["canonical_url"], source["topic_class"]),
                 ).fetchone()
-                if row is None or not row["public_text"].strip():
+                # Approval follows an exact fetched content version. A later read of the
+                # same URL is usable only when its content hash is unchanged.
+                if (
+                    row is None
+                    or row["content_hash"] != source["approved_content_hash"]
+                    or not row["public_text"].strip()
+                ):
                     continue
                 page_model = self._shared_page_model(row)
                 max_age = (

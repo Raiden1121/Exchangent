@@ -99,7 +99,12 @@ function stubJsonFetch(...bodies: unknown[]) {
       json: async () => body,
     })
   }
-  vi.stubGlobal('fetch', fetchMock)
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!init?.method && String(input).endsWith('/documents')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => [] })
+    }
+    return fetchMock(input, init)
+  })
   return fetchMock
 }
 

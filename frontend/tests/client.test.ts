@@ -6,10 +6,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('uses the loopback API only in a local Vite environment', () => {
-  expect(API_BASE).toBe(
-    import.meta.env.DEV ? 'http://127.0.0.1:8000/api' : '/api',
-  )
+it('uses a same-origin API path so the local Vite proxy can forward requests without CORS', () => {
+  expect(API_BASE).toBe('/api')
 })
 
 it('returns typed HTTP failures without exposing the response body', async () => {

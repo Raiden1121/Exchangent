@@ -64,22 +64,45 @@ function documentResponse(candidates: Candidate[], overrides: Record<string, unk
 }
 
 function stubFetch(...bodies: unknown[]) {
-  const fetchMock = vi.fn()
-  for (const body of bodies) {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify(body), {
-        status: 201,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    )
-  }
-  vi.stubGlobal('fetch', fetchMock)
+  const queuedBodies = [...bodies]
+  const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => {
+    const body = queuedBodies.shift()
+    return Promise.resolve(new Response(JSON.stringify(body), {
+      status: 201,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+  })
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!init?.method && String(input).endsWith('/documents')) {
+      return Promise.resolve(new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }
+    return fetchMock(input, init)
+  })
   return fetchMock
 }
 
 function pdfFile(name = 'partners.pdf') {
   return new File(['%PDF-fixture'], name, { type: 'application/pdf' })
 }
+
+it('restores saved candidate rows from the session document list', async () => {
+  const row = candidate('restored-row', { home_reviewed: true })
+  const fetchMock = vi.fn().mockResolvedValueOnce(
+    new Response(JSON.stringify([documentResponse([row], { status: 'reviewed' })]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  )
+  vi.stubGlobal('fetch', fetchMock)
+  const onReviewedCandidatesChange = vi.fn()
+  render(<DocumentReview sessionId="session-1" onReviewedCandidatesChange={onReviewedCandidatesChange} />)
+
+  expect(await screen.findByRole('heading', { name: 'partners.pdf' })).toBeTruthy()
+  await waitFor(() => expect(onReviewedCandidatesChange).toHaveBeenLastCalledWith([
+    { id: 'restored-row', document_id: 'doc-1', name: '北方大學', country: '日本', program: '交換計畫' },
+  ]))
+  expect(String(fetchMock.mock.calls[0][0])).toContain('/sessions/session-1/documents')
+})
 
 afterEach(() => {
   cleanup()
@@ -99,7 +122,7 @@ it('rejects a PDF over 10 MiB before sending it to the API', async () => {
   await userEvent.click(screen.getByRole('button', { name: '上傳 PDF' }))
 
   expect((await screen.findByRole('alert')).textContent).toContain('10 MiB')
-  expect(fetchMock).not.toHaveBeenCalled()
+  expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0)
 })
 
 it('rejects a non-PDF file before sending it to the API', async () => {
@@ -114,7 +137,7 @@ it('rejects a non-PDF file before sending it to the API', async () => {
   await user.click(screen.getByRole('button', { name: '上傳 PDF' }))
 
   expect((await screen.findByRole('alert')).textContent).toContain('PDF 格式')
-  expect(fetchMock).not.toHaveBeenCalled()
+  expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0)
 })
 
 it('limits a session to five uploaded PDFs in the review screen', async () => {
@@ -142,12 +165,19 @@ it('limits a session to five uploaded PDFs in the review screen', async () => {
   await userEvent.click(screen.getByRole('button', { name: '上傳 PDF' }))
 
   expect((await screen.findByRole('alert')).textContent).toContain('最多上傳 5 份')
-  expect(fetchMock).toHaveBeenCalledTimes(5)
+  expect(fetchMock.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(5)
 })
 
 it('shows a typed upload limit error returned by the API', async () => {
-  const fetchMock = vi.fn().mockResolvedValue(new Response('private server detail', { status: 413 }))
-  vi.stubGlobal('fetch', fetchMock)
+  const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => {
+    return Promise.resolve(new Response('private server detail', { status: 413 }))
+  })
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!init?.method && String(input).endsWith('/documents')) {
+      return Promise.resolve(new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }
+    return fetchMock(input, init)
+  })
   render(<DocumentReview sessionId="session-1" />)
 
   await userEvent.upload(screen.getByLabelText('上傳學校清單 PDF'), pdfFile())

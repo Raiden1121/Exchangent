@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import {
   clearStoredSession,
@@ -10,11 +10,13 @@ import {
   type AdvisorSummaryRequest,
   type AdvisorTurnRequest,
   type ApiFailure,
+  type ReviewedCandidateSummary,
 } from './api/client'
 import { AdvisorInterview } from './components/AdvisorInterview'
 import { AdvisorSummary } from './components/AdvisorSummary'
 import { Chat } from './components/Chat'
 import { DocumentReview } from './components/DocumentReview'
+import { ResearchProgress } from './components/ResearchProgress'
 import { Recommendations } from './components/Recommendations'
 
 function readableError(error: ApiFailure): string {
@@ -41,6 +43,7 @@ function readableError(error: ApiFailure): string {
 
 export default function App() {
   const [advisorState, setAdvisorState] = useState<AdvisorResponse | null>(null)
+  const [reviewedCandidates, setReviewedCandidates] = useState<ReviewedCandidateSummary[]>([])
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -148,6 +151,19 @@ export default function App() {
     return true
   }
 
+  const refreshAdvisorState = useCallback(async () => {
+    if (!sessionId) {
+      return
+    }
+    const result = await loadAdvisorState(sessionId)
+    if (!result.ok) {
+      setTurnError(readableError(result.error))
+      return
+    }
+    setTurnError(null)
+    setAdvisorState(result.data)
+  }, [sessionId])
+
   return (
     <main className="shell">
       <header>
@@ -180,9 +196,22 @@ export default function App() {
           error={summaryError}
           onConfirm={confirmSummary}
         />
-        <DocumentReview sessionId={sessionId} />
-        <Recommendations />
-        <Chat />
+        <DocumentReview
+          sessionId={sessionId}
+          onReviewedCandidatesChange={setReviewedCandidates}
+        />
+        <ResearchProgress
+          sessionId={sessionId}
+          advisorState={advisorState}
+          reviewedCandidates={reviewedCandidates}
+          onAdvisorStateRefresh={refreshAdvisorState}
+        />
+        <Recommendations
+          sessionId={sessionId}
+          advisorState={advisorState}
+          reviewedCandidates={reviewedCandidates}
+        />
+        <Chat sessionId={sessionId} reviewedCandidates={reviewedCandidates} />
       </div>
     </main>
   )

@@ -1,7 +1,8 @@
-import { useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 
 import {
   documentFileUrl,
+  listDocuments,
   MAX_DOCUMENTS_PER_SESSION,
   MAX_PAGES_PER_SESSION,
   MAX_PDF_SIZE_BYTES,
@@ -11,6 +12,7 @@ import {
   type CandidateReviewEntry,
   type DocumentCandidate,
   type DocumentUploadResponse,
+  type ReviewedCandidateSummary,
 } from '../api/client'
 
 type ReviewCandidate = DocumentCandidate & { confirmed: boolean }
@@ -125,12 +127,68 @@ function duplicateCandidateIds(candidates: ReviewCandidate[]): Set<string> {
   )
 }
 
-export function DocumentReview({ sessionId }: { sessionId: string | null }) {
+export function DocumentReview({
+  sessionId,
+  onReviewedCandidatesChange,
+}: {
+  sessionId: string | null
+  onReviewedCandidatesChange?: (candidates: ReviewedCandidateSummary[]) => void
+}) {
   const [documents, setDocuments] = useState<ReviewDocument[]>([])
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
+  const [loadingDocuments, setLoadingDocuments] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    let active = true
+    setDocuments([])
+    setError(null)
+    if (!sessionId) {
+      setLoadingDocuments(false)
+      return () => {
+        active = false
+      }
+    }
+    setLoadingDocuments(true)
+    void listDocuments(sessionId).then((result) => {
+      if (!active) {
+        return
+      }
+      if (!result.ok) {
+        setError(readableDocumentError(result.error))
+      } else if (!Array.isArray(result.data)) {
+        setError('文件服務回傳了無法讀取的資料，請重新載入或稍後再試。')
+      } else {
+        setDocuments(result.data.map((document) => toReviewDocument(document)))
+      }
+      setLoadingDocuments(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!onReviewedCandidatesChange) {
+      return
+    }
+    const reviewed = documents.flatMap((document) =>
+      document.saved
+        ? document.candidates
+            .filter((candidate) => candidate.confirmed)
+            .map(({ id, document_id, name, country, program }) => ({
+              id,
+              document_id,
+              name,
+              country,
+              program,
+            }))
+        : [],
+    )
+    onReviewedCandidatesChange(reviewed)
+  }, [documents, onReviewedCandidatesChange])
 
   function onFileChange(event: ChangeEvent<HTMLInputElement>) {
     setError(null)
@@ -304,7 +362,7 @@ export function DocumentReview({ sessionId }: { sessionId: string | null }) {
         <div className="button-row">
           <button
             type="button"
-            disabled={!sessionId || !selectedFile || busy}
+            disabled={!sessionId || !selectedFile || busy || loadingDocuments}
             onClick={() => void uploadSelectedFile()}
           >
             {busy ? '處理中…' : '上傳 PDF'}
@@ -317,6 +375,7 @@ export function DocumentReview({ sessionId }: { sessionId: string | null }) {
       </div>
 
       {!sessionId && <p role="status">工作階段載入後即可上傳與核對文件。</p>}
+      {loadingDocuments && <p role="status">正在載入此工作階段已上傳的文件…</p>}
       {error && <p className="page-error" role="alert">{error}</p>}
 
       <div className="document-list">

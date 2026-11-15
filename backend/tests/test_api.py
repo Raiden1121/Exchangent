@@ -4,14 +4,13 @@ from threading import Barrier, Lock
 from uuid import UUID
 
 import pytest
-from fastapi.testclient import TestClient
-
 from exangent import config
 from exangent.adapters.azure import document_intelligence, openai_client
 from exangent.adapters.azure.language import AzureLanguageAnalyzer
 from exangent.adapters.store import Store
 from exangent.api.main import app
 from exangent.config import Settings
+from fastapi.testclient import TestClient
 
 
 def _test_settings(azure_enabled: bool = False) -> Settings:
@@ -145,6 +144,49 @@ def test_valid_pdf_is_stored_without_cloud_analysis(session_client, make_pdf):
     assert body["document_id"] == store.get_documents(session_id)[0]["id"]
     assert store.get_documents(session_id)[0]["filename"] == "partner-list.pdf"
     assert store.get_documents(session_id)[0]["page_count"] == 2
+
+
+def test_document_list_restores_saved_school_rows_for_the_same_session(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document = store.add_document(
+        session_id,
+        "partners.pdf",
+        b"reviewed candidate fixture",
+        page_count=2,
+    )
+    store.save_candidates(
+        session_id,
+        document["id"],
+        [
+            {
+                "id": "candidate-reviewed",
+                "name": "Reviewed University",
+                "document_id": document["id"],
+                "source_page": 2,
+                "country": "Japan",
+                "program": "Exchange",
+                "home_reviewed": True,
+            }
+        ],
+    )
+    store.set_document_analysis(session_id, document["id"], "reviewed", [])
+
+    response = client.get(f"/api/sessions/{session_id}/documents")
+
+    assert response.status_code == 200
+    assert response.json()[0]["document_id"] == document["id"]
+    assert response.json()[0]["status"] == "reviewed"
+    assert response.json()[0]["candidates"][0]["home_reviewed"] is True
+    assert "path" not in response.json()[0]
+
+
+def test_document_list_requires_an_existing_session(session_client):
+    client, _store = session_client
+
+    response = client.get("/api/sessions/does-not-exist/documents")
+
+    assert response.status_code == 404
 
 
 def test_valid_upload_reports_named_missing_azure_service(session_client, monkeypatch, make_pdf):

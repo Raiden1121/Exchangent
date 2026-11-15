@@ -361,6 +361,18 @@ async def upload_document(
     return _upload_response(store, session_id, current_document)
 
 
+@router.get("/{session_id}/documents")
+def list_documents(
+    session_id: str,
+    store: Annotated[Store, Depends(get_store)],
+) -> list[dict[str, object]]:
+    try:
+        documents = store.get_documents(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+    return [_upload_response(store, session_id, document) for document in documents]
+
+
 @router.put("/{session_id}/documents/{document_id}/review")
 def review_document(
     session_id: str,

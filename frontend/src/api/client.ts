@@ -1,6 +1,4 @@
-export const API_BASE = import.meta.env.DEV
-  ? 'http://127.0.0.1:8000/api'
-  : '/api'
+export const API_BASE = '/api'
 
 export type ApiFailure =
   | { kind: 'network'; message: string }
@@ -193,6 +191,170 @@ export interface DocumentReviewRequest {
   home_requirements: EligibilityRequirement[]
 }
 
+export interface ReviewedCandidateSummary {
+  id: string
+  document_id: string
+  name: string
+  country: string
+  program: string
+}
+
+export type ResearchStartResponse =
+  | { status: 'queued'; job_id: string }
+  | { status: 'narrowing_required'; limit: number; question: string }
+
+export interface ResearchSource {
+  page_id?: string
+  canonical_url: string
+  title: string
+  fetched_at: string
+  approval_status: 'pending' | 'approved' | 'rejected'
+  freshness: 'fresh' | 'expired' | 'unknown'
+  topic_class?: string
+  readable?: boolean
+}
+
+export interface ResearchOutcome {
+  candidate_id: string
+  status: 'ready' | 'awaiting_approval' | 'failed' | 'stale'
+  research_steps?: Array<'cache_hit' | 'refetch' | 'search' | 'official_url_read'>
+  sources: ResearchSource[]
+  errors: Array<{ code: string; message: string }>
+}
+
+export interface ResearchMissingField {
+  field: AdvisorSlot
+  candidate_id?: string | null
+  question: string
+  reason: string
+  requirement?: EligibilityRequirement | null
+}
+
+export interface ResearchApprovalRequest {
+  candidate_id: string
+  canonical_url: string
+  title: string
+}
+
+export interface ResearchJob {
+  job_id: string
+  status: 'queued' | 'running' | 'awaiting_approval' | 'complete' | 'refresh_required' | 'failed' | 'stale'
+  phase: AdvisorPhase
+  progress: number
+  total: number
+  message: string
+  source_coverage: {
+    ready: number
+    awaiting_approval: number
+    failed: number
+    stale: number
+  }
+  outcomes: ResearchOutcome[]
+  missing_fields: ResearchMissingField[]
+  approval_requests: ResearchApprovalRequest[]
+}
+
+export interface EvidenceCitation {
+  kind: 'home_pdf' | 'host_web' | 'geo_reference'
+  title: string
+  excerpt: string
+  page?: number | null
+  url?: string | null
+  document_id?: string | null
+  program_id?: string | null
+  candidate_id?: string | null
+  candidate_ids?: string[] | null
+  retrieved_at?: string | null
+  version_at?: string | null
+  approximation_label?: string | null
+  interpretation_scope?: string | null
+  source_archive_url?: string | null
+  dataset_name?: string | null
+  dataset_version?: string | null
+}
+
+export interface RecommendationSource extends EvidenceCitation {
+  fetched_at?: string | null
+  source_version?: string | null
+  source_sha256?: string | null
+}
+
+export interface RecommendationMissingField {
+  field: AdvisorSlot
+  candidate_id?: string | null
+  question: string
+  reason: string
+  citations: EvidenceCitation[]
+}
+
+export interface RecommendationCheck {
+  requirement: EligibilityRequirement
+  status: 'met' | 'unmet' | 'unknown'
+  reason: string
+  subchecks: RecommendationCheck[]
+}
+
+export interface RecommendationNeededEvidence {
+  side: 'home' | 'host'
+  source_id: string
+  status: 'not_covered' | 'not_reviewed' | 'missing' | 'unapproved' | 'stale' | 'version_changed' | 'unreadable'
+  message: string
+  page_id?: string | null
+  url?: string | null
+  topic_class?: string | null
+  fetched_at?: string | null
+}
+
+export interface PreferenceMatch {
+  key: string
+  value: string
+  status: 'matched' | 'not_matched' | 'unknown' | 'not_scored'
+  explanation: string
+  citations: EvidenceCitation[]
+}
+
+export interface RecommendationCandidate {
+  candidate_id: string
+  school: string
+  program: string
+  country: string
+  status: 'eligible' | 'unknown' | 'ineligible'
+  rank: number | null
+  score: number | null
+  checks: RecommendationCheck[]
+  missing_fields: RecommendationMissingField[]
+  reasons: string[]
+  sources: RecommendationSource[]
+  needed_evidence: RecommendationNeededEvidence[]
+  preference_matches: PreferenceMatch[]
+}
+
+export interface RecommendationResponse {
+  eligible: RecommendationCandidate[]
+  unknown: RecommendationCandidate[]
+  ineligible: RecommendationCandidate[]
+  evaluated_at: string
+  summary_revision: number
+  partial: boolean
+  warnings: Array<{ code: string; message: string; candidate_ids: string[] }>
+}
+
+export interface QuestionRequest {
+  question: string
+  candidate_id?: string
+}
+
+export interface QuestionCitation extends EvidenceCitation {
+  label: number
+  evidence_id: string
+}
+
+export interface QuestionResponse {
+  answer: string
+  citations: QuestionCitation[]
+  insufficient_evidence: boolean
+}
+
 export const MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024
 export const MAX_DOCUMENTS_PER_SESSION = 5
 export const MAX_PAGES_PER_SESSION = 50
@@ -310,6 +472,13 @@ export function uploadDocument(sessionId: string, file: File) {
   )
 }
 
+/** Restore session-owned uploads and reviewed rows when the browser reloads. */
+export function listDocuments(sessionId: string) {
+  return requestJson<DocumentUploadResponse[]>(
+    `sessions/${encodeURIComponent(sessionId)}/documents`,
+  )
+}
+
 /** Save the edited row set; only entries with confirmed=true become reviewed. */
 export function reviewDocument(
   sessionId: string,
@@ -319,6 +488,49 @@ export function reviewDocument(
   return jsonRequest<DocumentUploadResponse>(
     `sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/review`,
     'PUT',
+    request,
+  )
+}
+
+export function startResearch(sessionId: string, candidateIds: string[]) {
+  return jsonRequest<ResearchStartResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/research`,
+    'POST',
+    { candidate_ids: candidateIds },
+  )
+}
+
+export function getResearchJob(sessionId: string, jobId: string) {
+  return requestJson<ResearchJob>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/research/${encodeURIComponent(jobId)}`,
+  )
+}
+
+export function decideCandidateSource(
+  sessionId: string,
+  candidateId: string,
+  canonicalUrl: string,
+  decision: 'approve' | 'reject',
+) {
+  return jsonRequest<{ status: string }>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/sources/${encodeURIComponent(candidateId)}`,
+    'PUT',
+    { canonical_url: canonicalUrl, decision },
+  )
+}
+
+export function getRecommendations(sessionId: string) {
+  return jsonRequest<RecommendationResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/recommendations`,
+    'POST',
+    {},
+  )
+}
+
+export function askQuestion(sessionId: string, request: QuestionRequest) {
+  return jsonRequest<QuestionResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/questions`,
+    'POST',
     request,
   )
 }

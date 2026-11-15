@@ -256,6 +256,7 @@ def test_search_query_contains_only_public_school_name_and_generic_topics(resear
     assert "每月預算大約" not in query
     assert "Home University" not in query
     assert job["outcomes"][0]["candidate_id"] == "candidate-query"
+    assert job["outcomes"][0]["research_steps"] == ["search"]
 
 
 def test_second_session_must_confirm_a_shared_cache_proposal_before_use(research_client):
@@ -291,6 +292,7 @@ def test_second_session_must_confirm_a_shared_cache_proposal_before_use(research
             "title": "Official school page",
         }
     ]
+    assert second_result["outcomes"][0]["research_steps"] == ["search", "cache_hit"]
     assert len(reader.urls) == 1
     assert store.get_usable_page(
         second_session, "candidate-second", "general"
@@ -385,6 +387,7 @@ def test_expired_known_url_is_refetched_before_any_search(research_client):
     assert refresh_search.queries == []
     assert refresh_reader.urls == [url]
     assert result["status"] == "complete"
+    assert result["outcomes"][0]["research_steps"] == ["refetch"]
     assert store.get_usable_page(
         second_session, "candidate-refetch", "general"
     )["public_text"] == "Updated exchange courses and requirements."

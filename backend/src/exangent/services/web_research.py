@@ -181,6 +181,17 @@ class WebResearchService:
                     {"key": factor.key}
                     for factor in (state.confirmed_preferences.factors if state.confirmed_preferences else [])
                 ]
+                self.store.update_research_job(
+                    session_id,
+                    job_id,
+                    {
+                        "status": "running",
+                        "phase": "research",
+                        "progress": position - 1,
+                        "current_candidate_id": candidate_id,
+                        "message": f"正在研究 {candidate.get('name') or candidate_id} 的官方來源。",
+                    },
+                )
                 outcome, approved_texts = self._research_candidate(session_id, candidate_for_research)
                 missing_slots.extend(self._missing_fact_slots(state, approved_texts))
                 missing_fields.extend(
@@ -547,7 +558,10 @@ class WebResearchService:
         for topic in PAGE_TOPIC_CLASSES:
             usable = self.store.get_usable_page(session_id, candidate_id, topic, self.now())
             if usable:
-                return self._ready_outcome(candidate_id, usable["school_id"], usable, authorized=True), [usable["public_text"]]
+                return self._with_research_steps(
+                    self._ready_outcome(candidate_id, usable["school_id"], usable, authorized=True),
+                    ["cache_hit"],
+                ), [usable["public_text"]]
         known_url = candidate.get("official_url")
         if isinstance(known_url, str) and known_url.strip():
             try:
@@ -558,52 +572,92 @@ class WebResearchService:
             school_id = self._school_id(name, urlsplit(known_url).hostname or "")
             latest = self._latest_page_any(school_id, known_url)
             if latest and self._is_fresh(latest, latest["topic_class"]):
-                return self._link_page(session_id, candidate, latest, from_pdf=True), [latest["public_text"]]
+                outcome, texts = self._link_page(session_id, candidate, latest, from_pdf=True)
+                return self._with_research_steps(outcome, ["cache_hit"]), texts
             refresh_errors: list[dict] = []
+            previous_steps = ["refetch"] if latest else ["official_url_read"]
             if latest:
                 try:
                     page = self.page_reader.read(known_url)
                 except PageReadError as exc:
                     if not exc.retry_search:
-                        return self._failed_outcome(
-                            candidate_id, exc.code, str(exc), school_id,
-                            errors=[self._attempt_error(exc.code, str(exc), known_url)],
+                        return self._with_research_steps(
+                            self._failed_outcome(
+                                candidate_id,
+                                exc.code,
+                                str(exc),
+                                school_id,
+                                errors=[self._attempt_error(exc.code, str(exc), known_url)],
+                            ),
+                            previous_steps,
                         ), []
                     refresh_errors.append(self._attempt_error(exc.code, str(exc), known_url))
                 else:
-                    return self._save_read_page(session_id, candidate, school_id, known_url, page, from_pdf=True)
+                    outcome, texts = self._save_read_page(
+                        session_id, candidate, school_id, known_url, page, from_pdf=True
+                    )
+                    return self._with_research_steps(outcome, previous_steps), texts
             else:
                 try:
                     page = self.page_reader.read(known_url)
                 except PageReadError as exc:
                     if not exc.retry_search:
-                        return self._failed_outcome(
-                            candidate_id, exc.code, str(exc), school_id,
-                            errors=[self._attempt_error(exc.code, str(exc), known_url)],
+                        return self._with_research_steps(
+                            self._failed_outcome(
+                                candidate_id,
+                                exc.code,
+                                str(exc),
+                                school_id,
+                                errors=[self._attempt_error(exc.code, str(exc), known_url)],
+                            ),
+                            previous_steps,
                         ), []
                     refresh_errors.append(self._attempt_error(exc.code, str(exc), known_url))
                 else:
-                    return self._save_read_page(session_id, candidate, school_id, known_url, page, from_pdf=True)
-            return self._search_candidate(session_id, candidate, prior_errors=refresh_errors)
+                    outcome, texts = self._save_read_page(
+                        session_id, candidate, school_id, known_url, page, from_pdf=True
+                    )
+                    return self._with_research_steps(outcome, previous_steps), texts
+            return self._search_candidate(
+                session_id,
+                candidate,
+                prior_errors=refresh_errors,
+                prior_steps=previous_steps,
+            )
         return self._search_candidate(session_id, candidate)
 
     def _search_candidate(
-        self, session_id: str, candidate: dict, *, prior_errors: list[dict] | None = None
+        self,
+        session_id: str,
+        candidate: dict,
+        *,
+        prior_errors: list[dict] | None = None,
+        prior_steps: list[str] | None = None,
     ) -> tuple[dict, list[str]]:
         candidate_id = candidate["id"]
         name = str(candidate.get("name") or "").strip()
         query = self._safe_query(name, candidate)
         if not query:
-            return self._failed_outcome(candidate_id, "candidate_name_missing", "候選學校名稱尚未核對。"), []
+            return self._with_research_steps(
+                self._failed_outcome(candidate_id, "candidate_name_missing", "候選學校名稱尚未核對。"),
+                prior_steps or [],
+            ), []
+        research_steps = [*(prior_steps or []), "search"]
         try:
             leads = self.searcher.search(query)
         except FoundryWebSearchUnavailable as exc:
             failures = [*(prior_errors or []), self._attempt_error("web_search_unavailable", str(exc))]
-            return self._failed_outcome(
-                candidate_id, "web_search_unavailable", str(exc), errors=failures
+            return self._with_research_steps(
+                self._failed_outcome(
+                    candidate_id, "web_search_unavailable", str(exc), errors=failures
+                ),
+                research_steps,
             ), []
         if not isinstance(leads, list):
-            return self._failed_outcome(candidate_id, "invalid_search_result", "Web Search 未回傳可處理的引用。"), []
+            return self._with_research_steps(
+                self._failed_outcome(candidate_id, "invalid_search_result", "Web Search 未回傳可處理的引用。"),
+                research_steps,
+            ), []
         failures: list[dict] = list(prior_errors or [])
         for lead in leads[:MAX_SEARCH_LEADS_PER_CANDIDATE]:
             url = lead.get("url") if isinstance(lead, dict) else None
@@ -621,7 +675,7 @@ class WebResearchService:
             if latest and self._is_fresh(latest, latest["topic_class"]):
                 outcome, texts = self._link_page(session_id, candidate, latest, title=title)
                 outcome["errors"].extend(failures)
-                return outcome, texts
+                return self._with_research_steps(outcome, [*research_steps, "cache_hit"]), texts
             try:
                 page = self.page_reader.read(canonical_url)
             except PageReadError as exc:
@@ -633,17 +687,25 @@ class WebResearchService:
                 session_id, candidate, school_id, canonical_url, page, title=title
             )
             outcome["errors"].extend(failures)
-            return outcome, texts
+            return self._with_research_steps(outcome, research_steps), texts
         if failures:
             last = failures[-1]
             outcome = self._failed_outcome(candidate_id, last["code"], last["message"])
             outcome["errors"] = failures
-            return outcome, []
-        return self._failed_outcome(
-            candidate_id,
-            "no_official_source_found",
-            "Web Search 沒有找到可讀取的學校公開網頁。",
+            return self._with_research_steps(outcome, research_steps), []
+        return self._with_research_steps(
+            self._failed_outcome(
+                candidate_id,
+                "no_official_source_found",
+                "Web Search 沒有找到可讀取的學校公開網頁。",
+            ),
+            research_steps,
         ), []
+
+    @staticmethod
+    def _with_research_steps(outcome: dict, steps: list[str]) -> dict:
+        outcome["research_steps"] = list(dict.fromkeys(steps))
+        return outcome
 
     def _save_read_page(
         self,
@@ -821,6 +883,7 @@ class WebResearchService:
         outcome = {
             "candidate_id": candidate_id,
             "status": "failed",
+            "research_steps": [],
             "sources": [],
             "errors": errors or [{"code": code, "message": message}],
         }

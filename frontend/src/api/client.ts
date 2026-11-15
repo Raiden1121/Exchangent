@@ -6,6 +6,222 @@ export type ApiFailure =
   | { kind: 'network'; message: string }
   | { kind: 'http'; status: number; message: string }
   | { kind: 'invalid_response'; status: number; message: string }
+  | { kind: 'storage'; message: string }
+
+export interface SessionResponse {
+  id: string
+  expires_at?: string
+}
+
+export type AdvisorPhase = 'intake' | 'review' | 'research' | 'follow_up' | 'ready'
+
+export type AdvisorSlot =
+  | 'home_institution'
+  | 'degree'
+  | 'year'
+  | 'major'
+  | 'grade'
+  | 'grade_scale'
+  | 'language_tests'
+  | 'language_levels'
+  | 'nationality'
+  | 'term'
+  | 'preferences'
+
+export type PreferenceKey =
+  | 'destination'
+  | 'regional_travel'
+  | 'budget'
+  | 'course_interest'
+  | 'lifestyle'
+  | 'transport'
+
+export interface LanguageTest {
+  exam: string
+  score: number
+  sections: Record<string, number>
+  taken_at: string | null
+}
+
+export interface LanguageLevel {
+  framework: string
+  language: string
+  level: string
+  assessed_at: string | null
+}
+
+export interface ProfileFacts {
+  home_institution: string
+  degree: string
+  year: number | null
+  major: string
+  grade: number | null
+  grade_scale: string
+  language_tests: LanguageTest[]
+  language_levels: LanguageLevel[]
+  nationality: string
+  term: string
+}
+
+export interface PreferenceFactor {
+  key: PreferenceKey
+  value: string
+  evidence: string
+  negated: boolean
+  confidence: number | null
+  confirmed: boolean
+}
+
+export interface PreferenceDraft {
+  source_texts: string[]
+  redacted_texts: string[]
+  factors: PreferenceFactor[]
+  entities: Array<{ text: string; category: string; offset: number; length: number }>
+  unresolved: string[]
+}
+
+export interface AdvisorHistoryEntry {
+  question: string
+  redacted_answer: string | null
+  skipped: boolean
+  field: AdvisorSlot
+  revised_field: AdvisorSlot | null
+  next_question: string | null
+}
+
+export interface AdvisorResponse {
+  phase: AdvisorPhase
+  question: string | null
+  question_field: AdvisorSlot | null
+  pending_prompts: unknown[]
+  deferred_prompts: unknown[]
+  draft: { facts: ProfileFacts; preference_draft: PreferenceDraft }
+  history: AdvisorHistoryEntry[]
+  unresolved: string[]
+  turn_count: number
+  summary_revision: number
+  confirmed_at: string | null
+  confirmed_facts: ProfileFacts | null
+  confirmed_preferences: { factors: PreferenceFactor[] } | null
+  research_status: 'not_started' | 'stale' | 'running' | 'complete'
+  agent_status: 'available' | 'unavailable'
+  service_error: { code: string; message: string } | null
+}
+
+export interface AdvisorTurnRequest {
+  answer?: string
+  skip?: boolean
+  revise_field?: AdvisorSlot
+}
+
+export interface AdvisorSummaryRequest {
+  expected_revision: number
+  facts: ProfileFacts
+  preferences: { factors: PreferenceFactor[] }
+}
+
+export const SESSION_STORAGE_KEY = 'exangent.sessionId'
+
+let pendingSessionRequest: Promise<ApiResult<SessionResponse>> | null = null
+
+function browserSessionStorage(): Storage | null {
+  if (typeof window === 'undefined') {
+    return null
+  }
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
+}
+
+/** Reuse the browser-tab session or create and persist one for this tab. */
+export function ensureSession(): Promise<ApiResult<SessionResponse>> {
+  const storage = browserSessionStorage()
+  if (!storage) {
+    return Promise.resolve({
+      ok: false,
+      error: {
+        kind: 'storage',
+        message: 'Browser session storage is unavailable.',
+      },
+    })
+  }
+
+  const existingId = storage.getItem(SESSION_STORAGE_KEY)
+  if (existingId) {
+    return Promise.resolve({ ok: true, data: { id: existingId } })
+  }
+  if (pendingSessionRequest) {
+    return pendingSessionRequest
+  }
+
+  pendingSessionRequest = requestJson<SessionResponse>('sessions', {
+    method: 'POST',
+  })
+    .then((result) => {
+      if (!result.ok) {
+        return result
+      }
+      try {
+        storage.setItem(SESSION_STORAGE_KEY, result.data.id)
+        return result
+      } catch {
+        return {
+          ok: false as const,
+          error: {
+            kind: 'storage' as const,
+            message: 'Could not save the session in this browser tab.',
+          },
+        }
+      }
+    })
+    .finally(() => {
+      pendingSessionRequest = null
+    })
+
+  return pendingSessionRequest
+}
+
+/** Remove this tab's stored session so initialization can start a fresh one. */
+export function clearStoredSession(): void {
+  browserSessionStorage()?.removeItem(SESSION_STORAGE_KEY)
+}
+
+function jsonRequest<T>(path: string, method: 'POST' | 'PUT', body: unknown) {
+  return requestJson<T>(path, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+export function loadAdvisorState(sessionId: string) {
+  return jsonRequest<AdvisorResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/turns`,
+    'POST',
+    {},
+  )
+}
+
+export function submitAdvisorTurn(sessionId: string, request: AdvisorTurnRequest) {
+  return jsonRequest<AdvisorResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/turns`,
+    'POST',
+    request,
+  )
+}
+
+export function confirmAdvisorSummary(
+  sessionId: string,
+  request: AdvisorSummaryRequest,
+) {
+  return jsonRequest<AdvisorResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/summary`,
+    'PUT',
+    request,
+  )
+}
 
 export type ApiResult<T> =
   | { ok: true; data: T }

@@ -4,12 +4,12 @@ import { expect, it } from 'vitest'
 
 import App from '../src/App'
 
-it('labels the scaffold and renders the planned sections', () => {
+it('renders the interview-first flow and the Azure data notice', () => {
   const markup = renderToStaticMarkup(createElement(App))
 
-  expect(markup).toContain('目前僅建立檔案架構。上傳、推薦與問答尚未實作。')
-  expect(markup).not.toContain('<button')
-  for (const heading of ['個人條件', '交換文件', '推薦結果', '證據問答']) {
-    expect(markup).toContain(`<h2>${heading}</h2>`)
+  expect(markup).toContain('原始回答會傳送至 Azure Language')
+  expect(markup).not.toContain('目前僅建立檔案架構')
+  for (const heading of ['交換目標訪談', '摘要核對', '交換文件', '推薦結果', '證據問答']) {
+    expect(markup).toContain(heading)
   }
 })

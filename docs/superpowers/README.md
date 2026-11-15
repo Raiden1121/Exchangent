@@ -1,10 +1,10 @@
 # Superpowers 計畫索引
 
-截至 2026-11-15，Plan 01–04 的本機實作與固定資料測試已完成。Plan 02 的真實 Azure PDF 表格核對，以及 Plan 05 的網站、Demo 與真實服務驗收仍待執行；固定資料測試不代表 Azure 實際服務已驗收。
+截至 2026-11-15，Plan 01–04 的本機實作與固定資料測試已完成；Plan 05 Task 1 的訪談與摘要核對流程也已在工作區完成。Plan 02 的真實 Azure PDF 表格核對，以及 Plan 05 Tasks 2–5 的 UI、文件與 Demo／真實服務驗收仍待執行；固定資料測試不代表 Azure 實際服務已驗收。
 
 - Plan 03：對話 Agent、共用官網與 RAG 的後端已完成固定資料驗證。
-- Plan 04：資格三態判定、證據覆蓋、鄰國訊號、偏好排序與推薦 API 已完成；Task 5 目前仍在工作區，尚未提交。Backend 全套測試為 238 passed，另有一則既有 Starlette deprecation warning。
-- Plan 05：尚未開始。前端目前仍是骨架與佔位元件，後續依序完成訪談／摘要、PDF 核對、研究／推薦／問答 UI、文件與 Demo，再進行真實服務驗收。
+- Plan 04：資格三態判定、證據覆蓋、鄰國訊號、偏好排序與推薦 API 已在目前 HEAD；Backend 全套測試為 239 passed，另有一則 Starlette deprecation warning。
+- Plan 05：Task 1 已完成於目前工作區，包含 session、逐題訪談與可編輯摘要核對；前端 13 個固定資料測試與 production build 通過。Tasks 2–5 仍待執行，真實 Azure 驗收尚未進行。
 
 1. [設計規格](specs/2026-11-03-exchange-advisor-design.md)：逐題訪談、摘要確認、共用官網快取、API 契約與三態資格規則。
 2. [Azure／NLP 技術對照](../azure-nlp-map.md)：每項服務的輸入輸出、課程對應、對話與 RAG 的資料邊界。

@@ -747,6 +747,41 @@ def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     assert body["phase"] == "intake"
 
 
+def test_preference_draft_preserves_the_original_phrase_for_review(advisor_client):
+    client, _, session_id, _, agent = advisor_client
+    _start(client, session_id)
+    agent.proposals.append(
+        {
+            "question": "你目前就讀哪一所大學？",
+            "question_field": "home_institution",
+            "complete": False,
+            "fact_updates": {},
+            "preference_factors": [
+                {
+                    "key": "regional_travel",
+                    "value": "附近國家",
+                    "evidence": "附近國家",
+                    "negated": False,
+                    "confidence": 0.4,
+                }
+            ],
+            "unresolved": [],
+            "tool_call_count": 1,
+        }
+    )
+    original_phrase = "我想交換的時候可以去附近國家"
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": original_phrase},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["draft"]["preference_draft"]["source_texts"] == [
+        original_phrase
+    ]
+
+
 def test_skip_keeps_required_fact_unknown_and_revision_can_fill_it(advisor_client):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)

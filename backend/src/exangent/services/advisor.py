@@ -186,6 +186,8 @@ class AdvisorService:
         updated_fields = self._apply_fact_updates(draft.facts, proposal)
         factors = self._validated_factors(proposal, redacted_text, request.skip)
         draft.preference_draft.factors.extend(factors)
+        if raw_text and factors:
+            draft.preference_draft.source_texts.append(raw_text)
         if redacted_text:
             draft.preference_draft.redacted_texts.append(redacted_text)
         draft.preference_draft.entities.extend(entities)

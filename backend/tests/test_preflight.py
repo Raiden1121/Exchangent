@@ -62,11 +62,26 @@ def test_readiness_names_missing_embedding_deployment():
     assert capability["missing"] == ["AZURE_EMBEDDING_DEPLOYMENT"]
 
 
-def test_readiness_names_missing_foundry_project_endpoint():
+def test_readiness_names_missing_foundry_project_and_search_model():
     capability = readiness(empty_settings()).to_dict()["capabilities"]["foundry_web_search"]
 
     assert capability["configured"] is False
-    assert capability["missing"] == ["AZURE_FOUNDRY_PROJECT_ENDPOINT"]
+    assert capability["missing"] == [
+        "AZURE_FOUNDRY_PROJECT_ENDPOINT",
+        "AZURE_CHAT_DEPLOYMENT",
+    ]
+
+
+def test_readiness_names_missing_foundry_agent_deployment():
+    capability = readiness(empty_settings()).to_dict()["capabilities"][
+        "foundry_agent_function_calling"
+    ]
+
+    assert capability["configured"] is False
+    assert capability["missing"] == [
+        "AZURE_FOUNDRY_PROJECT_ENDPOINT",
+        "AZURE_CHAT_DEPLOYMENT",
+    ]
 
 
 def test_configured_settings_do_not_claim_capabilities_verified():

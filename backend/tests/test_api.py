@@ -73,6 +73,27 @@ def test_unknown_session_is_404(session_client):
     assert response.json() == {"detail": "session not found"}
 
 
+def test_advisor_interview_requires_an_existing_session(session_client):
+    client, _ = session_client
+
+    response = client.post("/api/sessions/does-not-exist/advisor/turns", json={})
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "session not found"}
+
+
+def test_research_endpoint_requires_an_existing_session(session_client):
+    client, _ = session_client
+
+    response = client.post(
+        "/api/sessions/does-not-exist/advisor/research",
+        json={"candidate_ids": ["candidate-1"]},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "session not found"}
+
+
 def test_delete_is_scoped_to_the_requested_session(session_client):
     client, store = session_client
     first_session = client.post("/api/sessions").json()["id"]
@@ -668,7 +689,7 @@ def test_document_review_edits_deletes_and_confirms_only_submitted_rows(
     assert body["candidates"][0]["country"] == "France"
     assert body["candidates"][0]["home_reviewed"] is True
     assert body["candidates"][0]["host_verified"] is False
-    assert body["candidates"][0]["official_url"] is None
+    assert body["candidates"][0]["official_url"] == "https://old-partner.example.edu"
     assert body["candidates"][0]["requirements"][0]["side"] == "home"
     assert body["candidates"][0]["raw_cells"] == candidates[0]["raw_cells"]
     assert body["candidates"][1]["home_reviewed"] is False

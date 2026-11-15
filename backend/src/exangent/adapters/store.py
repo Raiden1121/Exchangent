@@ -2,8 +2,18 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
+
+from exangent.domain.sources import (
+    PAGE_TOPIC_CLASSES,
+    PageTopic,
+    SessionCandidateSource,
+    SharedOfficialPage,
+    SourceProvenance,
+    canonicalize_https_url,
+)
 
 
 class DocumentQuotaError(Exception):
@@ -11,6 +21,17 @@ class DocumentQuotaError(Exception):
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+
+
+class AdvisorConcurrencyError(Exception):
+    pass
+
+
+class ResearchJobConflict(Exception):
+    def __init__(self, job_id: str, status: str):
+        super().__init__(f"research job {job_id} is already {status}")
+        self.job_id = job_id
+        self.status = status
 
 
 class Store:
@@ -49,6 +70,72 @@ class Store:
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
                     FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS shared_official_pages (
+                    id TEXT PRIMARY KEY,
+                    school_id TEXT NOT NULL,
+                    school_name TEXT NOT NULL,
+                    canonical_url TEXT NOT NULL,
+                    topic_class TEXT NOT NULL CHECK(topic_class IN ('general','condition','quota','deadline')),
+                    content_hash TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    public_text TEXT NOT NULL,
+                    embedding_version TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    UNIQUE(school_id, canonical_url, topic_class, content_hash, embedding_version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_shared_official_pages_identity
+                    ON shared_official_pages(school_id, canonical_url, topic_class, fetched_at);
+                CREATE TABLE IF NOT EXISTS session_candidate_sources (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    page_id TEXT NOT NULL,
+                    approval_status TEXT NOT NULL CHECK(approval_status IN ('pending','approved','rejected')),
+                    provenance TEXT CHECK(provenance IN ('reviewed_pdf_url','session_user_confirmation')),
+                    authorized_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(session_id, candidate_id, page_id),
+                    CHECK((approval_status='approved' AND provenance IS NOT NULL) OR
+                          (approval_status!='approved' AND provenance IS NULL)),
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(candidate_id) REFERENCES candidates(id) ON DELETE CASCADE,
+                    FOREIGN KEY(page_id) REFERENCES shared_official_pages(id) ON DELETE RESTRICT
+                );
+                CREATE INDEX IF NOT EXISTS idx_session_candidate_sources_lookup
+                    ON session_candidate_sources(session_id, candidate_id, approval_status);
+                CREATE TABLE IF NOT EXISTS advisor_states (
+                    session_id TEXT PRIMARY KEY, data TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS advisor_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    question TEXT NOT NULL,
+                    raw_text TEXT,
+                    redacted_text TEXT,
+                    skipped INTEGER NOT NULL DEFAULT 0,
+                    field TEXT NOT NULL,
+                    next_question TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(session_id, sequence),
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS research_jobs (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    summary_revision INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_research_jobs_session
+                    ON research_jobs(session_id, created_at);
                 """
             )
             document_columns = {
@@ -83,6 +170,16 @@ class Store:
             if "review_revision" not in document_columns:
                 db.execute(
                     "ALTER TABLE documents ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0"
+                )
+            source_columns = {
+                row["name"]
+                for row in db.execute(
+                    "PRAGMA table_info(session_candidate_sources)"
+                ).fetchall()
+            }
+            if "authorized_at" not in source_columns:
+                db.execute(
+                    "ALTER TABLE session_candidate_sources ADD COLUMN authorized_at TEXT"
                 )
 
     @contextmanager
@@ -243,6 +340,105 @@ class Store:
             row = db.execute("SELECT data FROM profiles WHERE session_id=?", (session_id,)).fetchone()
         return json.loads(row["data"]) if row else None
 
+    def get_advisor_state(self, session_id: str) -> dict | None:
+        self._require_session(session_id)
+        with self._db() as db:
+            row = db.execute(
+                "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return json.loads(row["data"]) if row else None
+
+    def create_advisor_state(self, session_id: str, state: dict) -> dict:
+        """Create initial state once, returning the winner if requests race."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO advisor_states(session_id, data) VALUES (?,?)",
+                (session_id, json.dumps(state, ensure_ascii=False, allow_nan=False)),
+            )
+            row = db.execute(
+                "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return json.loads(row["data"])
+
+    def save_advisor_state(
+        self,
+        session_id: str,
+        state: dict,
+        *,
+        expected_summary_revision: int | None = None,
+    ) -> None:
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if expected_summary_revision is not None:
+                current = db.execute(
+                    "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+                ).fetchone()
+                if current is None:
+                    raise AdvisorConcurrencyError("advisor summary state changed concurrently")
+                current_revision = json.loads(current["data"]).get("summary_revision")
+                if current_revision != expected_summary_revision:
+                    raise AdvisorConcurrencyError("advisor summary state changed concurrently")
+            db.execute(
+                "INSERT INTO advisor_states(session_id, data) VALUES (?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET data=excluded.data, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (session_id, json.dumps(state, ensure_ascii=False, allow_nan=False)),
+            )
+
+    def get_advisor_turns(self, session_id: str) -> list[dict]:
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT sequence, question, raw_text, redacted_text, skipped, field, "
+                "next_question, created_at FROM advisor_turns "
+                "WHERE session_id=? ORDER BY sequence",
+                (session_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_advisor_turn(
+        self,
+        session_id: str,
+        turn: dict,
+        state: dict,
+        *,
+        expected_turn_count: int,
+    ) -> None:
+        """Atomically append a private turn and its corresponding state revision."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT COUNT(*) AS count FROM advisor_turns WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if int(row["count"]) != expected_turn_count:
+                raise AdvisorConcurrencyError("advisor turn state changed concurrently")
+            if int(state.get("turn_count", -1)) != expected_turn_count + 1:
+                raise ValueError("advisor state turn count must advance by one")
+            db.execute(
+                "INSERT INTO advisor_turns(session_id, sequence, question, raw_text, "
+                "redacted_text, skipped, field, next_question) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    session_id,
+                    expected_turn_count + 1,
+                    turn["question"],
+                    turn.get("raw_text"),
+                    turn.get("redacted_text"),
+                    1 if turn.get("skipped") else 0,
+                    turn["field"],
+                    turn.get("next_question"),
+                ),
+            )
+            db.execute(
+                "INSERT INTO advisor_states(session_id, data) VALUES (?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET data=excluded.data, "
+                "updated_at=CURRENT_TIMESTAMP",
+                (session_id, json.dumps(state, ensure_ascii=False, allow_nan=False)),
+            )
+
     def save_candidates(self, session_id: str, document_id: str, candidates: list[dict]) -> None:
         self.document_path(session_id, document_id)
         with self._db() as db:
@@ -371,6 +567,527 @@ class Store:
                     (session_id, document_id),
                 ).fetchall()
         return [json.loads(row["data"]) for row in rows]
+
+    def get_reviewed_candidates(self, session_id: str) -> list[dict]:
+        """Return only candidate rows explicitly reviewed for this session."""
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT candidates.data FROM candidates "
+                "JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE candidates.session_id=? AND documents.analysis_status='reviewed' "
+                "ORDER BY candidates.rowid",
+                (session_id,),
+            ).fetchall()
+        return [
+            data
+            for row in rows
+            if (data := json.loads(row["data"])).get("home_reviewed") is True
+        ]
+
+    def create_research_job(self, session_id: str, data: dict) -> dict:
+        self._require_session(session_id)
+        now = datetime.now(UTC).isoformat()
+        job_id = str(uuid4())
+        stored = {**data, "job_id": job_id, "created_at": now, "updated_at": now}
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                "SELECT id, status FROM research_jobs WHERE session_id=? "
+                "AND status IN ('queued', 'running', 'awaiting_approval') "
+                "ORDER BY created_at, id LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if active is not None:
+                raise ResearchJobConflict(active["id"], active["status"])
+            db.execute(
+                "INSERT INTO research_jobs(id, session_id, summary_revision, status, phase, "
+                "progress, data, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    job_id,
+                    session_id,
+                    int(stored.get("summary_revision", 0)),
+                    stored.get("status", "queued"),
+                    stored.get("phase", "research"),
+                    int(stored.get("progress", 0)),
+                    json.dumps(stored, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        return stored
+
+    def update_research_job(self, session_id: str, job_id: str, data: dict) -> dict:
+        self._require_session(session_id)
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT data FROM research_jobs WHERE id=? AND session_id=?",
+                (job_id, session_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("research job not found")
+            previous = json.loads(row["data"])
+            if previous.get("status") == "stale" and data.get("status") != "stale":
+                return previous
+            stored = {**previous, **data, "job_id": job_id, "updated_at": now}
+            db.execute(
+                "UPDATE research_jobs SET status=?, phase=?, progress=?, data=?, updated_at=? "
+                "WHERE id=? AND session_id=?",
+                (
+                    stored.get("status", "queued"),
+                    stored.get("phase", "research"),
+                    int(stored.get("progress", 0)),
+                    json.dumps(stored, ensure_ascii=False),
+                    now,
+                    job_id,
+                    session_id,
+                ),
+            )
+        return stored
+
+    def get_research_job(self, session_id: str, job_id: str) -> dict:
+        self._require_session(session_id)
+        with self._db() as db:
+            row = db.execute(
+                "SELECT data FROM research_jobs WHERE id=? AND session_id=?",
+                (job_id, session_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError("research job not found")
+        return json.loads(row["data"])
+
+    def get_research_jobs(self, session_id: str) -> list[dict]:
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT data FROM research_jobs WHERE session_id=? ORDER BY created_at, id",
+                (session_id,),
+            ).fetchall()
+        return [json.loads(row["data"]) for row in rows]
+
+    def invalidate_research_jobs(self, session_id: str, current_revision: int) -> None:
+        """Mark prior-revision jobs stale so they cannot be mistaken for current results."""
+        self._require_session(session_id)
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id, data FROM research_jobs WHERE session_id=? AND summary_revision<?",
+                (session_id, current_revision),
+            ).fetchall()
+            for row in rows:
+                stored = json.loads(row["data"])
+                if stored.get("status") in {"stale", "failed"}:
+                    continue
+                stored.update(
+                    {
+                        "status": "stale",
+                        "phase": "review",
+                        "message": "已確認摘要變動，這份研究結果已失效。",
+                        "updated_at": now,
+                    }
+                )
+                db.execute(
+                    "UPDATE research_jobs SET status='stale', phase='review', data=?, updated_at=? "
+                    "WHERE id=? AND session_id=?",
+                    (
+                        json.dumps(stored, ensure_ascii=False),
+                        now,
+                        row["id"],
+                        session_id,
+                    ),
+                )
+
+    def get_shared_official_page(self, page_id: str) -> dict | None:
+        """Return one public payload by id for a checked approval workflow."""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM shared_official_pages WHERE id=?", (page_id,)
+            ).fetchone()
+        return self._shared_page_dict(row) if row else None
+
+    def get_latest_shared_pages(self, school_id: str, topic_class: str | None = None) -> list[dict]:
+        """Read public cache entries for proposal purposes; this grants no session access."""
+        with self._db() as db:
+            if topic_class is None:
+                rows = db.execute(
+                    "SELECT * FROM shared_official_pages WHERE school_id=? "
+                    "ORDER BY fetched_at DESC, recorded_at DESC, id DESC",
+                    (school_id,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM shared_official_pages WHERE school_id=? AND topic_class=? "
+                    "ORDER BY fetched_at DESC, recorded_at DESC, id DESC",
+                    (school_id, topic_class),
+                ).fetchall()
+        seen: set[tuple[str, str]] = set()
+        pages = []
+        for row in rows:
+            key = (row["canonical_url"], row["topic_class"])
+            if key not in seen:
+                seen.add(key)
+                pages.append(self._shared_page_dict(row))
+        return pages
+
+    def get_candidate_source_proposal(
+        self, session_id: str, candidate_id: str, canonical_url: str
+    ) -> dict | None:
+        """Fetch one pending page proposal tied to this reviewed candidate and session."""
+        self._require_session(session_id)
+        canonical_url = canonicalize_https_url(canonical_url)
+        with self._db() as db:
+            self._require_reviewed_candidate_for_source(db, session_id, candidate_id)
+            row = db.execute(
+                "SELECT link.*, page.canonical_url FROM session_candidate_sources AS link "
+                "JOIN shared_official_pages AS page ON page.id=link.page_id "
+                "WHERE link.session_id=? AND link.candidate_id=? AND link.approval_status='pending' "
+                "AND page.canonical_url=? ORDER BY page.fetched_at DESC, page.id DESC LIMIT 1",
+                (session_id, candidate_id, canonical_url),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def reject_candidate_source(self, session_id: str, candidate_id: str, page_id: str) -> dict:
+        """Reject a pending proposal without changing any other session's approval."""
+        self._require_session(session_id)
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_reviewed_candidate_for_source(db, session_id, candidate_id)
+            cursor = db.execute(
+                "UPDATE session_candidate_sources SET approval_status='rejected', provenance=NULL, "
+                "authorized_at=NULL, updated_at=? WHERE session_id=? AND candidate_id=? "
+                "AND page_id=? AND approval_status='pending'",
+                (now, session_id, candidate_id, page_id),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError("source proposal is not pending for this candidate")
+            row = db.execute(
+                "SELECT * FROM session_candidate_sources WHERE session_id=? AND candidate_id=? "
+                "AND page_id=?",
+                (session_id, candidate_id, page_id),
+            ).fetchone()
+        return self._candidate_source_dict(row)
+
+    def save_shared_official_page(self, page: SharedOfficialPage | dict) -> dict:
+        """Save or refresh one immutable public page version across sessions."""
+        page_model = SharedOfficialPage.model_validate(page)
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO shared_official_pages(id, school_id, school_name, canonical_url, "
+                "topic_class, content_hash, fetched_at, public_text, embedding_version, recorded_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(school_id, canonical_url, topic_class, content_hash, embedding_version) "
+                "DO UPDATE SET fetched_at=MAX(shared_official_pages.fetched_at, excluded.fetched_at), "
+                "school_name=excluded.school_name, public_text=excluded.public_text",
+                (
+                    page_model.id,
+                    page_model.school_id,
+                    page_model.school_name,
+                    page_model.canonical_url,
+                    page_model.topic_class,
+                    page_model.content_hash,
+                    page_model.fetched_at.isoformat(),
+                    page_model.public_text,
+                    page_model.embedding_version,
+                    page_model.recorded_at.isoformat(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM shared_official_pages WHERE school_id=? AND canonical_url=? "
+                "AND topic_class=? AND content_hash=? AND embedding_version=?",
+                (
+                    page_model.school_id,
+                    page_model.canonical_url,
+                    page_model.topic_class,
+                    page_model.content_hash,
+                    page_model.embedding_version,
+                ),
+            ).fetchone()
+        return self._shared_page_dict(row)
+
+    def link_candidate_source(self, source: SessionCandidateSource | dict) -> dict:
+        """Record a pending or rejected proposal without granting access."""
+        source_model = SessionCandidateSource.model_validate(source)
+        if source_model.approval_status == "approved":
+            raise ValueError(
+                "approved sources require explicit source approval; use a dedicated approval method"
+            )
+        self._require_session(source_model.session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_reviewed_candidate_for_source(
+                db, source_model.session_id, source_model.candidate_id
+            )
+            page = db.execute(
+                "SELECT id FROM shared_official_pages WHERE id=?", (source_model.page_id,)
+            ).fetchone()
+            if page is None:
+                raise ValueError("shared official page does not exist")
+            db.execute(
+                "INSERT INTO session_candidate_sources(id, session_id, candidate_id, page_id, "
+                "approval_status, provenance, authorized_at, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id, candidate_id, page_id) DO UPDATE SET "
+                "approval_status=excluded.approval_status, provenance=excluded.provenance, "
+                "authorized_at=NULL, "
+                "updated_at=excluded.updated_at",
+                (
+                    source_model.id,
+                    source_model.session_id,
+                    source_model.candidate_id,
+                    source_model.page_id,
+                    source_model.approval_status,
+                    source_model.provenance,
+                    None,
+                    source_model.updated_at.isoformat(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM session_candidate_sources WHERE session_id=? AND candidate_id=? "
+                "AND page_id=?",
+                (source_model.session_id, source_model.candidate_id, source_model.page_id),
+            ).fetchone()
+        return self._candidate_source_dict(row)
+
+    def confirm_candidate_source(
+        self, session_id: str, candidate_id: str, page_id: str
+    ) -> dict:
+        """Record this session's explicit confirmation of one candidate/page pair."""
+        return self._approve_candidate_source(
+            session_id,
+            candidate_id,
+            page_id,
+            provenance="session_user_confirmation",
+        )
+
+    def approve_candidate_source_from_pdf_url(
+        self, session_id: str, candidate_id: str, page_id: str
+    ) -> dict:
+        """Approve only when the page URL matches this reviewed row's PDF hyperlink."""
+        return self._approve_candidate_source(
+            session_id,
+            candidate_id,
+            page_id,
+            provenance="reviewed_pdf_url",
+        )
+
+    def _approve_candidate_source(
+        self,
+        session_id: str,
+        candidate_id: str,
+        page_id: str,
+        *,
+        provenance: SourceProvenance,
+    ) -> dict:
+        self._require_session(session_id)
+        authorized_at = datetime.now(UTC)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            candidate_data = self._require_reviewed_candidate_for_source(
+                db, session_id, candidate_id
+            )
+            page = db.execute(
+                "SELECT id, canonical_url FROM shared_official_pages WHERE id=?",
+                (page_id,),
+            ).fetchone()
+            if page is None:
+                raise ValueError("shared official page does not exist")
+            if provenance == "reviewed_pdf_url":
+                pdf_url = candidate_data.get("official_url")
+                if not isinstance(pdf_url, str) or not pdf_url.strip():
+                    raise ValueError("candidate has no official URL extracted from its PDF")
+                try:
+                    canonical_pdf_url = canonicalize_https_url(pdf_url)
+                except ValueError as exc:
+                    raise ValueError("candidate PDF URL is invalid") from exc
+                if canonical_pdf_url != page["canonical_url"]:
+                    raise ValueError("page URL does not match the reviewed PDF URL")
+
+            source_model = SessionCandidateSource(
+                session_id=session_id,
+                candidate_id=candidate_id,
+                page_id=page_id,
+                approval_status="approved",
+                provenance=provenance,
+                authorized_at=authorized_at,
+                updated_at=authorized_at,
+            )
+            db.execute(
+                "INSERT INTO session_candidate_sources(id, session_id, candidate_id, page_id, "
+                "approval_status, provenance, authorized_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id, candidate_id, page_id) DO UPDATE SET "
+                "approval_status=excluded.approval_status, provenance=excluded.provenance, "
+                "authorized_at=excluded.authorized_at, updated_at=excluded.updated_at",
+                (
+                    source_model.id,
+                    source_model.session_id,
+                    source_model.candidate_id,
+                    source_model.page_id,
+                    source_model.approval_status,
+                    source_model.provenance,
+                    source_model.authorized_at.isoformat(),
+                    source_model.updated_at.isoformat(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM session_candidate_sources WHERE session_id=? AND candidate_id=? "
+                "AND page_id=?",
+                (session_id, candidate_id, page_id),
+            ).fetchone()
+        return self._candidate_source_dict(row)
+
+    @staticmethod
+    def _require_reviewed_candidate_for_source(
+        db: sqlite3.Connection, session_id: str, candidate_id: str
+    ) -> dict:
+        candidate = db.execute(
+            "SELECT candidates.data, documents.analysis_status FROM candidates "
+            "JOIN documents ON documents.id=candidates.document_id "
+            "AND documents.session_id=candidates.session_id "
+            "WHERE candidates.session_id=? AND candidates.id=?",
+            (session_id, candidate_id),
+        ).fetchone()
+        if (
+            candidate is None
+            or candidate["analysis_status"] != "reviewed"
+            or json.loads(candidate["data"]).get("home_reviewed") is not True
+        ):
+            raise ValueError("source can only be linked to a reviewed candidate in this session")
+        return json.loads(candidate["data"])
+
+    def get_usable_page(
+        self,
+        session_id: str,
+        candidate_id: str,
+        topic: PageTopic,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """Return only the current, fresh page approved for this reviewed candidate."""
+        self._require_session(session_id)
+        if topic not in PAGE_TOPIC_CLASSES:
+            raise ValueError(f"unsupported page topic: {topic}")
+        now = now or datetime.now(UTC)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must include a timezone")
+        now = now.astimezone(UTC)
+
+        with self._db() as db:
+            candidate = db.execute(
+                "SELECT candidates.data, documents.analysis_status FROM candidates "
+                "JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE candidates.session_id=? AND candidates.id=?",
+                (session_id, candidate_id),
+            ).fetchone()
+            if (
+                candidate is None
+                or candidate["analysis_status"] != "reviewed"
+                or json.loads(candidate["data"]).get("home_reviewed") is not True
+            ):
+                return None
+            candidate_data = json.loads(candidate["data"])
+            approved_sources = db.execute(
+                "SELECT DISTINCT page.school_id, page.canonical_url, page.topic_class, "
+                "link.provenance, link.authorized_at "
+                "FROM session_candidate_sources AS link "
+                "JOIN shared_official_pages AS page ON page.id=link.page_id "
+                "WHERE link.session_id=? AND link.candidate_id=? "
+                "AND link.approval_status='approved' AND link.provenance IS NOT NULL "
+                "AND link.authorized_at IS NOT NULL "
+                "AND page.topic_class=?",
+                (session_id, candidate_id, topic),
+            ).fetchall()
+
+            current_pages = []
+            for source in approved_sources:
+                if source["provenance"] == "reviewed_pdf_url":
+                    pdf_url = candidate_data.get("official_url")
+                    if not isinstance(pdf_url, str) or not pdf_url.strip():
+                        continue
+                    try:
+                        if canonicalize_https_url(pdf_url) != source["canonical_url"]:
+                            continue
+                    except ValueError:
+                        continue
+                elif source["provenance"] != "session_user_confirmation":
+                    continue
+                row = db.execute(
+                    "SELECT * FROM shared_official_pages WHERE school_id=? AND canonical_url=? "
+                    "AND topic_class=? ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
+                    (source["school_id"], source["canonical_url"], source["topic_class"]),
+                ).fetchone()
+                if row is None or not row["public_text"].strip():
+                    continue
+                page_model = self._shared_page_model(row)
+                max_age = (
+                    timedelta(days=30)
+                    if page_model.topic_class == "general"
+                    else timedelta(hours=24)
+                )
+                age = now - page_model.fetched_at
+                if timedelta(0) <= age <= max_age:
+                    current_pages.append(page_model)
+
+        if not current_pages:
+            return None
+        newest = max(current_pages, key=lambda page: (page.fetched_at, page.recorded_at, page.id))
+        return newest.model_dump(mode="json")
+
+    def get_shared_official_page_versions(
+        self,
+        school_id: str,
+        canonical_url: str,
+        topic_class: PageTopic,
+    ) -> list[dict]:
+        """List immutable versions for audit; this does not grant session access."""
+        if topic_class not in PAGE_TOPIC_CLASSES:
+            raise ValueError(f"unsupported page topic: {topic_class}")
+        canonical_url = canonicalize_https_url(canonical_url)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM shared_official_pages WHERE school_id=? AND canonical_url=? "
+                "AND topic_class=? ORDER BY fetched_at, recorded_at, content_hash, embedding_version",
+                (school_id, canonical_url, topic_class),
+            ).fetchall()
+        return [self._shared_page_dict(row) for row in rows]
+
+    def get_session_candidate_sources(
+        self, session_id: str, candidate_id: str | None = None
+    ) -> list[dict]:
+        """Return this session's source approvals without exposing page payloads."""
+        self._require_session(session_id)
+        with self._db() as db:
+            if candidate_id is None:
+                rows = db.execute(
+                    "SELECT * FROM session_candidate_sources WHERE session_id=? "
+                    "ORDER BY updated_at, id",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM session_candidate_sources WHERE session_id=? AND candidate_id=? "
+                    "ORDER BY updated_at, id",
+                    (session_id, candidate_id),
+                ).fetchall()
+        return [self._candidate_source_dict(row) for row in rows]
+
+    @staticmethod
+    def _shared_page_model(row: sqlite3.Row) -> SharedOfficialPage:
+        data = dict(row)
+        data.pop("created_at", None)
+        return SharedOfficialPage.model_validate(data)
+
+    @classmethod
+    def _shared_page_dict(cls, row: sqlite3.Row) -> dict:
+        return cls._shared_page_model(row).model_dump(mode="json")
+
+    @staticmethod
+    def _candidate_source_dict(row: sqlite3.Row) -> dict:
+        return SessionCandidateSource.model_validate(dict(row)).model_dump(mode="json")
 
     def delete_session(self, session_id: str) -> None:
         self._require_session(session_id)

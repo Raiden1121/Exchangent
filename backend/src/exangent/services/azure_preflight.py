@@ -30,7 +30,14 @@ CAPABILITY_SETTINGS = {
         "azure_openai",
         (*SERVICE_SETTINGS["azure_openai"], "AZURE_EMBEDDING_DEPLOYMENT"),
     ),
-    "foundry_web_search": ("foundry_project", SERVICE_SETTINGS["foundry_project"]),
+    "foundry_web_search": (
+        "foundry_project",
+        (*SERVICE_SETTINGS["foundry_project"], "AZURE_CHAT_DEPLOYMENT"),
+    ),
+    "foundry_agent_function_calling": (
+        "foundry_project",
+        (*SERVICE_SETTINGS["foundry_project"], "AZURE_CHAT_DEPLOYMENT"),
+    ),
 }
 
 

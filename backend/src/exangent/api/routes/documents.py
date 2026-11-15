@@ -441,7 +441,10 @@ def review_document(
                 "notes_text": entry.notes_text.strip(),
                 "home_reviewed": entry.confirmed,
                 "host_verified": False,
-                "official_url": None,
+                # Keep the hyperlink extracted from this candidate's PDF row. It
+                # is immutable review provenance; approval still checks that the
+                # fetched page has this exact canonical URL.
+                "official_url": original.official_url,
                 "review_issues": [] if entry.confirmed else original.review_issues,
                 "requirements": entry.requirements,
             }

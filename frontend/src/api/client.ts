@@ -120,6 +120,83 @@ export interface AdvisorSummaryRequest {
   preferences: { factors: PreferenceFactor[] }
 }
 
+export interface RequirementEvidence {
+  kind: 'home_pdf' | 'host_web' | 'geo_reference'
+  title: string
+  excerpt: string
+  page?: number | null
+  url?: string | null
+  observed_at?: string | null
+  source_version?: string | null
+  source_sha256?: string | null
+}
+
+export interface EligibilityRequirement {
+  side: 'home' | 'host'
+  field: string | null
+  operator: string | null
+  value: unknown
+  evidence: RequirementEvidence
+  mandatory: boolean
+  source_id?: string | null
+  all_of?: EligibilityRequirement[] | null
+  any_of?: EligibilityRequirement[] | null
+}
+
+export interface DocumentCandidate {
+  id: string
+  name: string
+  document_id: string
+  source_page: number | null
+  country: string
+  program: string
+  quota: string
+  language_text: string
+  notes_text: string
+  raw_cells: Record<string, string>
+  source_cells: Array<Record<string, unknown>>
+  review_issues: string[]
+  source_filename: string
+  home_reviewed: boolean
+  host_verified: boolean
+  official_url: string | null
+  requirements: EligibilityRequirement[]
+}
+
+export interface DocumentUploadResponse {
+  document_id: string
+  filename: string
+  page_count: number
+  status: string
+  candidates: DocumentCandidate[]
+  review_issues: string[]
+  home_requirements: EligibilityRequirement[]
+  rule_drafting_status: string
+  review_revision: number
+}
+
+export interface CandidateReviewEntry {
+  id: string
+  name: string
+  source_page: number | null
+  country: string
+  program: string
+  quota: string
+  language_text: string
+  notes_text: string
+  confirmed: boolean
+  requirements: EligibilityRequirement[]
+}
+
+export interface DocumentReviewRequest {
+  candidates: CandidateReviewEntry[]
+  home_requirements: EligibilityRequirement[]
+}
+
+export const MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024
+export const MAX_DOCUMENTS_PER_SESSION = 5
+export const MAX_PAGES_PER_SESSION = 50
+
 export const SESSION_STORAGE_KEY = 'exangent.sessionId'
 
 let pendingSessionRequest: Promise<ApiResult<SessionResponse>> | null = null
@@ -221,6 +298,39 @@ export function confirmAdvisorSummary(
     'PUT',
     request,
   )
+}
+
+/** Upload one PDF and return the extracted rows that still need human review. */
+export function uploadDocument(sessionId: string, file: File) {
+  const body = new FormData()
+  body.append('file', file)
+  return requestJson<DocumentUploadResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/documents`,
+    { method: 'POST', body },
+  )
+}
+
+/** Save the edited row set; only entries with confirmed=true become reviewed. */
+export function reviewDocument(
+  sessionId: string,
+  documentId: string,
+  request: DocumentReviewRequest,
+) {
+  return jsonRequest<DocumentUploadResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/review`,
+    'PUT',
+    request,
+  )
+}
+
+/** Local API URL for the session-owned source PDF, optionally opened at a page. */
+export function documentFileUrl(
+  sessionId: string,
+  documentId: string,
+  page?: number | null,
+): string {
+  const path = `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/file`
+  return page === undefined || page === null ? path : `${path}#page=${page}`
 }
 
 export type ApiResult<T> =

@@ -180,7 +180,7 @@ export default function App() {
           error={summaryError}
           onConfirm={confirmSummary}
         />
-        <DocumentReview />
+        <DocumentReview sessionId={sessionId} />
         <Recommendations />
         <Chat />
       </div>

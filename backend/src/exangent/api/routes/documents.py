@@ -512,4 +512,5 @@ def get_document_file(
         path,
         media_type="application/pdf",
         filename=document["filename"],
+        content_disposition_type="inline",
     )

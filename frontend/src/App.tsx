@@ -15,7 +15,6 @@ import {
   type ReviewedCandidateSummary,
 } from './api/client'
 import { AdvisorInterview } from './components/AdvisorInterview'
-import { AdvisorSummary } from './components/AdvisorSummary'
 import { Chat } from './components/Chat'
 import { DocumentReview } from './components/DocumentReview'
 import { ResearchProgress } from './components/ResearchProgress'
@@ -24,7 +23,7 @@ import { deriveWorkflow, documentRevisionSignature, workflowIds, type WorkflowDo
 
 const stepDetails = [
   { id: 'upload', label: '上傳資料', detail: '提供交換校與名額清單', icon: Upload },
-  { id: 'review', label: '核對學校', detail: '確認擷取出的學校列', icon: ClipboardCheck },
+  { id: 'review', label: '選擇學校', detail: '篩選並選擇有興趣的學校', icon: ClipboardCheck },
   { id: 'interview', label: '申請訪談', detail: '整理條件與偏好', icon: MessageCircle },
   { id: 'research', label: '查找官網', detail: '檢查官方資格資訊', icon: Search },
   { id: 'results', label: '推薦結果', detail: '比較原因與資料來源', icon: GraduationCap },
@@ -58,6 +57,7 @@ export default function App() {
   const [reviewedCandidates, setReviewedCandidates] = useState<ReviewedCandidateSummary[]>([])
   const [documents, setDocuments] = useState<WorkflowDocument[]>([])
   const [documentsLoaded, setDocumentsLoaded] = useState(false)
+  const [uploadRunning, setUploadRunning] = useState(false)
   const [activeStep, setActiveStep] = useState<WorkflowId>('upload')
   const [stepInitialized, setStepInitialized] = useState(false)
   const [researchDocumentKey, setResearchDocumentKey] = useState<string | null>(null)
@@ -74,6 +74,7 @@ export default function App() {
   const researchDocumentsMatch = researchDocumentKey === null || researchDocumentKey === currentDocumentKey
   const steps = deriveWorkflow({
     documents,
+    uploadRunning,
     reviewedCount: reviewedCandidates.length,
     advisor: advisorState,
     researchDocumentsMatch,
@@ -190,7 +191,7 @@ export default function App() {
       return false
     }
     setAdvisorState(result.data)
-    return true
+    return !result.data.service_error
   }
 
   async function confirmSummary(request: AdvisorSummaryRequest): Promise<boolean> {
@@ -257,6 +258,7 @@ export default function App() {
     setReviewedCandidates([])
     setDocuments([])
     setDocumentsLoaded(false)
+    setUploadRunning(false)
     setActiveStep('upload')
     setStepInitialized(false)
     setResearchDocumentKey(null)
@@ -386,7 +388,7 @@ export default function App() {
           {activeStep === 'interview' && activeStepStatus.state !== 'locked' && (
             <aside className="privacy-notice interview-privacy" role="note" aria-label="Azure 資料使用說明">
               <strong>作答前請先了解資料如何使用</strong>
-              <p>原始回答會傳送至 Azure Language 執行 PII／NER；遮蔽後文字會傳送至 Foundry Agent，當中仍可能包含 GPA 與檢定分數。只有你確認的摘要才可作為後續研究資料。</p>
+              <p>原始回答會傳送至 Azure Language 執行 PII／NER；遮蔽後的回答與欄位狀態會傳送至 Foundry Agent，仍可能包含 GPA 與檢定分數。只有你在對話中確認的需求才會用於後續研究。</p>
             </aside>
           )}
 
@@ -401,14 +403,13 @@ export default function App() {
             )}
 
             <div hidden={!(activeStep === 'upload' || activeStep === 'review') || activeStepStatus.state === 'locked'}>
-              <DocumentReview sessionId={sessionId} mode={activeStep === 'review' ? 'review' : 'upload'} onReviewedCandidatesChange={setReviewedCandidates} onDocumentsChange={handleDocumentsChange} />
+              <DocumentReview sessionId={sessionId} mode={activeStep === 'review' ? 'review' : 'upload'} onReviewedCandidatesChange={setReviewedCandidates} onDocumentsChange={handleDocumentsChange} onUploadStateChange={setUploadRunning} />
             </div>
             <div className="interview-step" hidden={activeStep !== 'interview' || activeStepStatus.state === 'locked'}>
-              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError} onTurn={sendTurn} />
-              {(advisorState?.phase === 'review' || Boolean(advisorState?.confirmed_at)) && <AdvisorSummary state={advisorState} busy={busy} saving={busyAction === 'summary'} error={summaryError} onConfirm={confirmSummary} />}
+              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} />
             </div>
             <div className="research-step" hidden={activeStep !== 'research' || activeStepStatus.state === 'locked'}>
-              {advisorState?.phase === 'follow_up' && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError} onTurn={sendTurn} title="補充資格資料" />}
+              {(advisorState?.phase === 'follow_up' || (advisorState?.phase === 'ready' && advisorState.pending_confirmation) || (advisorState?.phase === 'intake' && advisorState.confirmed_at && advisorState.pending_confirmation)) && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} title="補充資格資料" />}
               <ResearchProgress sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} onAdvisorStateRefresh={refreshAdvisorState} onResearchStart={rememberResearchDocuments} documentsChanged={!researchDocumentsMatch} />
             </div>
             <div className="results-step" hidden={activeStep !== 'results' || activeStepStatus.state === 'locked'}>

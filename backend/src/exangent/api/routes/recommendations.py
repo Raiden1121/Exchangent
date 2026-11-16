@@ -442,6 +442,8 @@ def get_recommendations(
             state.phase != "ready"
             or state.research_status != "complete"
             or state.research_revision != state.summary_revision
+            or state.pending_confirmation
+            or (state.confirmed_revision is not None and state.confirmed_revision != state.summary_revision)
         ):
             raise HTTPException(
                 status_code=409,

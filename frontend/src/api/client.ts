@@ -98,6 +98,9 @@ export interface AdvisorResponse {
   unresolved: string[]
   turn_count: number
   summary_revision: number
+  confirmed_revision?: number | null
+  pending_confirmation?: boolean
+  retry_available?: boolean
   confirmed_at: string | null
   confirmed_facts: ProfileFacts | null
   confirmed_preferences: { factors: PreferenceFactor[] } | null
@@ -110,6 +113,7 @@ export interface AdvisorTurnRequest {
   answer?: string
   skip?: boolean
   revise_field?: AdvisorSlot
+  retry?: boolean
 }
 
 export interface AdvisorSummaryRequest {

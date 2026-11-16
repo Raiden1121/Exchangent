@@ -127,9 +127,12 @@ export function ResearchProgress({
   const summaryConfirmed = Boolean(
     advisorState?.confirmed_at &&
       advisorState.confirmed_facts &&
-      advisorState.confirmed_preferences,
+      advisorState.confirmed_preferences &&
+      !advisorState.pending_confirmation &&
+      (advisorState.confirmed_revision == null ||
+        advisorState.confirmed_revision === advisorState.summary_revision),
   )
-  const followUpPending = advisorState?.phase === 'follow_up'
+  const followUpPending = advisorState?.phase === 'follow_up' || advisorState?.phase === 'intake'
   const researchRunning =
     advisorState?.phase === 'research' && advisorState.research_status === 'running'
   const canStart = Boolean(

@@ -15,6 +15,7 @@ export interface WorkflowDocument {
 
 export interface WorkflowInput {
   documents: WorkflowDocument[]
+  uploadRunning?: boolean
   reviewedCount: number
   advisor: {
     confirmed_at: string | null
@@ -22,6 +23,9 @@ export interface WorkflowInput {
     confirmed_preferences: unknown
     phase: string
     research_status: string
+    pending_confirmation?: boolean
+    confirmed_revision?: number | null
+    summary_revision?: number
   } | null
   researchDocumentsMatch?: boolean
 }
@@ -40,15 +44,19 @@ export function documentRevisionSignature(documents: WorkflowDocument[]): string
 }
 
 export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
-  const hasUpload = input.documents.length > 0
+  const hasUpload = !input.uploadRunning && input.documents.some((document) =>
+    ['review_required', 'needs_manual_review', 'reviewed'].includes(document.status))
   const hasReviewedSchool = input.reviewedCount > 0
   const summaryConfirmed = Boolean(
     input.advisor?.confirmed_at &&
       input.advisor.confirmed_facts &&
-      input.advisor.confirmed_preferences,
+      input.advisor.confirmed_preferences &&
+      !(input.advisor.phase === 'review' && input.advisor.pending_confirmation),
   )
   const researchComplete = Boolean(
     summaryConfirmed &&
+      !input.advisor?.pending_confirmation &&
+      (input.advisor?.confirmed_revision == null || input.advisor.confirmed_revision === input.advisor.summary_revision) &&
       hasReviewedSchool &&
       input.advisor?.phase === 'ready' &&
       input.advisor.research_status === 'complete' &&
@@ -57,8 +65,8 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
   const completed = [hasUpload, hasReviewedSchool, summaryConfirmed, researchComplete, false]
   const reasons = [
     null,
-    '請先上傳交換校或名額清單 PDF。',
-    '請先核對並儲存至少一列學校資料。',
+    '請先完成交換校或名額清單 PDF 的分析。',
+    '請先選擇並儲存至少一間有興趣的學校。',
     '請先完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false
       ? '學校資料已變更，請重新查找官方資訊。'
@@ -67,8 +75,8 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
         : '請先完成官方資料研究與必要的資格補問。',
   ]
   const currentReasons = [
-    '請上傳交換校或名額清單 PDF。',
-    '請核對並儲存至少一列學校資料。',
+    input.uploadRunning ? '請等待所有 PDF 完成分析。' : '請上傳並分析交換校或名額清單 PDF。',
+    '請選擇並儲存至少一間有興趣的學校。',
     '請完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false
       ? '學校資料已變更，請重新查找官方資訊。'

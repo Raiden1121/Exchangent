@@ -161,6 +161,18 @@ class Store:
                     UNIQUE(session_id, sequence),
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS pending_advisor_turns (
+                    session_id TEXT PRIMARY KEY,
+                    question TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    raw_text TEXT,
+                    redacted_text TEXT,
+                    skipped INTEGER NOT NULL DEFAULT 0,
+                    revise_field TEXT,
+                    expected_turn_count INTEGER NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS research_jobs (
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -422,19 +434,22 @@ class Store:
         state: dict,
         *,
         expected_summary_revision: int | None = None,
+        expected_turn_count: int | None = None,
     ) -> None:
         self._require_session(session_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if expected_summary_revision is not None:
+            if expected_summary_revision is not None or expected_turn_count is not None:
                 current = db.execute(
                     "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
                 ).fetchone()
                 if current is None:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
-                current_revision = json.loads(current["data"]).get("summary_revision")
-                if current_revision != expected_summary_revision:
+                current_state = json.loads(current["data"])
+                if expected_summary_revision is not None and current_state.get("summary_revision") != expected_summary_revision:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
+                if expected_turn_count is not None and current_state.get("turn_count") != expected_turn_count:
+                    raise AdvisorConcurrencyError("advisor turn state changed concurrently")
             db.execute(
                 "INSERT INTO advisor_states(session_id, data) VALUES (?,?) "
                 "ON CONFLICT(session_id) DO UPDATE SET data=excluded.data, "
@@ -453,6 +468,122 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_pending_advisor_turn(self, session_id: str) -> dict | None:
+        self._require_session(session_id)
+        with self._db() as db:
+            row = db.execute(
+                "SELECT question, field, raw_text, redacted_text, skipped, "
+                "revise_field, expected_turn_count FROM pending_advisor_turns WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_pending_advisor_turn(
+        self,
+        session_id: str,
+        turn: dict,
+        state: dict,
+        *,
+        expected_turn_count: int,
+        expected_summary_revision: int | None = None,
+    ) -> None:
+        """Persist a failed submission without advancing completed-turn history."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT COUNT(*) AS count FROM advisor_turns WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if int(row["count"]) != expected_turn_count or state.get("turn_count") != expected_turn_count:
+                raise AdvisorConcurrencyError("advisor turn state changed concurrently")
+            if expected_summary_revision is not None:
+                current = db.execute(
+                    "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+                ).fetchone()
+                if current is None or json.loads(current["data"]).get("summary_revision") != expected_summary_revision:
+                    raise AdvisorConcurrencyError("advisor summary state changed concurrently")
+            db.execute(
+                "INSERT INTO pending_advisor_turns(session_id, question, field, raw_text, "
+                "redacted_text, skipped, revise_field, expected_turn_count) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET question=excluded.question, "
+                "field=excluded.field, raw_text=excluded.raw_text, redacted_text=excluded.redacted_text, "
+                "skipped=excluded.skipped, revise_field=excluded.revise_field, "
+                "expected_turn_count=excluded.expected_turn_count, created_at=CURRENT_TIMESTAMP",
+                (
+                    session_id, turn["question"], turn["field"], turn.get("raw_text"),
+                    turn.get("redacted_text"), 1 if turn.get("skipped") else 0,
+                    turn.get("revise_field"), expected_turn_count,
+                ),
+            )
+            db.execute(
+                "UPDATE advisor_states SET data=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=?",
+                (json.dumps(state, ensure_ascii=False, allow_nan=False), session_id),
+            )
+
+    def recover_failed_advisor_turn(self, session_id: str) -> dict | None:
+        """Move one legacy failed completed turn to pending, atomically and once."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state_row = db.execute(
+                "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if state_row is None:
+                return None
+            state = json.loads(state_row["data"])
+            failed_state = (
+                state.get("agent_status") == "unavailable"
+                or bool(state.get("service_error"))
+            )
+            if (
+                not failed_state
+                or state.get("phase") not in {"review", "follow_up"}
+                or (state.get("phase") == "review" and state.get("confirmed_at"))
+                or db.execute(
+                    "SELECT 1 FROM pending_advisor_turns WHERE session_id=?", (session_id,)
+                ).fetchone() is not None
+            ):
+                return state
+            history = state.get("history") or []
+            count = state.get("turn_count", 0)
+            if not history or not count:
+                return state
+            last = history[-1]
+            row = db.execute(
+                "SELECT sequence, question, field, raw_text, redacted_text, skipped "
+                "FROM advisor_turns WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            if row is None or row["sequence"] != count or row["question"] != last.get("question") or row["field"] != last.get("field"):
+                return state
+            phase = "follow_up" if state.get("phase") == "follow_up" else "intake"
+            state.update(
+                phase=phase,
+                pending_question=row["question"],
+                pending_field=row["field"],
+                history=history[:-1],
+                turn_count=count - 1,
+                follow_up_turn_count=max(0, state.get("follow_up_turn_count", 0) - (1 if phase == "follow_up" else 0)),
+                retry_available=bool(row["raw_text"] or row["skipped"]),
+            )
+            db.execute(
+                "DELETE FROM advisor_turns WHERE session_id=? AND sequence=?", (session_id, count)
+            )
+            db.execute(
+                "INSERT INTO pending_advisor_turns(session_id, question, field, raw_text, "
+                "redacted_text, skipped, revise_field, expected_turn_count) VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO NOTHING",
+                (
+                    session_id, row["question"], row["field"], row["raw_text"],
+                    row["redacted_text"], row["skipped"], last.get("revised_field"), count - 1,
+                ),
+            )
+            db.execute(
+                "UPDATE advisor_states SET data=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=?",
+                (json.dumps(state, ensure_ascii=False, allow_nan=False), session_id),
+            )
+            return state
+
     def save_advisor_turn(
         self,
         session_id: str,
@@ -460,6 +591,7 @@ class Store:
         state: dict,
         *,
         expected_turn_count: int,
+        expected_summary_revision: int | None = None,
     ) -> None:
         """Atomically append a private turn and its corresponding state revision."""
         self._require_session(session_id)
@@ -471,6 +603,12 @@ class Store:
             ).fetchone()
             if int(row["count"]) != expected_turn_count:
                 raise AdvisorConcurrencyError("advisor turn state changed concurrently")
+            if expected_summary_revision is not None:
+                current = db.execute(
+                    "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+                ).fetchone()
+                if current is None or json.loads(current["data"]).get("summary_revision") != expected_summary_revision:
+                    raise AdvisorConcurrencyError("advisor summary state changed concurrently")
             if int(state.get("turn_count", -1)) != expected_turn_count + 1:
                 raise ValueError("advisor state turn count must advance by one")
             db.execute(
@@ -487,6 +625,7 @@ class Store:
                     turn.get("next_question"),
                 ),
             )
+            db.execute("DELETE FROM pending_advisor_turns WHERE session_id=?", (session_id,))
             db.execute(
                 "INSERT INTO advisor_states(session_id, data) VALUES (?,?) "
                 "ON CONFLICT(session_id) DO UPDATE SET data=excluded.data, "

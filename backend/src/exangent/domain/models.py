@@ -369,6 +369,13 @@ class AdvisorState(BaseModel):
     turn_count: int = 0
     follow_up_turn_count: int = 0
     summary_revision: int = 0
+    confirmed_revision: int | None = None
+    pending_confirmation: bool = False
+    retry_available: bool = False
+    revision_mode: bool = False
+    resume_question: str | None = None
+    resume_field: AdvisorSlot | None = None
+    resume_phase: Literal["intake", "follow_up"] | None = None
     confirmed_facts: ProfileFacts | None = None
     confirmed_preferences: ConfirmedPreference | None = None
     confirmed_at: datetime | None = None
@@ -384,6 +391,7 @@ class AdvisorTurnRequest(BaseModel):
     answer: str | None = Field(default=None, max_length=4000)
     skip: bool = False
     revise_field: AdvisorSlot | None = None
+    retry: bool = False
 
     @model_validator(mode="after")
     def validate_action(self) -> "AdvisorTurnRequest":
@@ -391,6 +399,8 @@ class AdvisorTurnRequest(BaseModel):
             raise ValueError("answer must not be blank")
         if self.skip and (self.answer is not None or self.revise_field is not None):
             raise ValueError("skip cannot include an answer or revision field")
+        if self.retry and (self.answer is not None or self.skip or self.revise_field is not None):
+            raise ValueError("retry cannot include another action")
         if self.revise_field is not None and self.answer is None:
             raise ValueError("revision requires an answer")
         return self
@@ -457,6 +467,8 @@ class AdvisorAgentProposal(BaseModel):
     complete: bool
     fact_updates: AdvisorFactUpdates = Field(default_factory=AdvisorFactUpdates)
     preference_factors: list[PreferenceFactor] = Field(default_factory=list)
+    clear_fields: list[AdvisorSlot] = Field(default_factory=list)
+    remove_preference_keys: list[PreferenceKey] = Field(default_factory=list)
     unresolved: list[AdvisorSlot] = Field(default_factory=list)
     tool_call_count: int = Field(default=1, ge=0)
 

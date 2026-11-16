@@ -58,7 +58,15 @@ class WebResearchService:
                 "confirmed_summary_required", "Confirm the applicant summary before research.", 409
             )
         state = AdvisorState.model_validate(state_data)
-        if state.confirmed_at is None or state.confirmed_facts is None or state.confirmed_preferences is None:
+        if (
+            state.confirmed_at is None
+            or state.confirmed_facts is None
+            or state.confirmed_preferences is None
+            or state.pending_confirmation
+            or (state.confirmed_revision is not None and state.confirmed_revision != state.summary_revision)
+            or state.phase not in {"review", "ready"}
+            or state.revision_mode
+        ):
             raise WebResearchError(
                 "confirmed_summary_required", "Confirm the applicant summary before research.", 409
             )

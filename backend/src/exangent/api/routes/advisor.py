@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi.responses import FileResponse
 
 from exangent.adapters.azure.foundry_agent import FoundryAdvisorAgent
 from exangent.adapters.azure.foundry_web import FoundryWebSearcher
@@ -8,16 +9,43 @@ from exangent.adapters.azure.language import AzureLanguageAnalyzer
 from exangent.adapters.page_reader import OfficialPageReader
 from exangent.adapters.store import Store
 from exangent.api.routes.sessions import get_store
+from exangent.config import ROOT
+from exangent.domain.language_scores import map_language_test, validate_language_test
 from exangent.domain.models import (
+    AdvisorFactsPatchRequest,
     AdvisorSummaryRequest,
     AdvisorTurnRequest,
+    AdvisorVersionRequest,
     CandidateSourceDecisionRequest,
+    LanguageTest,
+    PreferenceKey,
     ResearchRequest,
 )
 from exangent.services.advisor import AdvisorRequestError, AdvisorService
 from exangent.services.web_research import WebResearchError, WebResearchService
 
 router = APIRouter(prefix="/api/sessions/{session_id}/advisor", tags=["advisor"])
+reference_router = APIRouter(prefix="/api/reference", tags=["reference"])
+
+
+@reference_router.get("/language-comparison.pdf")
+def language_comparison_pdf() -> FileResponse:
+    return FileResponse(ROOT / "docs" / "2018language.pdf", media_type="application/pdf")
+
+
+@router.post("/language-preview")
+def preview_language_test(
+    session_id: str,
+    body: LanguageTest,
+    store: Annotated[Store, Depends(get_store)],
+) -> dict:
+    if store.get_advisor_state(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    try:
+        test = validate_language_test(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return map_language_test(test).model_dump()
 
 
 def get_advisor_service(request: Request, store: Annotated[Store, Depends(get_store)]) -> AdvisorService:
@@ -83,6 +111,62 @@ def confirm_summary(
 ) -> dict:
     try:
         return service.confirm_summary(session_id, body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+
+
+@router.patch("/facts")
+def patch_facts(
+    session_id: str,
+    body: AdvisorFactsPatchRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.patch_facts(session_id, body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+
+
+@router.delete("/preferences/{key}")
+def remove_preference_key(
+    session_id: str,
+    key: PreferenceKey,
+    body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.remove_preference_key(session_id, key, body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+
+
+@router.post("/turns/abandon")
+def abandon_pending_turn(
+    session_id: str,
+    body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.abandon_pending_turn(session_id, body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+
+
+@router.post("/continue")
+def continue_interview(
+    session_id: str,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.continue_interview(session_id)
     except AdvisorRequestError as exc:
         _raise_http(exc)
     except KeyError as exc:

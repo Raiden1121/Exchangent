@@ -17,6 +17,7 @@ export type AdvisorSlot =
   | 'home_institution'
   | 'degree'
   | 'year'
+  | 'departure_year'
   | 'major'
   | 'grade'
   | 'grade_scale'
@@ -26,7 +27,7 @@ export type AdvisorSlot =
   | 'term'
   | 'preferences'
 
-export type AdvisorQuestionField = AdvisorSlot | 'introduction'
+export type AdvisorQuestionField = AdvisorSlot | 'introduction' | 'additional_info'
 
 export type PreferenceKey =
   | 'destination'
@@ -38,9 +39,23 @@ export type PreferenceKey =
 
 export interface LanguageTest {
   exam: string
-  score: number
+  score: number | null
   sections: Record<string, number>
   taken_at: string | null
+  score_scale?: '0-120' | '1-6' | null
+  reported_legacy_total?: number | null
+}
+
+export interface LanguageReference {
+  status: 'mapped' | 'unknown'
+  language: string | null
+  level: string | null
+  basis: string | null
+  source_url: string | null
+  source_version: string | null
+  estimated: boolean
+  reason: string | null
+  section_levels: Record<string, string>
 }
 
 export interface LanguageLevel {
@@ -54,6 +69,7 @@ export interface ProfileFacts {
   home_institution: string
   degree: string
   year: number | null
+  departure_year: number | null
   major: string
   grade: number | null
   grade_scale: string
@@ -90,6 +106,7 @@ export interface AdvisorHistoryEntry {
 }
 
 export interface AdvisorResponse {
+  intake_mode?: 'legacy' | 'structured_preferences'
   phase: AdvisorPhase
   question: string | null
   question_field: AdvisorQuestionField | null
@@ -99,6 +116,7 @@ export interface AdvisorResponse {
   history: AdvisorHistoryEntry[]
   unresolved: string[]
   turn_count: number
+  can_continue_interview?: boolean
   summary_revision: number
   confirmed_revision?: number | null
   pending_confirmation?: boolean
@@ -115,13 +133,29 @@ export interface AdvisorTurnRequest {
   answer?: string
   skip?: boolean
   revise_field?: AdvisorSlot
+  revise_preference_key?: PreferenceKey
   retry?: boolean
 }
 
 export interface AdvisorSummaryRequest {
   expected_revision: number
+  expected_turn_count: number
   facts: ProfileFacts
   preferences: { factors: PreferenceFactor[] }
+}
+
+export interface AdvisorFactsPatchRequest {
+  expected_revision: number
+  expected_turn_count: number
+  changes: Partial<Pick<ProfileFacts,
+    'major' | 'degree' | 'departure_year' | 'grade' | 'grade_scale' |
+    'language_tests' | 'language_levels' | 'nationality' | 'home_institution' | 'year' | 'term'
+  >>
+}
+
+export interface AdvisorVersionRequest {
+  expected_revision: number
+  expected_turn_count: number
 }
 
 export interface RequirementEvidence {
@@ -297,6 +331,9 @@ export interface RecommendationCheck {
   requirement: EligibilityRequirement
   status: 'met' | 'unmet' | 'unknown'
   reason: string
+  reference_url?: string | null
+  reference_version?: string | null
+  reference_estimated?: boolean
   subchecks: RecommendationCheck[]
 }
 
@@ -464,6 +501,14 @@ export function submitAdvisorTurn(sessionId: string, request: AdvisorTurnRequest
   )
 }
 
+export function continueAdvisorInterview(sessionId: string) {
+  return jsonRequest<AdvisorResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/continue`,
+    'POST',
+    {},
+  )
+}
+
 export function confirmAdvisorSummary(
   sessionId: string,
   request: AdvisorSummaryRequest,
@@ -473,6 +518,28 @@ export function confirmAdvisorSummary(
     'PUT',
     request,
   )
+}
+
+export function patchAdvisorFacts(sessionId: string, request: AdvisorFactsPatchRequest) {
+  return requestJson<AdvisorResponse>(`sessions/${encodeURIComponent(sessionId)}/advisor/facts`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+  })
+}
+
+export function previewLanguageTest(sessionId: string, test: LanguageTest) {
+  return jsonRequest<LanguageReference>(
+    `sessions/${encodeURIComponent(sessionId)}/advisor/language-preview`, 'POST', test,
+  )
+}
+
+export function removeAdvisorPreference(sessionId: string, key: PreferenceKey, request: AdvisorVersionRequest) {
+  return requestJson<AdvisorResponse>(`sessions/${encodeURIComponent(sessionId)}/advisor/preferences/${encodeURIComponent(key)}`, {
+    method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+  })
+}
+
+export function abandonAdvisorTurn(sessionId: string, request: AdvisorVersionRequest) {
+  return jsonRequest<AdvisorResponse>(`sessions/${encodeURIComponent(sessionId)}/advisor/turns/abandon`, 'POST', request)
 }
 
 /** Upload one PDF and return the extracted rows that still need human review. */

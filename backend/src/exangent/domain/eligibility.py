@@ -1,5 +1,16 @@
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
+from exangent.domain.language import (
+    exam_key,
+    exam_restrictions_supported,
+    language_key,
+)
+from exangent.domain.language_scores import (
+    MappedLanguageLevel,
+    map_language_test,
+    validate_language_test,
+)
 from exangent.domain.models import (
     AdvisorSlot,
     Candidate,
@@ -11,6 +22,7 @@ from exangent.domain.models import (
     EvidenceConflict,
     HomeDocumentEvidenceState,
     HostPageEvidenceState,
+    LanguageTest,
     MissingFieldPrompt,
     Profile,
     ProfileFacts,
@@ -20,6 +32,18 @@ from exangent.domain.models import (
 from exangent.domain.sources import canonicalize_https_url
 
 _CEFR_LEVEL_RANKS = {level: rank for rank, level in enumerate(("A1", "A2", "B1", "B2", "C1", "C2"))}
+
+
+def _same_grade_scale(actual: str, expected: object) -> bool:
+    if not actual or expected in (None, ""):
+        return False
+    if actual.casefold() == str(expected).casefold():
+        return True
+    try:
+        left, right = Decimal(actual), Decimal(str(expected))
+    except InvalidOperation:
+        return False
+    return left.is_finite() and right.is_finite() and left == right
 
 
 def _compare(actual: object, operator: str, expected: object) -> str:
@@ -36,6 +60,15 @@ def _compare(actual: object, operator: str, expected: object) -> str:
         found = str(actual).casefold() in {str(item).casefold() for item in expected}
         return "met" if (found == (operator == "in")) else "unmet"
     return "unknown"
+
+
+def _degree_key(value: object) -> str:
+    normalized = str(value).strip().casefold().replace("'", "").replace("’", "")
+    return {
+        "bachelor": "bachelor", "bachelors": "bachelor", "學士": "bachelor",
+        "master": "master", "masters": "master", "碩士": "master",
+        "phd": "doctor", "doctor": "doctor", "doctoral": "doctor", "博士": "doctor",
+    }.get(normalized, normalized)
 
 
 def _status_reason(status: str) -> str:
@@ -63,39 +96,88 @@ def _combine(statuses: list[str], operator: str) -> str:
 
 
 def _check_cefr_level(requirement: Requirement, profile: Profile) -> str:
+    return _cefr_details(requirement, profile)[0]
+
+
+def _cefr_details(
+    requirement: Requirement, profile: Profile
+) -> tuple[str, LanguageTest | None, MappedLanguageLevel | None]:
     value = requirement.value
     if not isinstance(value, dict):
-        return "unknown"
+        return "unknown", None, None
 
     framework = str(value.get("framework", ""))
     language = str(value.get("language", "")).strip()
     minimum_level = str(value.get("minimum_level", "")).upper()
     if framework.casefold() != "cefr" or not language or minimum_level not in _CEFR_LEVEL_RANKS:
-        return "unknown"
+        return "unknown", None, None
     if requirement.operator not in {"eq", "gte"}:
-        return "unknown"
-
-    matching = [
-        credential
-        for credential in profile.language_levels
-        if credential.framework.casefold() == framework.casefold()
-        and credential.language.casefold() == language.casefold()
-    ]
-    if not matching:
-        return "unknown"
+        return "unknown", None, None
+    accepted = value.get("accepted_exams")
+    excluded = value.get("excluded_exams")
+    if any(
+        entry is not None and (not isinstance(entry, list) or not entry or not all(
+            isinstance(name, str) and name.strip() for name in entry
+        )) for entry in (accepted, excluded)
+    ):
+        return "unknown", None, None
+    if not exam_restrictions_supported(requirement.evidence.excerpt, accepted, excluded):
+        return "unknown", None, None
+    allowed = {exam_key(name) for name in accepted} if accepted is not None else None
+    blocked = {exam_key(name) for name in excluded} if excluded is not None else set()
 
     required_rank = _CEFR_LEVEL_RANKS[minimum_level]
-    statuses = []
-    for credential in matching:
+    statuses: list[tuple[str, LanguageTest | None, MappedLanguageLevel | None]] = []
+    for credential in profile.language_levels:
+        if credential.framework.casefold() != "cefr" or language_key(credential.language) != language_key(language):
+            continue
+        if allowed is not None or blocked:
+            statuses.append(("unknown", None, None))
+            continue
         actual_level = credential.level.upper()
         if actual_level not in _CEFR_LEVEL_RANKS:
-            statuses.append("unknown")
+            statuses.append(("unknown", None, None))
         elif requirement.operator == "eq":
-            statuses.append("met" if actual_level == minimum_level else "unmet")
+            statuses.append(("met" if actual_level == minimum_level else "unmet", None, None))
         else:
             actual_rank = _CEFR_LEVEL_RANKS[actual_level]
-            statuses.append("met" if actual_rank >= required_rank else "unmet")
-    return "met" if "met" in statuses else ("unknown" if "unknown" in statuses else "unmet")
+            statuses.append(("met" if actual_rank >= required_rank else "unmet", None, None))
+    for test in profile.language_tests:
+        key = exam_key(test.exam)
+        if (allowed is not None and key not in allowed) or key in blocked:
+            continue
+        mapped = map_language_test(test)
+        if mapped.language is None or language_key(mapped.language) != language_key(language):
+            continue
+        if mapped.status != "mapped" or mapped.level not in _CEFR_LEVEL_RANKS:
+            statuses.append(("unknown", test, mapped))
+        else:
+            rank = _CEFR_LEVEL_RANKS[mapped.level]
+            passed = mapped.level == minimum_level if requirement.operator == "eq" else rank >= required_rank
+            statuses.append(("met" if passed else "unmet", test, mapped))
+    for desired in ("met", "unknown", "unmet"):
+        for outcome in statuses:
+            if outcome[0] == desired:
+                return outcome
+    return "unknown", None, None
+
+
+def _language_check_details(
+    requirement: Requirement, profile: Profile, status: str
+) -> tuple[str, str | None, str | None, bool]:
+    reason = _status_reason(status)
+    value = requirement.value
+    if requirement.field != "language" or not isinstance(value, dict) or "framework" not in value:
+        return reason, None, None, False
+    _, test, mapped = _cefr_details(requirement, profile)
+    if test is None or mapped is None or mapped.status != "mapped":
+        return reason, None, None, False
+    name = {"toeic_lr": "TOEIC", "toefl_ibt": "TOEFL iBT", "toefl_itp": "TOEFL ITP",
+            "ielts": "IELTS", "tfi": "TFI"}.get(exam_key(test.exam), test.exam)
+    suffix = "（總分估計）" if mapped.estimated else ""
+    score_label = f" {test.score:g}" if test.score is not None else ""
+    reason += f"；{name}{score_label} → CEFR {mapped.level} 參考級別{suffix}（{mapped.source_version}）"
+    return reason, mapped.source_url, mapped.source_version, mapped.estimated
 
 
 def _check_language_exam(requirement: Requirement, profile: Profile) -> str:
@@ -106,14 +188,40 @@ def _check_language_exam(requirement: Requirement, profile: Profile) -> str:
     exam = str(value.get("exam", "")).strip()
     if not exam or requirement.operator is None:
         return "unknown"
-    matching = [test for test in profile.language_tests if test.exam.casefold() == exam.casefold()]
+    matching = [test for test in profile.language_tests if exam_key(test.exam) == exam_key(exam)]
     if not matching:
         return "unknown"
 
     statuses = []
     for test in matching:
-        outcome = _compare(test.score, requirement.operator, value.get("score"))
+        try:
+            test = validate_language_test(test)
+        except ValueError:
+            statuses.append("unknown")
+            continue
+        actual = test.score
+        if exam_key(exam) == "toefl_ibt":
+            required_scale = value.get("score_scale")
+            if required_scale is None:
+                try:
+                    required_scale = "0-120" if float(value.get("score")) > 6 else None
+                except (TypeError, ValueError):
+                    required_scale = None
+            test_scale = test.score_scale or ("0-120" if test.score is not None and test.score > 6 else None)
+            if required_scale is None or test_scale is None:
+                statuses.append("unknown")
+                continue
+            if test_scale != required_scale:
+                if test_scale == "1-6" and required_scale == "0-120" and not value.get("sections"):
+                    actual = test.reported_legacy_total
+                else:
+                    statuses.append("unknown")
+                    continue
         sections = value.get("sections", {})
+        outcome = (
+            "met" if value.get("score") is None and isinstance(sections, dict) and sections else
+            _compare(actual, requirement.operator, value.get("score"))
+        )
         if not isinstance(sections, dict):
             return "unknown"
         for section, minimum in sections.items():
@@ -136,11 +244,18 @@ def _check_leaf(requirement: Requirement, profile: Profile) -> str:
         return _check_language_exam(requirement, profile)
     elif field == "grade":
         value = requirement.value
-        if not isinstance(value, dict) or profile.grade_scale.casefold() != str(value.get("scale", "")).casefold():
+        if not isinstance(value, dict) or not _same_grade_scale(profile.grade_scale, value.get("scale")):
             return "unknown"
         return _compare(profile.grade, requirement.operator, value.get("minimum"))
     elif field == "unparsed":
         return "unknown"
+    elif field == "degree" and requirement.operator in {"eq", "in", "not_in"}:
+        expected = requirement.value
+        if isinstance(expected, list):
+            expected = [_degree_key(item) for item in expected]
+        else:
+            expected = _degree_key(expected)
+        return _compare(_degree_key(profile.degree), requirement.operator, expected)
     return _compare(getattr(profile, field, None), requirement.operator, requirement.value)
 
 
@@ -233,10 +348,16 @@ def _check(requirement: Requirement, profile: Profile) -> RequirementCheck:
     else:
         subchecks = []
         status = _check_leaf(requirement, profile)
+    reason, reference_url, reference_version, reference_estimated = _language_check_details(
+        requirement, profile, status
+    ) if not subchecks else (_status_reason(status), None, None, False)
     return RequirementCheck(
         requirement=requirement,
         status=status,
-        reason=_status_reason(status),
+        reason=reason,
+        reference_url=reference_url,
+        reference_version=reference_version,
+        reference_estimated=reference_estimated,
         subchecks=subchecks,
     )
 
@@ -679,10 +800,17 @@ def _requirement_checks(
         status = "unknown"
     else:
         status = _check_leaf(requirement, facts)
+    reason, reference_url, reference_version, reference_estimated = (
+        _language_check_details(requirement, facts, status)
+        if trusted else (trust_reason, None, None, False)
+    )
     return RequirementCheck(
         requirement=requirement,
         status=status,
-        reason=_status_reason(status) if trusted else trust_reason,
+        reason=reason,
+        reference_url=reference_url,
+        reference_version=reference_version,
+        reference_estimated=reference_estimated,
     )
 
 
@@ -697,22 +825,24 @@ def _missing_slots(requirement: Requirement, facts: ProfileFacts) -> list[Adviso
         value = requirement.value if isinstance(requirement.value, dict) else {}
         if facts.grade is None:
             return ["grade"]
-        if not facts.grade_scale or facts.grade_scale.casefold() != str(value.get("scale", "")).casefold():
+        if not _same_grade_scale(facts.grade_scale, value.get("scale")):
             return ["grade_scale"]
         return []
     if field == "language":
         value = requirement.value if isinstance(requirement.value, dict) else {}
         if "framework" in value:
+            if _check_cefr_level(requirement, facts) != "unknown":
+                return []
             language = str(value.get("language", "")).casefold()
             framework = str(value.get("framework", "CEFR")).casefold()
             if not any(
-                item.framework.casefold() == framework and item.language.casefold() == language
+                item.framework.casefold() == framework and language_key(item.language) == language_key(language)
                 for item in facts.language_levels
             ):
-                return ["language_levels"]
+                return ["language_tests" if value.get("accepted_exams") else "language_levels"]
             return []
-        exam = str(value.get("exam", "")).casefold()
-        matching = [item for item in facts.language_tests if item.exam.casefold() == exam]
+        exam = exam_key(str(value.get("exam", "")))
+        matching = [item for item in facts.language_tests if exam_key(item.exam) == exam]
         if not matching:
             return ["language_tests"]
         sections = value.get("sections", {})

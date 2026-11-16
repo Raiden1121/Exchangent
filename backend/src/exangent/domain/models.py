@@ -135,9 +135,11 @@ class DocumentReviewRequest(BaseModel):
 
 class LanguageTest(BaseModel):
     exam: str
-    score: float
+    score: float | None = None
     sections: dict[str, float] = Field(default_factory=dict)
     taken_at: str | None = None
+    score_scale: Literal["0-120", "1-6"] | None = None
+    reported_legacy_total: float | None = None
 
 
 class LanguageLevel(BaseModel):
@@ -159,6 +161,7 @@ class ProfileFacts(BaseModel):
     home_institution: str = ""
     degree: str = ""
     year: int | None = None
+    departure_year: int | None = Field(default=None, ge=1000, le=9999)
     major: str = ""
     grade: float | None = None
     grade_scale: str = ""
@@ -185,6 +188,7 @@ AdvisorSlot = Literal[
     "home_institution",
     "degree",
     "year",
+    "departure_year",
     "major",
     "grade",
     "grade_scale",
@@ -194,7 +198,7 @@ AdvisorSlot = Literal[
     "term",
     "preferences",
 ]
-AdvisorQuestionSlot = AdvisorSlot | Literal["introduction"]
+AdvisorQuestionSlot = AdvisorSlot | Literal["introduction", "additional_info"]
 
 
 class HomeDocumentEvidenceState(BaseModel):
@@ -361,6 +365,7 @@ class AdvisorServiceError(BaseModel):
 class AdvisorState(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    intake_mode: Literal["legacy", "structured_preferences"] = "legacy"
     phase: Literal["intake", "review", "research", "follow_up", "ready"] = "intake"
     pending_question: str | None = None
     pending_field: AdvisorQuestionSlot | None = None
@@ -376,6 +381,7 @@ class AdvisorState(BaseModel):
     pending_confirmation: bool = False
     retry_available: bool = False
     revision_mode: bool = False
+    revision_preference_key: PreferenceKey | None = None
     resume_question: str | None = None
     resume_field: AdvisorQuestionSlot | None = None
     resume_phase: Literal["intake", "follow_up"] | None = None
@@ -394,6 +400,7 @@ class AdvisorTurnRequest(BaseModel):
     answer: str | None = Field(default=None, max_length=4000)
     skip: bool = False
     revise_field: AdvisorSlot | None = None
+    revise_preference_key: PreferenceKey | None = None
     retry: bool = False
 
     @model_validator(mode="after")
@@ -406,6 +413,8 @@ class AdvisorTurnRequest(BaseModel):
             raise ValueError("retry cannot include another action")
         if self.revise_field is not None and self.answer is None:
             raise ValueError("revision requires an answer")
+        if self.revise_preference_key is not None and self.revise_field != "preferences":
+            raise ValueError("preference key requires a preference revision")
         return self
 
 
@@ -413,8 +422,42 @@ class AdvisorSummaryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int = Field(ge=0)
+    expected_turn_count: int = Field(ge=0)
     facts: ProfileFacts
     preferences: ConfirmedPreference
+
+
+class AdvisorFormFactChanges(BaseModel):
+    """Fields owned by the Step 3 form; model_fields_set distinguishes clear from omitted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    major: str | None = None
+    degree: str | None = None
+    departure_year: int | None = Field(default=None, ge=1000, le=9999)
+    grade: float | None = None
+    grade_scale: str | None = None
+    language_tests: list[LanguageTest] | None = None
+    language_levels: list[LanguageLevel] | None = None
+    nationality: str | None = None
+    home_institution: str | None = None
+    year: int | None = Field(default=None, ge=1)
+    term: str | None = None
+
+
+class AdvisorFactsPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=0)
+    expected_turn_count: int = Field(ge=0)
+    changes: AdvisorFormFactChanges
+
+
+class AdvisorVersionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=0)
+    expected_turn_count: int = Field(ge=0)
 
 
 class ResearchRequest(BaseModel):
@@ -451,6 +494,7 @@ class AdvisorFactUpdates(BaseModel):
     home_institution: str | None = None
     degree: str | None = None
     year: int | None = None
+    departure_year: int | None = Field(default=None, ge=1000, le=9999)
     major: str | None = None
     grade: float | None = None
     grade_scale: str | None = None
@@ -469,6 +513,7 @@ class AdvisorAgentProposal(BaseModel):
     question_field: AdvisorSlot | None
     complete: bool
     fact_updates: AdvisorFactUpdates = Field(default_factory=AdvisorFactUpdates)
+    fact_evidence: dict[AdvisorSlot, str] = Field(default_factory=dict)
     preference_factors: list[PreferenceFactor] = Field(default_factory=list)
     clear_fields: list[AdvisorSlot] = Field(default_factory=list)
     remove_preference_keys: list[PreferenceKey] = Field(default_factory=list)
@@ -510,6 +555,9 @@ class RequirementCheck(BaseModel):
     requirement: Requirement
     status: Literal["met", "unmet", "unknown"]
     reason: str
+    reference_url: str | None = None
+    reference_version: str | None = None
+    reference_estimated: bool = False
     subchecks: list["RequirementCheck"] = Field(default_factory=list)
 
 

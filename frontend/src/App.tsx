@@ -3,18 +3,28 @@ import { ArrowLeft, ArrowRight, Check, ClipboardCheck, GraduationCap, Lock, Mess
 
 import {
   clearStoredSession,
+  abandonAdvisorTurn,
+  continueAdvisorInterview,
   confirmAdvisorSummary,
   deleteSession,
   ensureSession,
   loadAdvisorState,
+  patchAdvisorFacts,
+  previewLanguageTest,
+  removeAdvisorPreference,
   submitAdvisorTurn,
   type AdvisorResponse,
+  type AdvisorFactsPatchRequest,
+  type LanguageTest,
   type AdvisorSummaryRequest,
   type AdvisorTurnRequest,
+  type PreferenceKey,
   type ApiFailure,
+  type LanguageReference,
   type ReviewedCandidateSummary,
 } from './api/client'
 import { AdvisorInterview } from './components/AdvisorInterview'
+import { AdvisorFactsForm } from './components/AdvisorFactsForm'
 import { Chat } from './components/Chat'
 import { DocumentReview } from './components/DocumentReview'
 import { ResearchProgress } from './components/ResearchProgress'
@@ -53,6 +63,8 @@ function readableError(error: ApiFailure): string {
 
 export default function App() {
   const sessionEpoch = useRef(0)
+  const deleteButtonRef = useRef<HTMLButtonElement>(null)
+  const deleteCancelRef = useRef<HTMLButtonElement>(null)
   const [advisorState, setAdvisorState] = useState<AdvisorResponse | null>(null)
   const [reviewedCandidates, setReviewedCandidates] = useState<ReviewedCandidateSummary[]>([])
   const [documents, setDocuments] = useState<WorkflowDocument[]>([])
@@ -63,9 +75,18 @@ export default function App() {
   const [researchDocumentKey, setResearchDocumentKey] = useState<string | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [busyAction, setBusyAction] = useState<'turn' | 'summary' | null>(null)
+  const [busyAction, setBusyAction] = useState<'turn' | 'summary' | 'continue' | 'facts' | 'preference' | 'abandon' | null>(null)
+  const [factsDirty, setFactsDirty] = useState(false)
+  const [factsError, setFactsError] = useState<string | null>(null)
   const busy = busyAction !== null
+  const previewTest = useCallback(async (test: LanguageTest): Promise<LanguageReference | null> => {
+    if (!sessionId) return null
+    const result = await previewLanguageTest(sessionId, test)
+    return result.ok ? result.data : null
+  }, [sessionId])
   const [resetting, setResetting] = useState(false)
+  const [deleteConfirmationOpen, setDeleteConfirmationOpen] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [resetNotice, setResetNotice] = useState<string | null>(null)
   const [pageError, setPageError] = useState<string | null>(null)
   const [turnError, setTurnError] = useState<string | null>(null)
@@ -82,6 +103,33 @@ export default function App() {
   const activeStepStatus = steps.find((step) => step.id === activeStep) ?? steps[0]
   const firstPending = steps.find((step) => step.state === 'current') ?? steps[0]
 
+  useEffect(() => {
+    if (deleteConfirmationOpen) deleteCancelRef.current?.focus()
+  }, [deleteConfirmationOpen])
+
+  function closeDeleteConfirmation() {
+    setDeleteConfirmationOpen(false)
+    deleteButtonRef.current?.focus()
+  }
+
+  function clearSessionView(oldSessionId: string) {
+    setLoading(true)
+    setSessionId(null)
+    setAdvisorState(null)
+    setFactsDirty(false)
+    setFactsError(null)
+    setReviewedCandidates([])
+    setDocuments([])
+    setDocumentsLoaded(false)
+    setUploadRunning(false)
+    setActiveStep('upload')
+    setStepInitialized(false)
+    setResearchDocumentKey(null)
+    window.sessionStorage.removeItem(`exangent.step.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.researchDocuments.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.researchJob.${oldSessionId}`)
+  }
+
   const handleDocumentsChange = useCallback((items: WorkflowDocument[], loaded: boolean) => {
     setDocuments(items)
     setDocumentsLoaded(loaded)
@@ -97,6 +145,10 @@ export default function App() {
   }, [advisorState, documentsLoaded, firstPending.id, sessionId, stepInitialized])
 
   function openStep(step: WorkflowId) {
+    if (activeStep === 'interview' && step !== 'interview' && factsDirty) {
+      setFactsError('申請事實尚未儲存，請先儲存或還原。')
+      return
+    }
     setActiveStep(step)
     if (sessionId) window.sessionStorage.setItem(`exangent.step.${sessionId}`, step)
     document.getElementById('workflow-content')?.focus()
@@ -194,6 +246,58 @@ export default function App() {
     return !result.data.service_error
   }
 
+  async function saveFacts(request: AdvisorFactsPatchRequest): Promise<boolean> {
+    if (!sessionId) return false
+    const requestEpoch = sessionEpoch.current
+    setBusyAction('facts')
+    setFactsError(null)
+    const result = await patchAdvisorFacts(sessionId, request)
+    if (sessionEpoch.current !== requestEpoch) return false
+    setBusyAction(null)
+    if (!result.ok) {
+      setFactsError(readableError(result.error))
+      return false
+    }
+    setAdvisorState(result.data)
+    return true
+  }
+
+  async function removePreference(key: PreferenceKey): Promise<boolean> {
+    if (!sessionId || !advisorState) return false
+    const requestEpoch = sessionEpoch.current
+    setBusyAction('preference')
+    setTurnError(null)
+    const result = await removeAdvisorPreference(sessionId, key, {
+      expected_revision: advisorState.summary_revision, expected_turn_count: advisorState.turn_count,
+    })
+    if (sessionEpoch.current !== requestEpoch) return false
+    setBusyAction(null)
+    if (!result.ok) {
+      setTurnError(readableError(result.error))
+      return false
+    }
+    setAdvisorState(result.data)
+    return true
+  }
+
+  async function abandonPendingTurn(): Promise<boolean> {
+    if (!sessionId || !advisorState) return false
+    const requestEpoch = sessionEpoch.current
+    setBusyAction('abandon')
+    setTurnError(null)
+    const result = await abandonAdvisorTurn(sessionId, {
+      expected_revision: advisorState.summary_revision, expected_turn_count: advisorState.turn_count,
+    })
+    if (sessionEpoch.current !== requestEpoch) return false
+    setBusyAction(null)
+    if (!result.ok) {
+      setTurnError(readableError(result.error))
+      return false
+    }
+    setAdvisorState(result.data)
+    return true
+  }
+
   async function confirmSummary(request: AdvisorSummaryRequest): Promise<boolean> {
     if (!sessionId) {
       setSummaryError('尚未建立工作階段，請先重新載入頁面。')
@@ -212,12 +316,33 @@ export default function App() {
       return false
     }
     setAdvisorState(result.data)
+    openStep('research')
+    return true
+  }
+
+  async function continueInterview(): Promise<boolean> {
+    if (!sessionId) {
+      setTurnError('尚未建立工作階段，請先重新載入頁面。')
+      return false
+    }
+    const requestEpoch = sessionEpoch.current
+    setBusyAction('continue')
+    setTurnError(null)
+    const result = await continueAdvisorInterview(sessionId)
+    if (sessionEpoch.current !== requestEpoch) return false
+    setBusyAction(null)
+    if (!result.ok) {
+      setTurnError(readableError(result.error))
+      return false
+    }
+    setAdvisorState(result.data)
+    openStep('interview')
     return true
   }
 
   const refreshEpoch = sessionEpoch.current
   const refreshAdvisorState = useCallback(async () => {
-    if (!sessionId || sessionEpoch.current !== refreshEpoch) {
+    if (resetting || !sessionId || sessionEpoch.current !== refreshEpoch) {
       return
     }
     const result = await loadAdvisorState(sessionId)
@@ -230,21 +355,15 @@ export default function App() {
     }
     setTurnError(null)
     setAdvisorState(result.data)
-  }, [refreshEpoch, sessionId])
+  }, [refreshEpoch, resetting, sessionId])
 
   async function deleteAndResetSession() {
     if (!sessionId || resetting) {
       return
     }
     const currentSessionId = sessionId
-    if (
-      !window.confirm(
-        '刪除本次工作階段的對話、摘要、上傳 PDF、研究資料與來源核准？公開官方頁面快取會保留。',
-      )
-    ) {
-      return
-    }
-
+    setDeleteConfirmationOpen(false)
+    setDeleteError(null)
     const resetEpoch = ++sessionEpoch.current
     setResetting(true)
     setBusyAction(null)
@@ -252,19 +371,6 @@ export default function App() {
     setPageError(null)
     setTurnError(null)
     setSummaryError(null)
-    setLoading(true)
-    setSessionId(null)
-    setAdvisorState(null)
-    setReviewedCandidates([])
-    setDocuments([])
-    setDocumentsLoaded(false)
-    setUploadRunning(false)
-    setActiveStep('upload')
-    setStepInitialized(false)
-    setResearchDocumentKey(null)
-    window.sessionStorage.removeItem(`exangent.step.${currentSessionId}`)
-    window.sessionStorage.removeItem(`exangent.researchDocuments.${currentSessionId}`)
-    window.sessionStorage.removeItem(`exangent.researchJob.${currentSessionId}`)
     const deletion = await deleteSession(currentSessionId)
     if (sessionEpoch.current !== resetEpoch) {
       return
@@ -284,6 +390,7 @@ export default function App() {
         previousAdvisor.error.kind === 'http' &&
         previousAdvisor.error.status === 404
       ) {
+        clearSessionView(currentSessionId)
         clearStoredSession()
         const replacementSession = await ensureSession()
         if (!replacementSession.ok) {
@@ -303,15 +410,19 @@ export default function App() {
         setSessionId(replacementSession.data.id)
         setAdvisorState(replacementAdvisor.data)
         setResetNotice('原工作階段已不存在，已建立新工作階段。公開官方頁面快取會保留。')
+        setLoading(false)
+        setResetting(false)
+        return
       } else {
         setSessionId(currentSessionId)
       }
-      setPageError(readableError(deletion.error))
+      setDeleteError(readableError(deletion.error))
       setLoading(false)
       setResetting(false)
       return
     }
 
+    clearSessionView(currentSessionId)
     clearStoredSession()
 
     const newSession = await ensureSession()
@@ -319,6 +430,7 @@ export default function App() {
       return
     }
     if (!newSession.ok) {
+      setDeleteError(readableError(newSession.error))
       setPageError(readableError(newSession.error))
       setLoading(false)
       setResetting(false)
@@ -331,6 +443,7 @@ export default function App() {
       return
     }
     if (!advisor.ok) {
+      setDeleteError(readableError(advisor.error))
       setPageError(readableError(advisor.error))
       setLoading(false)
       setResetting(false)
@@ -353,9 +466,18 @@ export default function App() {
         </div>
         <div className="header-actions">
           <span className="session-lifetime"><ShieldCheck size={17} aria-hidden="true" /> 本次資料 24 小時後清除</span>
-          <button className="secondary-button" type="button" disabled={!sessionId || loading || busy || resetting} onClick={() => void deleteAndResetSession()}>
+          <button ref={deleteButtonRef} className="secondary-button" type="button" disabled={!sessionId || loading || resetting} aria-expanded={deleteConfirmationOpen} onClick={() => { setDeleteError(null); setDeleteConfirmationOpen(true) }}>
             {resetting ? '正在刪除…' : '刪除本次資料'}
           </button>
+          {deleteConfirmationOpen && <div className="delete-confirmation" role="dialog" aria-labelledby="delete-confirmation-title" onKeyDown={(event) => { if (event.key === 'Escape') closeDeleteConfirmation() }}>
+            <h2 id="delete-confirmation-title">刪除本次資料？</h2>
+            <p>將刪除本次對話、摘要、上傳 PDF、研究資料與來源核准。公開官方頁面快取會保留。</p>
+            <div className="delete-confirmation-actions">
+              <button ref={deleteCancelRef} className="secondary-button" type="button" onClick={closeDeleteConfirmation}>取消刪除</button>
+              <button type="button" onClick={() => void deleteAndResetSession()}>確認刪除</button>
+            </div>
+          </div>}
+          {deleteError && <p className="delete-error" role="alert" aria-label="刪除失敗">{deleteError}</p>}
         </div>
       </header>
 
@@ -388,7 +510,7 @@ export default function App() {
           {activeStep === 'interview' && activeStepStatus.state !== 'locked' && (
             <aside className="privacy-notice interview-privacy" role="note" aria-label="Azure 資料使用說明">
               <strong>作答前請先了解資料如何使用</strong>
-              <p>原始回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，學校、科系、學位與一般日期可保留供訪談整理。處理後的回答與欄位狀態會傳送至 Foundry Agent，仍可能包含 GPA 與檢定分數。自動辨識可能漏掉個資；只有你在對話中確認的需求才會用於後續研究。</p>
+              <p>表格中的申請事實直接儲存為本次草稿。對話回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，處理後的偏好文字會傳送至 Foundry Agent。若在對話中輸入 GPA 或檢定分數，文字仍可能送至服務，但不會寫入申請事實；請改用上方表格。自動辨識可能漏掉個資。</p>
             </aside>
           )}
 
@@ -406,10 +528,14 @@ export default function App() {
               <DocumentReview sessionId={sessionId} mode={activeStep === 'review' ? 'review' : 'upload'} onReviewedCandidatesChange={setReviewedCandidates} onDocumentsChange={handleDocumentsChange} onUploadStateChange={setUploadRunning} />
             </div>
             <div className="interview-step" hidden={activeStep !== 'interview' || activeStepStatus.state === 'locked'}>
-              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} />
+              {advisorState?.intake_mode === 'structured_preferences' && <>
+                <AdvisorFactsForm state={advisorState} busy={busy} onSave={saveFacts} onPreview={previewTest} onDirtyChange={setFactsDirty} />
+                {factsError && <p role="alert">{factsError}</p>}
+              </>}
+              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} onRemovePreference={removePreference} onAbandon={abandonPendingTurn} factsDirty={factsDirty} />
             </div>
             <div className="research-step" hidden={activeStep !== 'research' || activeStepStatus.state === 'locked'}>
-              {(advisorState?.phase === 'follow_up' || (advisorState?.phase === 'ready' && advisorState.pending_confirmation) || (advisorState?.phase === 'intake' && advisorState.confirmed_at && advisorState.pending_confirmation)) && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} title="補充資格資料" />}
+              {(advisorState?.phase === 'follow_up' || (advisorState?.phase === 'ready' && advisorState.pending_confirmation) || (advisorState?.phase === 'intake' && advisorState.confirmed_at && advisorState.pending_confirmation)) && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} title="補充資格資料" />}
               <ResearchProgress sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} onAdvisorStateRefresh={refreshAdvisorState} onResearchStart={rememberResearchDocuments} documentsChanged={!researchDocumentsMatch} />
             </div>
             <div className="results-step" hidden={activeStep !== 'results' || activeStepStatus.state === 'locked'}>

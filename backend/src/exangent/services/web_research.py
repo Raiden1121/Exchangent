@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from exangent.adapters.azure.foundry_web import FoundryWebSearchUnavailable
 from exangent.adapters.page_reader import PageReadError
-from exangent.adapters.store import ResearchJobConflict, Store
+from exangent.adapters.store import AdvisorConcurrencyError, ResearchJobConflict, Store
 from exangent.domain.eligibility import evaluate
 from exangent.domain.models import (
     AdvisorState,
@@ -50,6 +50,31 @@ class WebResearchService:
         self.page_reader = page_reader
         self.now = now or (lambda: datetime.now(UTC))
 
+    @staticmethod
+    def _state_matches_job(state_data: dict | None, job: dict) -> bool:
+        if state_data is None:
+            return False
+        return bool(
+            state_data.get("summary_revision") == job.get("summary_revision")
+            and state_data.get("confirmed_revision") == job.get("summary_revision")
+            and state_data.get("confirmed_at")
+            and state_data.get("confirmed_facts") is not None
+            and state_data.get("confirmed_preferences") is not None
+            and not state_data.get("pending_confirmation")
+            and state_data.get("phase") == "research"
+            and state_data.get("research_status") == "running"
+        )
+
+    def _mark_job_stale(self, session_id: str, job_id: str) -> dict:
+        return self.store.update_research_job(
+            session_id,
+            job_id,
+            {
+                "status": "stale", "phase": "review",
+                "message": "已確認摘要在研究期間變動，請使用新摘要重新研究。",
+            },
+        )
+
     def start(self, session_id: str, request: ResearchRequest | dict) -> dict:
         request = ResearchRequest.model_validate(request)
         state_data = self.store.get_advisor_state(session_id)
@@ -58,12 +83,26 @@ class WebResearchService:
                 "confirmed_summary_required", "Confirm the applicant summary before research.", 409
             )
         state = AdvisorState.model_validate(state_data)
+        active = next(
+            (
+                job
+                for job in self.store.get_research_jobs(session_id)
+                if job.get("status") in {"queued", "running", "awaiting_approval"}
+            ),
+            None,
+        )
+        if active is not None:
+            raise WebResearchError(
+                "research_job_in_progress",
+                "A research job is already active for this session.",
+                409,
+            )
         if (
             state.confirmed_at is None
             or state.confirmed_facts is None
             or state.confirmed_preferences is None
             or state.pending_confirmation
-            or (state.confirmed_revision is not None and state.confirmed_revision != state.summary_revision)
+            or state.confirmed_revision != state.summary_revision
             or state.phase not in {"review", "ready"}
             or state.revision_mode
         ):
@@ -91,29 +130,20 @@ class WebResearchService:
                 "question": "請先從已核對的合作校中選出 20 個以內的學校或方案，再開始研究。",
             }
 
-        active = next(
-            (
-                job
-                for job in self.store.get_research_jobs(session_id)
-                if job.get("status") in {"queued", "running", "awaiting_approval"}
-            ),
-            None,
-        )
-        if active is not None:
-            raise WebResearchError(
-                "research_job_in_progress",
-                "A research job is already active for this session.",
-                409,
-            )
-
         state = state.model_copy(
             update={"phase": "research", "research_status": "running"}, deep=True
         )
-        self.store.save_advisor_state(
-            session_id,
-            state.model_dump(mode="json"),
-            expected_summary_revision=state.summary_revision,
-        )
+        try:
+            self.store.save_advisor_state(
+                session_id,
+                state.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise WebResearchError(
+                "research_state_changed", "訪談資料已變更，請重新載入後再開始研究。", 409
+            ) from exc
         try:
             return self.store.create_research_job(
                 session_id,
@@ -150,11 +180,7 @@ class WebResearchService:
         if state_data is None:
             raise KeyError("advisor state not found")
         state = AdvisorState.model_validate(state_data)
-        if (
-            state.summary_revision != job["summary_revision"]
-            or state.confirmed_at is None
-            or state.confirmed_facts is None
-        ):
+        if not self._state_matches_job(state_data, job):
             return self.store.update_research_job(
                 session_id,
                 job_id,
@@ -167,19 +193,8 @@ class WebResearchService:
         missing_fields: list[dict] = []
         for position, candidate_id in enumerate(job["candidate_ids"], start=1):
             latest_state = self.store.get_advisor_state(session_id)
-            if (
-                latest_state is None
-                or latest_state.get("summary_revision") != job["summary_revision"]
-            ):
-                return self.store.update_research_job(
-                    session_id,
-                    job_id,
-                    {
-                        "status": "stale",
-                        "phase": "review",
-                        "message": "已確認摘要在研究期間變動，請使用新摘要重新研究。",
-                    },
-                )
+            if not self._state_matches_job(latest_state, job):
+                return self._mark_job_stale(session_id, job_id)
             candidate = candidates.get(candidate_id)
             if candidate is None:
                 outcome = self._failed_outcome(candidate_id, "candidate_not_reviewed", "候選學校清單在研究期間已變動。")
@@ -251,21 +266,11 @@ class WebResearchService:
             missing_slots[0] if next_phase == "follow_up" else None
         )
         latest_state_data = self.store.get_advisor_state(session_id)
-        if (
-            latest_state_data is None
-            or latest_state_data.get("summary_revision") != job["summary_revision"]
-        ):
-            return self.store.update_research_job(
-                session_id,
-                job_id,
-                {
-                    "status": "stale",
-                    "phase": "review",
-                    "message": "已確認摘要在研究期間變動，請使用新摘要重新研究。",
-                },
-            )
+        if not self._state_matches_job(latest_state_data, job):
+            return self._mark_job_stale(session_id, job_id)
 
-        updated_state = state.model_copy(
+        latest_state = AdvisorState.model_validate(latest_state_data)
+        updated_state = latest_state.model_copy(
             update={
                 "phase": next_phase,
                 "pending_field": next_field,
@@ -279,15 +284,19 @@ class WebResearchService:
                 "pending_prompts": pending_prompts,
                 "unresolved": missing_slots,
                 "research_status": "running" if pending_approval else "complete",
-                "research_revision": None if pending_approval else state.summary_revision,
+                "research_revision": None if pending_approval else latest_state.summary_revision,
             },
             deep=True,
         )
-        self.store.save_advisor_state(
-            session_id,
-            updated_state.model_dump(mode="json"),
-            expected_summary_revision=state.summary_revision,
-        )
+        try:
+            self.store.save_advisor_state(
+                session_id,
+                updated_state.model_dump(mode="json"),
+                expected_summary_revision=latest_state.summary_revision,
+                expected_state=latest_state_data,
+            )
+        except AdvisorConcurrencyError:
+            return self._mark_job_stale(session_id, job_id)
         status = "awaiting_approval" if pending_approval else "complete"
         approval_requests = self._approval_requests(outcomes)
         coverage = self._coverage(outcomes)
@@ -493,7 +502,7 @@ class WebResearchService:
             next_field = pending_prompts[0].field if pending_prompts else (
                 missing[0] if phase == "follow_up" else None
             )
-            if state.summary_revision == job.get("summary_revision"):
+            if self._state_matches_job(state_data, job):
                 updated_state = state.model_copy(
                     update={
                         "phase": phase,
@@ -522,11 +531,23 @@ class WebResearchService:
                     },
                     deep=True,
                 )
-                self.store.save_advisor_state(
-                    session_id,
-                    updated_state.model_dump(mode="json"),
-                    expected_summary_revision=state.summary_revision,
-                )
+                try:
+                    self.store.save_advisor_state(
+                        session_id,
+                        updated_state.model_dump(mode="json"),
+                        expected_summary_revision=state.summary_revision,
+                        expected_state=state_data,
+                    )
+                except AdvisorConcurrencyError:
+                    self._mark_job_stale(session_id, job["job_id"])
+                    updated_jobs.append(job["job_id"])
+                    continue
+                state_data = updated_state.model_dump(mode="json")
+                state = updated_state
+            else:
+                self._mark_job_stale(session_id, job["job_id"])
+                updated_jobs.append(job["job_id"])
+                continue
 
             job_status = (
                 "awaiting_approval"
@@ -1030,8 +1051,6 @@ class WebResearchService:
         combined = " ".join(texts).casefold()
         cues = (
             ("nationality", ("nationality", "citizenship", "citizen", "passport", "國籍", "公民"), not facts.nationality),
-            ("term", ("semester", "academic term", "exchange term", "fall term", "spring term", "秋季", "春季", "學期"), not facts.term),
-            ("year", ("year of study", "academic year", "year 2", "year 3", "年級"), facts.year is None),
             ("degree", ("degree program", "undergraduate", "bachelor degree", "master degree", "學位"), not facts.degree),
             ("major", ("field of study", "academic major", "discipline", "major requirement", "主修", "科系"), not facts.major),
             ("grade", ("gpa", "grade point average", "最低成績", "平均成績"), facts.grade is None),

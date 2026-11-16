@@ -32,9 +32,12 @@ describe('guided workflow', () => {
 
     const confirmed = {
       ...base,
-      advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, phase: 'review', research_status: 'not_started' },
+      advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, confirmed_revision: 1, summary_revision: 1, phase: 'review', research_status: 'not_started' },
     }
     expect(deriveWorkflow(confirmed).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'current', 'locked'])
+    expect(deriveWorkflow({ ...confirmed, advisor: { ...confirmed.advisor, confirmed_revision: null } })[2].state).toBe('current')
+    expect(deriveWorkflow({ ...confirmed, advisor: { ...confirmed.advisor, pending_confirmation: true } })[2].state).toBe('current')
+    expect(deriveWorkflow({ ...confirmed, advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, phase: 'review', research_status: 'not_started' } })[2].state).toBe('current')
 
     const ready = { ...confirmed, advisor: { ...confirmed.advisor, phase: 'ready', research_status: 'complete' } }
     expect(deriveWorkflow(ready).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'complete', 'current'])

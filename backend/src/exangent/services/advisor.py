@@ -15,18 +15,32 @@ from exangent.adapters.store import AdvisorConcurrencyError, Store
 from exangent.domain.eligibility import refresh_missing_requirement_prompts
 from exangent.domain.models import (
     AdvisorAgentProposal,
+    AdvisorFactsPatchRequest,
     AdvisorServiceError,
     AdvisorState,
     AdvisorSummaryRequest,
     AdvisorTurnHistory,
     AdvisorTurnRequest,
+    AdvisorVersionRequest,
     ConfirmedPreference,
     MissingFieldPrompt,
     NamedEntity,
+    PreferenceKey,
     ProfileFacts,
 )
+from exangent.services.advisor_evidence import filter_fact_updates
+from exangent.services.advisor_form import merge_form_changes
+from exangent.services.explicit_facts import (
+    explicit_core_evidence,
+    extract_explicit_core_facts,
+)
 
-_INTRO_CORE_FIELDS = ("home_institution", "major", "degree", "year")
+_INTRO_CORE_FIELDS = ("major", "degree", "departure_year")
+_OPENING_QUESTION = (
+    "可以介紹一下你的主修科系、學位，以及預計交換出發的西元年份嗎？"
+    "也可補充其他申請資訊與交換偏好。無須提供姓名、電話或證件號碼。"
+)
+_DEPARTURE_YEAR_QUESTION = "你預計在哪個西元年份出發交換？"
 _EXPLICIT_DEGREES = {
     "學士": "學士", "學士班": "學士",
     "碩士": "碩士", "碩士班": "碩士",
@@ -39,6 +53,9 @@ _FOUNDRY_ERROR_MESSAGES = {
     "configuration": "Foundry 專案或模型連線無法使用，請檢查設定後重試。",
 }
 logger = logging.getLogger(__name__)
+_SUPPLEMENT_QUESTION = "目前還有想補充的申請資料或交換偏好嗎？可直接告訴我，也可以確認目前整理前往下一步。"
+_PREFERENCE_QUESTION = "你選交換學校時最在意哪些條件？例如目的地、課程、預算或生活與交通需求。"
+_PREFERENCE_SUPPLEMENT = "還有想補充或釐清的選校偏好嗎？也可以直接確認目前整理前往下一步。"
 
 
 class AdvisorRequestError(Exception):
@@ -75,7 +92,22 @@ class AdvisorService:
             state_data = self.store.recover_failed_advisor_turn(session_id) or state_data
         state = AdvisorState.model_validate(state_data)
 
+        def unavailable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._finish_unavailable_turn(
+                *args, expected_state=state_data, **kwargs
+            )
+
         if request.answer is None and not request.skip and request.revise_field is None and not request.retry:
+            recovered = self._recover_completed_core_from_history(session_id, state, state_data)
+            if recovered is not state:
+                state = recovered
+                state_data = state.model_dump(mode="json")
+            state, state_data = self._migrate_legacy_to_preferences(
+                session_id, state, state_data
+            )
+            state, state_data = self._normalize_legacy_intake_question(
+                session_id, state, state_data
+            )
             return self._response(state)
         if request.retry:
             pending = self.store.get_pending_advisor_turn(session_id)
@@ -93,6 +125,24 @@ class AdvisorService:
                 answer=pending["raw_text"],
                 skip=bool(pending["skipped"]),
                 revise_field=pending["revise_field"],
+                revise_preference_key=state.revision_preference_key,
+            )
+        if state.intake_mode == "structured_preferences" and state.phase != "follow_up":
+            if request.revise_field not in (None, "preferences"):
+                raise AdvisorRequestError(
+                    "form_field_required", "申請事實請使用上方表格修改。", 422
+                )
+            if request.revise_field == "preferences" and request.revise_preference_key is None:
+                raise AdvisorRequestError(
+                    "preference_key_required", "請先選擇要修改的偏好類別。", 422
+                )
+        if request.skip and state.pending_field == "additional_info":
+            raise AdvisorRequestError(
+                "invalid_advisor_transition", "開放式補充沒有需要略過的題目。", 409
+            )
+        if state.phase == "research" and request.revise_field:
+            raise AdvisorRequestError(
+                "invalid_advisor_transition", "官方資料研究尚未完成，請先等待研究結果。", 409
             )
         elif request.revise_field and not state.revision_mode:
             resume_phase = state.phase if state.phase in {"intake", "follow_up"} else None
@@ -102,6 +152,7 @@ class AdvisorService:
                     "pending_question": self._revision_question(request.revise_field),
                     "pending_field": request.revise_field,
                     "revision_mode": True,
+                    "revision_preference_key": request.revise_preference_key,
                     "resume_question": state.pending_question if resume_phase else None,
                     "resume_field": state.pending_field if resume_phase else None,
                     "resume_phase": resume_phase,
@@ -146,7 +197,7 @@ class AdvisorService:
                 ]
                 agent_user_text = redacted_text
             except LanguageServiceUnavailable:
-                return self._finish_unavailable_turn(
+                return unavailable(
                     session_id,
                     state,
                     raw_text=raw_text,
@@ -183,7 +234,7 @@ class AdvisorService:
                         proposed = {**proposed, "question": None, "question_field": None}
                 proposal = AdvisorAgentProposal.model_validate(proposed)
                 if proposal.tool_call_count > self.max_tool_calls:
-                    return self._finish_unavailable_turn(
+                    return unavailable(
                         session_id, state, raw_text=raw_text,
                         redacted_text=redacted_text,
                         revised_field=request.revise_field, skipped=request.skip,
@@ -191,32 +242,92 @@ class AdvisorService:
                         message="Agent 回應無法整理成可靠的申請資料，請重試這一題。",
                         stage="structure", reason="tool_call_limit",
                     )
-                if (
-                    state.pending_field == "degree"
-                    and not request.skip
-                    and not proposal.fact_updates.degree
-                    and "degree" not in proposal.clear_fields
-                ):
+                collecting_facts = state.intake_mode == "legacy" or is_follow_up
+                if collecting_facts and state.pending_field == "degree" and not request.skip:
                     explicit_degree = (redacted_text or "").strip().rstrip("。.!！?？").strip()
                     if explicit_degree in _EXPLICIT_DEGREES:
                         proposal.fact_updates.degree = _EXPLICIT_DEGREES[explicit_degree]
+                if collecting_facts and state.pending_field == "major" and not request.skip:
+                    plain_major = self._plain_major_answer(redacted_text)
+                    if plain_major:
+                        proposal.fact_updates.major = plain_major
+                        proposal.fact_evidence["major"] = plain_major
+                if collecting_facts and not request.skip:
+                    explicit_facts = extract_explicit_core_facts(
+                        redacted_text or "", state.pending_field
+                    )
+                    recovered_fields = sorted(
+                        name for name, value in explicit_facts.items()
+                        if getattr(proposal.fact_updates, name) != value
+                    )
+                    if recovered_fields:
+                        logger.warning(
+                            "Advisor explicit facts recovered: "
+                            "reason=agent_omitted_or_misread_fact fields=%s",
+                            recovered_fields,
+                        )
+                    for name, value in explicit_facts.items():
+                        setattr(proposal.fact_updates, name, value)
+                        evidence = explicit_core_evidence(redacted_text or "", name, value)
+                        if evidence:
+                            proposal.fact_evidence[name] = evidence
+                    invalid_year = (
+                        (state.pending_field == "year" and "year" not in explicit_facts)
+                        or (
+                            state.pending_field == "introduction"
+                            and proposal.fact_updates.year is not None
+                            and not 1 <= proposal.fact_updates.year <= 8
+                        )
+                    )
+                    if invalid_year:
+                        if proposal.fact_updates.year is not None:
+                            logger.warning(
+                                "Advisor fact update ignored: "
+                                "field=year reason=no_departure_grade_evidence"
+                            )
+                        proposal.fact_updates.year = None
                 validation_stage = "scope"
+                self._narrow_proposal_scope(state, request, proposal)
                 self._validate_proposal_scope(state, request, proposal)
+                discarded = filter_fact_updates(
+                    proposal, state.draft.facts, redacted_text,
+                    request.revise_field, state.pending_field,
+                )
+                for field, reason in discarded.items():
+                    logger.warning(
+                        "Advisor fact update discarded: field=%s reason=%s", field, reason
+                    )
                 draft = state.draft.model_copy(deep=True)
                 validation_stage = "facts"
                 updated_fields = self._apply_fact_updates(draft.facts, proposal)
+                if collecting_facts and state.pending_field != "major" and request.revise_field is None and not draft.facts.major:
+                    for previous_turn in reversed(state.history):
+                        if previous_turn.field == "major":
+                            if not previous_turn.skipped:
+                                prior_major = self._plain_major_answer(previous_turn.redacted_answer)
+                                if prior_major:
+                                    draft.facts.major = prior_major
+                                    updated_fields.add("major")
+                            break
                 validation_stage = "evidence"
                 factors = self._validated_factors(proposal, redacted_text, request.skip)
+                if state.intake_mode == "structured_preferences" and not is_follow_up and state.revision_mode:
+                    factors = [
+                        factor for factor in factors
+                        if factor.key == state.revision_preference_key
+                    ]
+                    if not factors:
+                        raise ValueError("preference revision has no supported replacement")
                 break
             except FoundryToolCallLimitExceeded:
-                return self._finish_unavailable_turn(
+                return unavailable(
                     session_id, state, raw_text=raw_text, redacted_text=redacted_text,
                     revised_field=request.revise_field, skipped=request.skip,
                     code="advisor_tool_call_limit_exceeded",
                     message="Agent 回應未完成，請重試這一題。",
                 )
             except FoundryAgentUnavailable as exc:
-                return self._finish_unavailable_turn(
+                return unavailable(
                     session_id, state, raw_text=raw_text, redacted_text=redacted_text,
                     revised_field=request.revise_field, skipped=request.skip,
                     code="foundry_agent_unavailable",
@@ -226,7 +337,7 @@ class AdvisorService:
                 )
             except (AdvisorRequestError, ValidationError, ValueError, TypeError):
                 if validation_stage == "scope":
-                    return self._finish_unavailable_turn(
+                    return unavailable(
                         session_id, state, raw_text=raw_text,
                         redacted_text=redacted_text,
                         revised_field=request.revise_field, skipped=request.skip,
@@ -250,7 +361,7 @@ class AdvisorService:
                         "regenerate_full_proposal": True,
                     }
                     continue
-                return self._finish_unavailable_turn(
+                return unavailable(
                     session_id, state, raw_text=raw_text,
                     redacted_text=redacted_text,
                     revised_field=request.revise_field, skipped=request.skip,
@@ -258,9 +369,16 @@ class AdvisorService:
                     message="Agent 回應無法整理成可靠的申請資料，請重試這一題。",
                     stage=validation_stage, reason=reason,
                 )
-        replaced_keys = set(proposal.remove_preference_keys)
-        if state.revision_mode and state.pending_field == "preferences":
-            replaced_keys.update(factor.key for factor in factors)
+        if state.intake_mode == "structured_preferences" and not is_follow_up:
+            replaced_keys = (
+                {state.revision_preference_key}
+                if state.revision_mode and state.revision_preference_key is not None
+                else set()
+            )
+        else:
+            replaced_keys = set(proposal.remove_preference_keys)
+            if state.revision_mode and state.pending_field == "preferences":
+                replaced_keys.update(factor.key for factor in factors)
         if replaced_keys:
             draft.preference_draft.factors = [
                 factor for factor in draft.preference_draft.factors
@@ -348,8 +466,7 @@ class AdvisorService:
             if is_follow_up else []
         )
         can_continue = (
-            (self._uses_intro_flow(state) or is_follow_up)
-            and not state.revision_mode
+            not state.revision_mode
             and not pending_prompts
             and not (
                 is_follow_up
@@ -364,15 +481,25 @@ class AdvisorService:
         if can_continue:
             issue = self._question_issue(
                 proposal, draft.facts, skipped_fields, missing_core,
-                remaining_follow_up, state.pending_question,
+                remaining_follow_up, state.pending_question, is_follow_up,
+                preferences_only=state.intake_mode == "structured_preferences" and not is_follow_up,
             )
+            if (
+                issue and proposal_repair_used
+                and state.intake_mode == "structured_preferences" and not is_follow_up
+            ):
+                logger.warning("Advisor question repair fallback: reason=%s", issue)
+                proposal.question = None
+                proposal.question_field = None
+                proposal.complete = True
+                issue = None
             if issue:
                 logger.warning(
                     "Advisor proposal rejected: stage=question_validation reason=%s",
                     issue,
                 )
                 if proposal_repair_used:
-                    return self._finish_unavailable_turn(
+                    return unavailable(
                         session_id, state, raw_text=raw_text,
                         redacted_text=redacted_text,
                         revised_field=request.revise_field, skipped=request.skip,
@@ -385,28 +512,46 @@ class AdvisorService:
                     "reason": issue,
                     "accepted_fact_fields": sorted(updated_fields),
                     "only_rewrite_question": True,
-                    "allowed_question_fields": missing_core or remaining_follow_up,
+                    "allowed_question_fields": (
+                        ["preferences"]
+                        if state.intake_mode == "structured_preferences" and not is_follow_up
+                        else missing_core or remaining_follow_up
+                    ),
                     "max_question_marks": 1,
                 }
                 repair_context["remaining_follow_up_fields"] = remaining_follow_up
                 repair_reason = "invalid_structure"
                 try:
-                    repaired = AdvisorAgentProposal.model_validate(
-                        self.foundry_agent.next_turn(history, repair_context)
-                    )
+                    repair_response = self.foundry_agent.next_turn(history, repair_context)
+                    if isinstance(repair_response, dict):
+                        ignored_fields = sorted(
+                            name for name in (
+                                "fact_updates", "preference_factors", "clear_fields",
+                                "remove_preference_keys",
+                            )
+                            if repair_response.get(name)
+                        )
+                        if ignored_fields:
+                            logger.warning(
+                                "Advisor question repair normalized: "
+                                "reason=extra_data_ignored fields=%s",
+                                ignored_fields,
+                            )
+                        repair_response = {
+                            name: repair_response[name]
+                            for name in (
+                                "question", "question_field", "complete", "tool_call_count",
+                            )
+                            if name in repair_response
+                        }
+                    repaired = AdvisorAgentProposal.model_validate(repair_response)
                     if repaired.tool_call_count > self.max_tool_calls:
                         repair_reason = "tool_call_limit"
-                    elif (
-                        repaired.fact_updates.model_dump(exclude_none=True)
-                        or repaired.preference_factors
-                        or repaired.clear_fields
-                        or repaired.remove_preference_keys
-                    ):
-                        repair_reason = "repair_changed_data"
                     else:
                         repair_reason = self._question_issue(
                             repaired, draft.facts, skipped_fields, missing_core,
-                            remaining_follow_up, state.pending_question,
+                            remaining_follow_up, state.pending_question, is_follow_up,
+                            preferences_only=state.intake_mode == "structured_preferences" and not is_follow_up,
                         )
                     if repair_reason:
                         raise ValueError("Invalid question-only repair proposal")
@@ -414,7 +559,7 @@ class AdvisorService:
                     proposal.question_field = repaired.question_field
                     proposal.complete = repaired.complete
                 except FoundryAgentUnavailable as exc:
-                    return self._finish_unavailable_turn(
+                    return unavailable(
                         session_id, state, raw_text=raw_text, redacted_text=redacted_text,
                         revised_field=request.revise_field, skipped=request.skip,
                         code="foundry_agent_unavailable",
@@ -423,20 +568,25 @@ class AdvisorService:
                         ),
                     )
                 except FoundryToolCallLimitExceeded:
-                    return self._finish_unavailable_turn(
+                    return unavailable(
                         session_id, state, raw_text=raw_text, redacted_text=redacted_text,
                         revised_field=request.revise_field, skipped=request.skip,
                         code="advisor_tool_call_limit_exceeded",
                         message="Agent 回應未完成，請重試這一題。",
                     )
                 except (ValidationError, ValueError, TypeError):
-                    return self._finish_unavailable_turn(
-                        session_id, state, raw_text=raw_text, redacted_text=redacted_text,
-                        revised_field=request.revise_field, skipped=request.skip,
-                        code="invalid_advisor_proposal",
-                        message="Agent 無法產生可靠的下一題，請重試上次回答。",
-                        stage="question_repair", reason=repair_reason,
-                    )
+                    if is_follow_up or repair_reason == "tool_call_limit":
+                        return unavailable(
+                            session_id, state, raw_text=raw_text, redacted_text=redacted_text,
+                            revised_field=request.revise_field, skipped=request.skip,
+                            code="invalid_advisor_proposal",
+                            message="Agent 無法產生可靠的下一題，請重試上次回答。",
+                            stage="question_repair", reason=repair_reason,
+                        )
+                    logger.warning("Advisor question repair fallback: reason=%s", repair_reason)
+                    proposal.question = None
+                    proposal.question_field = None
+                    proposal.complete = True
 
         next_question = None if proposal.complete else proposal.question
         next_field = None if proposal.complete else proposal.question_field
@@ -449,8 +599,14 @@ class AdvisorService:
         phase = (
             ("ready" if proposal.complete else "follow_up")
             if is_follow_up
-            else ("review" if proposal.complete else "intake")
+            else "intake"
         )
+        if phase == "intake" and proposal.complete:
+            next_question = (
+                _PREFERENCE_SUPPLEMENT if state.intake_mode == "structured_preferences"
+                else _SUPPLEMENT_QUESTION
+            )
+            next_field = "additional_info"
         if ignored_deferred_question:
             phase = "ready"
         if pending_prompts:
@@ -464,13 +620,28 @@ class AdvisorService:
             next_question = state.resume_question
             next_field = state.resume_field
             if phase == "follow_up":
-                pending_prompts = state.pending_prompts
-        if next_field and next_field != "preferences":
+                pending_prompts = refresh_missing_requirement_prompts(
+                    state.pending_prompts, draft.facts
+                )
+                deferred_prompts = refresh_missing_requirement_prompts(
+                    state.deferred_prompts, draft.facts
+                )
+                if pending_prompts:
+                    next_question = pending_prompts[0].question
+                    next_field = pending_prompts[0].field
+                elif next_field is None or (
+                    next_field != "preferences"
+                    and getattr(draft.facts, next_field) not in (None, "", [])
+                ):
+                    phase = "ready"
+                    next_question = None
+                    next_field = None
+        if next_field and next_field not in {"preferences", "additional_info"}:
             unresolved.add(next_field)
         turn_count = state.turn_count + 1
         follow_up_turn_count = state.follow_up_turn_count + 1 if is_follow_up else state.follow_up_turn_count
         if not is_follow_up and not state.revision_mode and phase == "intake" and turn_count >= self.max_turns:
-            if next_field and next_field != "preferences":
+            if next_field and next_field not in {"preferences", "additional_info"}:
                 unresolved.add(next_field)
             phase = "review"
             next_question = None
@@ -482,16 +653,24 @@ class AdvisorService:
                 )
                 unresolved.update(prompt.field for prompt in deferred_prompts)
                 pending_prompts = []
-            elif not proposal.complete and next_field and next_field != "preferences":
+            elif (
+                not proposal.complete
+                and next_field
+                and next_field not in {"preferences", "additional_info"}
+            ):
                 unresolved.add(next_field)
             phase = "ready"
             next_question = None
             next_field = None
 
-        draft_changed = draft != state.draft
-        summary_revision = state.summary_revision + (1 if (state.revision_mode or is_follow_up) and draft_changed else 0)
+        draft_changed = (
+            draft.facts != state.draft.facts
+            or draft.preference_draft.factors != state.draft.preference_draft.factors
+        )
+        summary_revision = state.summary_revision + (1 if draft_changed else 0)
         pending_confirmation = (
             True if phase == "review" or (is_follow_up and phase == "ready")
+            or (state.confirmed_at is not None and draft_changed)
             else state.pending_confirmation
         )
         research_status = (
@@ -499,9 +678,20 @@ class AdvisorService:
             else state.research_status
         )
         research_revision = None if research_status == "stale" else state.research_revision
+        migrate_after_legacy_answer = (
+            not is_follow_up and "intake_mode" not in state_data
+            and state.confirmed_at is None
+        )
+        if migrate_after_legacy_answer and phase == "intake":
+            next_question = _PREFERENCE_SUPPLEMENT
+            next_field = "additional_info"
+            unresolved = set()
 
         new_state = state.model_copy(
             update={
+                "intake_mode": (
+                    "structured_preferences" if migrate_after_legacy_answer else state.intake_mode
+                ),
                 "phase": phase,
                 "pending_question": next_question,
                 "pending_field": next_field,
@@ -527,6 +717,7 @@ class AdvisorService:
                 "research_revision": research_revision,
                 "retry_available": False,
                 "revision_mode": False,
+                "revision_preference_key": None,
                 "resume_question": None,
                 "resume_field": None,
                 "resume_phase": None,
@@ -543,10 +734,78 @@ class AdvisorService:
             redacted_text=redacted_text,
             skipped=request.skip,
             next_question=next_question,
+            expected_state=state_data,
         )
         if research_status == "stale" and state.confirmed_at is not None:
             self.store.invalidate_research_jobs(session_id, summary_revision)
         return self._response(new_state)
+
+    def patch_facts(self, session_id: str, request: AdvisorFactsPatchRequest) -> dict[str, Any]:
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            state_data = self.store.create_advisor_state(
+                session_id, self._state_with_opening_question().model_dump(mode="json")
+            )
+        state = AdvisorState.model_validate(state_data)
+        if (request.expected_revision != state.summary_revision
+                or request.expected_turn_count != state.turn_count):
+            raise AdvisorRequestError(
+                "stale_summary_revision", "資料已在另一個分頁變更，請重新核對。", 409
+            )
+        if (
+            state.phase not in {"intake", "review", "ready"}
+            or state.research_status == "running"
+            or state.revision_mode
+            or state.retry_available
+            or self.store.get_pending_advisor_turn(session_id) is not None
+            or any(
+                job.get("status") in {"queued", "running", "awaiting_approval"}
+                for job in self.store.get_research_jobs(session_id)
+            )
+        ):
+            raise AdvisorRequestError(
+                "invalid_advisor_transition", "目前無法儲存申請資料，請先完成正在處理的對話或研究。", 409
+            )
+        for name in {"home_institution", "year", "term"} & request.changes.model_fields_set:
+            if getattr(state.draft.facts, name) in (None, ""):
+                raise AdvisorRequestError(
+                    "form_field_not_available", "此欄位需由官方資格條件指定後再補問。", 422
+                )
+        try:
+            facts = merge_form_changes(state.draft.facts, request.changes)
+        except (ValueError, ValidationError) as exc:
+            raise AdvisorRequestError("invalid_form_facts", str(exc), 422) from exc
+        if facts == state.draft.facts:
+            return self._response(state)
+        draft = state.draft.model_copy(deep=True)
+        draft.facts = facts
+        revision = state.summary_revision + 1
+        research_status = "stale" if state.confirmed_at is not None else state.research_status
+        revised = state.model_copy(update={
+            "draft": draft,
+            "summary_revision": revision,
+            "pending_confirmation": state.pending_confirmation or state.confirmed_at is not None,
+            "research_status": research_status,
+            "research_revision": None if research_status == "stale" else state.research_revision,
+            "unresolved": [
+                field for field in state.unresolved
+                if getattr(facts, field, None) in (None, "", [])
+            ],
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, revised.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_turn_count=state.turn_count,
+                expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "stale_summary_revision", "資料已在另一個分頁變更，請重新核對。", 409
+            ) from exc
+        if research_status == "stale":
+            self.store.invalidate_research_jobs(session_id, revision)
+        return self._response(revised)
 
     def confirm_summary(self, session_id: str, request: AdvisorSummaryRequest) -> dict[str, Any]:
         state_data = self.store.get_advisor_state(session_id)
@@ -557,15 +816,16 @@ class AdvisorService:
                 409,
             )
         state = AdvisorState.model_validate(state_data)
-        if state.phase not in {"review", "ready"} or (
+        if state.phase not in {"intake", "review", "ready"} or (
             state.phase == "ready" and not state.pending_confirmation
-        ):
+        ) or state.revision_mode or state.retry_available or state.service_error is not None or self.store.get_pending_advisor_turn(session_id) is not None:
             raise AdvisorRequestError(
                 "invalid_advisor_transition",
                 "Complete the interview before confirming a summary.",
                 409,
             )
-        if request.expected_revision != state.summary_revision:
+        if (request.expected_revision != state.summary_revision
+                or request.expected_turn_count != state.turn_count):
             raise AdvisorRequestError(
                 "stale_summary_revision",
                 "The summary changed after it was loaded. Reload it before confirming.",
@@ -592,10 +852,16 @@ class AdvisorService:
         )
         research_revision = None if research_status == "stale" else state.research_revision
         confirmed_at = datetime.now(UTC) if changed or state.confirmed_at is None else state.confirmed_at
+        reusable_research = (
+            not changed
+            and research_status == "complete"
+            and state.research_revision == revision
+        )
         new_state = state.model_copy(
             update={
-                "pending_question": None if state.phase == "review" else state.pending_question,
-                "pending_field": None if state.phase == "review" else state.pending_field,
+                "phase": "ready" if reusable_research else "review",
+                "pending_question": None,
+                "pending_field": None,
                 "confirmed_facts": request.facts,
                 "confirmed_preferences": preferences,
                 "confirmed_at": confirmed_at,
@@ -613,6 +879,7 @@ class AdvisorService:
                 new_state.model_dump(mode="json"),
                 expected_summary_revision=state.summary_revision,
                 expected_turn_count=state.turn_count,
+                expected_state=state_data,
             )
         except AdvisorConcurrencyError as exc:
             raise AdvisorRequestError(
@@ -624,15 +891,144 @@ class AdvisorService:
             self.store.invalidate_research_jobs(session_id, revision)
         return self._response(new_state)
 
+    def remove_preference_key(
+        self, session_id: str, key: PreferenceKey, request: AdvisorVersionRequest
+    ) -> dict[str, Any]:
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            raise AdvisorRequestError("invalid_advisor_transition", "請先開始訪談。", 409)
+        state = AdvisorState.model_validate(state_data)
+        if (request.expected_revision != state.summary_revision
+                or request.expected_turn_count != state.turn_count):
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409)
+        if (
+            state.phase not in {"intake", "review", "ready"}
+            or state.research_status == "running"
+            or state.revision_mode or state.retry_available
+            or self.store.get_pending_advisor_turn(session_id) is not None
+            or any(
+                job.get("status") in {"queued", "running", "awaiting_approval"}
+                for job in self.store.get_research_jobs(session_id)
+            )
+        ):
+            raise AdvisorRequestError("invalid_advisor_transition", "目前無法修改偏好。", 409)
+        draft = state.draft.model_copy(deep=True)
+        factors = [factor for factor in draft.preference_draft.factors if factor.key != key]
+        if len(factors) == len(draft.preference_draft.factors):
+            return self._response(state)
+        draft.preference_draft.factors = factors
+        revision = state.summary_revision + 1
+        research_status = "stale" if state.confirmed_at is not None else state.research_status
+        changed = state.model_copy(update={
+            "draft": draft, "summary_revision": revision,
+            "pending_confirmation": state.pending_confirmation or state.confirmed_at is not None,
+            "research_status": research_status,
+            "research_revision": None if research_status == "stale" else state.research_revision,
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, changed.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_turn_count=state.turn_count, expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409) from exc
+        if research_status == "stale":
+            self.store.invalidate_research_jobs(session_id, revision)
+        return self._response(changed)
+
+    def abandon_pending_turn(
+        self, session_id: str, request: AdvisorVersionRequest
+    ) -> dict[str, Any]:
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            raise AdvisorRequestError("pending_answer_unavailable", "沒有可放棄的回答。", 409)
+        state = AdvisorState.model_validate(state_data)
+        if (request.expected_revision != state.summary_revision
+                or request.expected_turn_count != state.turn_count):
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409)
+        if not state.retry_available or self.store.get_pending_advisor_turn(session_id) is None:
+            raise AdvisorRequestError("pending_answer_unavailable", "沒有可放棄的回答。", 409)
+        was_legacy = "intake_mode" not in state_data and state.phase != "follow_up"
+        abandoned = state.model_copy(update={
+            "intake_mode": "structured_preferences" if was_legacy else state.intake_mode,
+            "phase": "intake" if was_legacy else state.phase,
+            "pending_question": _PREFERENCE_QUESTION if was_legacy else state.pending_question,
+            "pending_field": "preferences" if was_legacy else state.pending_field,
+            "retry_available": False,
+            "service_error": None,
+            "agent_status": "available",
+            "revision_mode": False,
+            "revision_preference_key": None,
+            "resume_question": None,
+            "resume_field": None,
+            "resume_phase": None,
+        }, deep=True)
+        try:
+            self.store.abandon_pending_advisor_turn(
+                session_id, abandoned.model_dump(mode="json"), expected_state=state_data
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409) from exc
+        return self._response(abandoned)
+
+    def continue_interview(self, session_id: str) -> dict[str, Any]:
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            raise AdvisorRequestError(
+                "invalid_advisor_transition", "請先開始訪談。", 409
+            )
+        state = AdvisorState.model_validate(state_data)
+        if (
+            state.phase not in {"review", "ready"}
+            or (state.phase == "ready" and state.research_status != "complete")
+            or state.research_status == "running"
+            or state.turn_count >= self.max_turns
+            or state.retry_available
+            or state.service_error is not None
+            or state.revision_mode
+            or self.store.get_pending_advisor_turn(session_id) is not None
+            or any(
+                job.get("status") in {"queued", "running", "awaiting_approval"}
+                for job in self.store.get_research_jobs(session_id)
+            )
+        ):
+            raise AdvisorRequestError(
+                "invalid_advisor_transition", "目前無法繼續補充訪談。", 409
+            )
+        reopened = state.model_copy(update={
+            "intake_mode": (
+                "structured_preferences" if "intake_mode" not in state_data
+                else state.intake_mode
+            ),
+            "phase": "intake",
+            "pending_question": (
+                _PREFERENCE_SUPPLEMENT
+                if state.intake_mode == "structured_preferences" or "intake_mode" not in state_data
+                else _SUPPLEMENT_QUESTION
+            ),
+            "pending_field": "additional_info",
+            "pending_confirmation": state.pending_confirmation or state.confirmed_at is not None,
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, reopened.model_dump(mode="json"),
+                expected_turn_count=state.turn_count,
+                expected_summary_revision=state.summary_revision,
+                expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        return self._response(reopened)
+
     def _state_with_opening_question(self) -> AdvisorState:
         return AdvisorState(
+            intake_mode="structured_preferences",
             phase="intake",
-            pending_question=(
-                "可以介紹一下你自己嗎？請包含目前就讀的學校、科系、學位，"
-                "以及預計交換出發時的年級；也可補充其他申請資訊與交換偏好。"
-                "無須提供姓名、電話或證件號碼。"
-            ),
-            pending_field="introduction",
+            pending_question=_PREFERENCE_QUESTION,
+            pending_field="preferences",
         )
 
     def _agent_history(
@@ -660,11 +1056,13 @@ class AdvisorService:
         if skipped and state.pending_field is not None:
             skipped_fields.add(state.pending_field)
         return {
+            "intake_mode": state.intake_mode,
+            "revision_preference_key": state.revision_preference_key,
             "known_fact_fields": [
                 name for name, value in facts.items() if value not in (None, "", [])
             ],
             "missing_core_fields": (
-                [] if state.phase == "follow_up" else AdvisorService._missing_core_fields(
+                [] if state.phase == "follow_up" or state.intake_mode == "structured_preferences" else AdvisorService._missing_core_fields(
                     state.draft.facts, skipped_fields
                 )
             ),
@@ -682,6 +1080,208 @@ class AdvisorService:
             ],
         }
 
+    def _migrate_legacy_to_preferences(
+        self, session_id: str, state: AdvisorState, expected_state: dict[str, Any]
+    ) -> tuple[AdvisorState, dict[str, Any]]:
+        if (
+            "intake_mode" in expected_state
+            or state.phase not in {"intake", "review"}
+            or state.confirmed_at is not None
+            or state.retry_available
+            or state.revision_mode
+            or state.pending_prompts
+            or state.research_status == "running"
+            or self.store.get_pending_advisor_turn(session_id) is not None
+        ):
+            return state, expected_state
+        migrated = state.model_copy(update={
+            "intake_mode": "structured_preferences",
+            "phase": "intake",
+            "pending_question": _PREFERENCE_QUESTION,
+            "pending_field": "preferences",
+            "unresolved": [],
+        }, deep=True)
+        data = migrated.model_dump(mode="json")
+        try:
+            self.store.save_advisor_state(
+                session_id, data, expected_turn_count=state.turn_count,
+                expected_summary_revision=state.summary_revision, expected_state=expected_state,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        return migrated, data
+
+    def _normalize_legacy_intake_question(
+        self, session_id: str, state: AdvisorState, expected_state: dict[str, Any]
+    ) -> tuple[AdvisorState, dict[str, Any]]:
+        if (
+            state.intake_mode != "legacy"
+            or
+            state.phase != "intake"
+            or state.pending_field not in {"introduction", "home_institution", "year", "term"}
+            or state.revision_mode
+            or state.retry_available
+            or state.confirmed_at is not None
+            or state.pending_prompts
+            or self.store.get_pending_advisor_turn(session_id) is not None
+        ):
+            return state, expected_state
+        if state.pending_field == "introduction":
+            next_question, next_field = _OPENING_QUESTION, "introduction"
+        elif state.draft.facts.departure_year is None:
+            next_question, next_field = _DEPARTURE_YEAR_QUESTION, "departure_year"
+        else:
+            next_question, next_field = _SUPPLEMENT_QUESTION, "additional_info"
+        if state.pending_question == next_question and state.pending_field == next_field:
+            return state, expected_state
+        normalized = state.model_copy(update={
+            "pending_question": next_question,
+            "pending_field": next_field,
+            "unresolved": [
+                field for field in state.unresolved
+                if field not in {"home_institution", "year", "term"}
+            ],
+        }, deep=True)
+        data = normalized.model_dump(mode="json")
+        try:
+            self.store.save_advisor_state(
+                session_id, data, expected_turn_count=state.turn_count,
+                expected_summary_revision=state.summary_revision,
+                expected_state=expected_state,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        return normalized, data
+
+    def _recover_completed_core_from_history(
+        self, session_id: str, state: AdvisorState, expected_state: dict[str, Any]
+    ) -> AdvisorState:
+        """Restore explicit core facts without closing an existing intake."""
+        if (
+            state.phase != "intake"
+            or state.pending_field not in {*_INTRO_CORE_FIELDS, "home_institution", "year"}
+            or state.revision_mode
+            or state.retry_available
+            or not self._uses_intro_flow(state)
+        ):
+            return state
+        draft = state.draft.model_copy(deep=True)
+        revised_fields = {
+            turn.revised_field for turn in state.history if turn.revised_field is not None
+        }
+        for turn in state.history:
+            if turn.skipped or not turn.redacted_answer:
+                continue
+            explicit = extract_explicit_core_facts(turn.redacted_answer, turn.field)
+            if turn.field == "major":
+                plain_major = self._plain_major_answer(turn.redacted_answer)
+                if plain_major:
+                    explicit["major"] = plain_major
+            for name, value in explicit.items():
+                if name not in revised_fields and getattr(draft.facts, name) in (None, ""):
+                    setattr(draft.facts, name, value)
+        if getattr(draft.facts, state.pending_field) in (None, ""):
+            return state
+        unresolved = sorted(set(state.unresolved) - {
+            field for field in {*_INTRO_CORE_FIELDS, "home_institution", "year"}
+            if getattr(draft.facts, field) not in (None, "")
+        })
+        changed = draft.facts != state.draft.facts
+        research_status = "stale" if changed and state.confirmed_at else state.research_status
+        recovered = state.model_copy(update={
+            "phase": "intake",
+            "pending_question": (
+                _DEPARTURE_YEAR_QUESTION if draft.facts.departure_year is None
+                else _SUPPLEMENT_QUESTION
+            ),
+            "pending_field": (
+                "departure_year" if draft.facts.departure_year is None
+                else "additional_info"
+            ),
+            "pending_confirmation": state.pending_confirmation or bool(changed and state.confirmed_at),
+            "draft": draft,
+            "unresolved": unresolved,
+            "summary_revision": state.summary_revision + int(changed),
+            "research_status": research_status,
+            "research_revision": None if research_status == "stale" else state.research_revision,
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, recovered.model_dump(mode="json"),
+                expected_turn_count=state.turn_count,
+                expected_summary_revision=state.summary_revision,
+                expected_state=expected_state,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        if research_status == "stale":
+            self.store.invalidate_research_jobs(session_id, recovered.summary_revision)
+        logger.info("Advisor intake restored from prior redacted answers: reason=known_pending_field")
+        return recovered
+
+    @staticmethod
+    def _plain_major_answer(text: str | None) -> str | None:
+        candidate = (text or "").strip().rstrip("。.!！?？").strip()
+        if (
+            0 < len(candidate) <= 40
+            and candidate.endswith(("系", "學程", "組"))
+            and not any(char.isspace() for char in candidate)
+            and not candidate.startswith(("不知道", "沒有", "未定", "不是", "不確定", "我"))
+            and "[" not in candidate
+            and "]" not in candidate
+        ):
+            return candidate
+        return None
+
+    @staticmethod
+    def _narrow_proposal_scope(
+        state: AdvisorState,
+        request: AdvisorTurnRequest,
+        proposal: AdvisorAgentProposal,
+    ) -> None:
+        if state.intake_mode == "structured_preferences" and state.phase != "follow_up":
+            ignored = sorted(proposal.fact_updates.model_dump(exclude_none=True))
+            if ignored or proposal.clear_fields or proposal.remove_preference_keys:
+                logger.warning(
+                    "Advisor proposal narrowed: stage=scope reason=form_owned_facts fields=%s",
+                    ignored,
+                )
+            proposal.fact_updates = type(proposal.fact_updates)()
+            proposal.fact_evidence = {}
+            proposal.clear_fields = []
+            proposal.remove_preference_keys = []
+            return
+        target_field = request.revise_field or state.pending_field
+        if target_field == "introduction" or request.skip or not request.revise_field:
+            return
+        allowed = {
+            "grade": {"grade", "grade_scale"},
+            "language_tests": {"language_tests"},
+            "preferences": set(),
+        }.get(target_field, {target_field} if target_field else set())
+        ignored = set()
+        for name in type(proposal.fact_updates).model_fields:
+            if name not in allowed and getattr(proposal.fact_updates, name) is not None:
+                setattr(proposal.fact_updates, name, None)
+                ignored.add(name)
+        kept_clears = [name for name in proposal.clear_fields if name in allowed]
+        ignored.update(set(proposal.clear_fields) - set(kept_clears))
+        proposal.clear_fields = kept_clears
+        if target_field != "preferences" and proposal.remove_preference_keys:
+            proposal.remove_preference_keys = []
+            ignored.add("preferences")
+        if ignored:
+            logger.warning(
+                "Advisor proposal narrowed: stage=scope reason=out_of_scope_fact fields=%s",
+                sorted(ignored),
+            )
+
     def _validate_proposal_scope(
         self,
         state: AdvisorState,
@@ -695,7 +1295,7 @@ class AdvisorService:
             "language_tests": {"language_tests"},
             "preferences": set(),
         }.get(target_field, {target_field} if target_field else set())
-        if target_field == "introduction":
+        if target_field in {"introduction", "additional_info"} or not request.revise_field:
             invalid_updates = set()
             invalid_clears = set(proposal.clear_fields)
         else:
@@ -725,9 +1325,9 @@ class AdvisorService:
 
     @staticmethod
     def _uses_intro_flow(state: AdvisorState) -> bool:
-        return state.pending_field == "introduction" or any(
+        return state.intake_mode == "legacy" and (state.pending_field == "introduction" or any(
             turn.field == "introduction" for turn in state.history
-        )
+        ))
 
     @staticmethod
     def _proposal_repair_reason(proposed: Any) -> str:
@@ -755,18 +1355,30 @@ class AdvisorService:
         missing_core: list[str],
         remaining_follow_up: list[str],
         previous_question: str | None,
+        is_follow_up: bool,
+        *,
+        preferences_only: bool = False,
     ) -> str | None:
         if proposal.complete:
-            if missing_core:
-                return "core_field_missing"
             return "unresolved_fields_remaining" if remaining_follow_up else None
         field = proposal.question_field
         if field is None:
             return "question_field_missing"
+        if preferences_only and field != "preferences":
+            return "fact_question_not_allowed"
+        if (
+            field == "year"
+            and proposal.question
+            and "年級" not in proposal.question
+            and any(word in proposal.question for word in ("學年", "哪一年", "年份", "西元", "民國"))
+        ):
+            return "ambiguous_year_question"
         if proposal.question and proposal.question.count("?") + proposal.question.count("？") > 1:
             return "multiple_questions"
         if proposal.question and previous_question and proposal.question.strip() == previous_question.strip():
             return "repeated_question"
+        if not is_follow_up and field in {"home_institution", "year", "term"}:
+            return "not_needed_in_intake"
         if missing_core and field not in missing_core:
             return "core_field_missing"
         if remaining_follow_up and field not in remaining_follow_up:
@@ -797,6 +1409,7 @@ class AdvisorService:
     def _revision_question(field: str) -> str:
         labels = {
             "home_institution": "就讀學校", "degree": "學位類別", "year": "出發時年級",
+            "departure_year": "預計出發年份",
             "major": "主修科系", "grade": "GPA 與滿分制", "grade_scale": "GPA 滿分制",
             "language_tests": "語言檢定", "language_levels": "語言級別",
             "nationality": "國籍或護照身份", "term": "預計交換學期", "preferences": "交換偏好",
@@ -838,6 +1451,7 @@ class AdvisorService:
         message: str,
         stage: str | None = None,
         reason: str | None = None,
+        expected_state: dict[str, Any],
     ) -> dict[str, Any]:
         if stage is not None and reason is not None:
             logger.warning("Advisor proposal rejected: stage=%s reason=%s", stage, reason)
@@ -865,6 +1479,7 @@ class AdvisorService:
                 new_state.model_dump(mode="json"),
                 expected_turn_count=state.turn_count,
                 expected_summary_revision=state.summary_revision,
+                expected_state=expected_state,
             )
         except AdvisorConcurrencyError as exc:
             raise AdvisorRequestError(
@@ -907,6 +1522,7 @@ class AdvisorService:
         redacted_text: str | None,
         skipped: bool,
         next_question: str | None,
+        expected_state: dict[str, Any],
     ) -> None:
         try:
             self.store.save_advisor_turn(
@@ -922,6 +1538,7 @@ class AdvisorService:
                 new_state.model_dump(mode="json"),
                 expected_turn_count=prior_state.turn_count,
                 expected_summary_revision=prior_state.summary_revision,
+                expected_state=expected_state,
             )
         except AdvisorConcurrencyError as exc:
             raise AdvisorRequestError(
@@ -934,6 +1551,7 @@ class AdvisorService:
         draft = state.draft.model_dump(mode="json")
         draft["preference_draft"]["source_texts"] = []
         return {
+            "intake_mode": state.intake_mode,
             "phase": state.phase,
             "question": state.pending_question,
             "question_field": state.pending_field,
@@ -947,6 +1565,13 @@ class AdvisorService:
             "history": [turn.model_dump(mode="json") for turn in state.history],
             "unresolved": state.unresolved,
             "turn_count": state.turn_count,
+            "can_continue_interview": (
+                state.turn_count < self.max_turns
+                and state.phase in {"intake", "review", "ready"}
+                and state.research_status != "running"
+                and not state.retry_available
+                and state.service_error is None
+            ),
             "summary_revision": state.summary_revision,
             "confirmed_revision": state.confirmed_revision,
             "pending_confirmation": state.pending_confirmation,

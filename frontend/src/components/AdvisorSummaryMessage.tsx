@@ -14,6 +14,7 @@ const factLabels: Record<string, string> = {
   home_institution: '就讀學校',
   degree: '學位類別',
   year: '出發時年級',
+  departure_year: '預計出發年份',
   major: '主修科系',
   grade: 'GPA',
   grade_scale: 'GPA 滿分制',
@@ -29,6 +30,7 @@ function factLines(facts: ProfileFacts): string[] {
     facts.home_institution && `就讀 ${facts.home_institution}`,
     facts.degree && `學位：${facts.degree}`,
     facts.year !== null && `出發時年級：${facts.year} 年級`,
+    facts.departure_year != null && `預計出發年份：${facts.departure_year} 年`,
     facts.major && `主修：${facts.major}`,
     facts.grade !== null && `GPA：${facts.grade}${facts.grade_scale ? `／${facts.grade_scale} 分制` : '（滿分制待補充）'}`,
     facts.nationality && `國籍或護照身份：${facts.nationality}`,
@@ -42,14 +44,28 @@ function factLines(facts: ProfileFacts): string[] {
 }
 
 export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
-  const confirmed = Boolean(state.confirmed_at && !state.pending_confirmation)
+  const confirmed = Boolean(
+    state.confirmed_at && !state.pending_confirmation &&
+    typeof state.confirmed_revision === 'number' &&
+    state.confirmed_revision === state.summary_revision,
+  )
   const facts = confirmed && state.confirmed_facts ? state.confirmed_facts : state.draft.facts
   const factors = confirmed && state.confirmed_preferences
     ? state.confirmed_preferences.factors
     : state.draft.preference_draft.factors
   const lines = factLines(facts)
-  const missingFields = new Set(state.unresolved)
-  for (const field of ['home_institution', 'degree', 'year', 'major', 'grade', 'grade_scale', 'language_tests', 'language_levels', 'nationality', 'term'] as const) {
+  const optionalUntilSource = new Set(['home_institution', 'year', 'term'])
+  const sourcePromptFields = new Set([...state.pending_prompts, ...state.deferred_prompts].flatMap((prompt) => {
+    if (typeof prompt !== 'object' || prompt === null || !('requirement' in prompt) || !prompt.requirement) return []
+    return 'field' in prompt && typeof prompt.field === 'string' ? [prompt.field] : []
+  }))
+  const missingFields = new Set(state.unresolved.filter((field) => {
+    if (optionalUntilSource.has(field) && !sourcePromptFields.has(field)) return false
+    if (!(field in facts)) return field === 'preferences'
+    const value = facts[field as keyof ProfileFacts]
+    return value === null || value === '' || (Array.isArray(value) && value.length === 0)
+  }))
+  for (const field of ['degree', 'departure_year', 'major', 'grade', 'grade_scale', 'language_tests', 'language_levels', 'nationality'] as const) {
     const value = facts[field]
     if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {
       missingFields.add(field)
@@ -66,8 +82,8 @@ export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
       {factors.length > 0 && (
         <p>你在意的方向：{factors.map((factor) => `${preferenceLabels[factor.key]}：${factor.value}`).join('；')}。</p>
       )}
-      {missing.length > 0 && <p>還沒提供：{missing.join('、')}。這些資料會保持未知，不會被推測。</p>}
-      {!confirmed && <p>請確認以上理解是否正確；需要修改的地方可以直接在下方對話修正。</p>}
+      {missing.length > 0 && <p>還沒提供：{missing.join('、')}。{state.intake_mode === 'structured_preferences' ? '申請事實可在上方表格補充；若官網資格需要，之後可能再問。' : '可補充；若官網資格需要，之後可能再問。'}未提供的資料保持未知。</p>}
+      {!confirmed && <p>{state.intake_mode === 'structured_preferences' ? '請核對上方表格與目前排名偏好，再確認前往下一步。' : '請確認以上理解是否正確；需要修改的地方可以直接在下方對話修正。'}</p>}
     </AdvisorAgentMessage>
   )
 }

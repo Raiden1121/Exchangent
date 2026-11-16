@@ -21,6 +21,7 @@ from exangent.domain.models import (
     Requirement,
     RequirementCheck,
 )
+from exangent.domain.preference_signals import extract_preference_signals
 from exangent.domain.ranking import (
     CandidateRankingEvidence,
     PreferenceMatch,
@@ -181,6 +182,7 @@ def _candidate_ranking_evidence(
     result: EligibilityResult,
     context: dict,
     summary_revision: int,
+    preference_pages: list[dict] | None = None,
 ) -> CandidateRankingEvidence:
     home_source = next(
         (
@@ -205,6 +207,42 @@ def _candidate_ranking_evidence(
             source_sha256=home_source.get("content_hash"),
         )
         geo_signal = geography.neighboring_countries(code)
+    approved_preference_sources: dict[str, str] = {}
+    preference_signals = []
+    if home_source and home_source.get("content_hash"):
+        source_id = home_source["source_id"]
+        version = home_source["content_hash"]
+        approved_preference_sources[source_id] = version
+        for header, value in candidate.raw_cells.items():
+            if not any(term in header.casefold() for term in (
+                "housing", "dorm", "club", "societ", "sport", "shuttle",
+                "metro", "rail", "bus", "transport", "住宿", "宿舍", "社團",
+                "運動", "接駁", "交通", "捷運", "地鐵", "鐵路", "公車",
+            )):
+                continue
+            citation = Evidence(
+                kind="home_pdf", title=candidate.source_filename or candidate.document_id,
+                excerpt="", page=candidate.source_page,
+                observed_at=context["candidate"].get("document_created_at"),
+                source_version=version, source_sha256=version,
+            )
+            preference_signals.extend(extract_preference_signals(
+                candidate_id=candidate.id, source_id=source_id, evidence=citation,
+                text=f"{header}: {value}",
+            ))
+    for page in preference_pages or []:
+        source_id = f"host_web:{page['canonical_url']}"
+        version = page["content_hash"]
+        approved_preference_sources[source_id] = version
+        citation = Evidence(
+            kind="host_web", title=page["school_name"], excerpt="",
+            url=page["canonical_url"], observed_at=page["fetched_at"],
+            source_version=version, source_sha256=version,
+        )
+        preference_signals.extend(extract_preference_signals(
+            candidate_id=candidate.id, source_id=source_id, evidence=citation,
+            text=page["public_text"],
+        ))
     return CandidateRankingEvidence(
         candidate_id=candidate.id,
         evaluated_summary_revision=summary_revision,
@@ -213,6 +251,8 @@ def _candidate_ranking_evidence(
         host_country_code=code if home_source else None,
         host_country_evidence=country_evidence,
         geo_signal=geo_signal,
+        approved_preference_sources=approved_preference_sources,
+        preference_signals=preference_signals,
     )
 
 
@@ -443,7 +483,7 @@ def get_recommendations(
             or state.research_status != "complete"
             or state.research_revision != state.summary_revision
             or state.pending_confirmation
-            or (state.confirmed_revision is not None and state.confirmed_revision != state.summary_revision)
+            or state.confirmed_revision != state.summary_revision
         ):
             raise HTTPException(
                 status_code=409,
@@ -482,10 +522,13 @@ def get_recommendations(
                 context["evidence_state"],
             )
             _current_source_versions(context, current_source_versions)
+            preference_pages = store.get_usable_preference_pages(
+                session_id, candidate.id, now=evaluated_at
+            )
             evaluated.append((candidate, result, context))
             candidate_evidence.append(
                 _candidate_ranking_evidence(
-                    candidate, result, context, state.summary_revision
+                    candidate, result, context, state.summary_revision, preference_pages
                 )
             )
 

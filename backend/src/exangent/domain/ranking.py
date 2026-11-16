@@ -19,15 +19,18 @@ from exangent.domain.models import (
     PreferenceFactor,
     ProfileFacts,
 )
+from exangent.domain.preference_signals import PreferenceSignal, requested_feature
 
 MatchStatus = Literal["matched", "not_matched", "unknown", "not_scored"]
-_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel"}
+_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel", "lifestyle", "transport"}
 _KEY_ORDER = {
     "destination": 0,
     "budget": 1,
     "term": 2,
     "course_interest": 3,
     "regional_travel": 4,
+    "lifestyle": 5,
+    "transport": 6,
 }
 _GENERIC_NEARBY_PHRASES = (
     "nearby countries",
@@ -70,6 +73,8 @@ class CandidateRankingEvidence(BaseModel):
     host_country_code: str | None = None
     host_country_evidence: Evidence | None = None
     geo_signal: GeoSignal | None = None
+    approved_preference_sources: dict[str, str] = Field(default_factory=dict)
+    preference_signals: list[PreferenceSignal] = Field(default_factory=list)
 
 
 class RankingEvidenceSnapshot(BaseModel):
@@ -681,7 +686,59 @@ def _evaluate_factor(
         return _budget_match(factor, candidate, context)
     if factor.key == "course_interest":
         return _interest_match(factor, candidate, context)
+    if factor.key in {"lifestyle", "transport"}:
+        return _facility_match(factor, candidate, context, snapshot)
     return _regional_travel_match(factor, candidate, context, snapshot)
+
+
+def _facility_match(
+    factor: PreferenceFactor,
+    candidate: Candidate,
+    context: CandidateRankingEvidence,
+    snapshot: RankingEvidenceSnapshot,
+) -> _Outcome:
+    feature = requested_feature(factor.key, factor.value)
+    if feature is None:
+        return _Outcome(
+            status="not_scored",
+            explanation="此偏好尚未指定單一可核對的設施或服務，請補充具體需求。",
+        )
+    valid: list[PreferenceSignal] = []
+    for signal in context.preference_signals:
+        citation = signal.evidence
+        version = context.approved_preference_sources.get(signal.source_id)
+        if (
+            signal.candidate_id != candidate.id
+            or signal.key != factor.key
+            or signal.feature != feature
+            or not version
+            or citation.source_version != version
+            or snapshot.current_source_versions.get(signal.source_id) != version
+            or citation.kind not in {"host_web", "home_pdf"}
+            or (citation.kind == "host_web" and (
+                signal.source_id != f"host_web:{citation.url}" or not citation.url
+            ))
+            or (citation.kind == "home_pdf" and (
+                citation.page != candidate.source_page
+                or signal.source_id != f"home_pdf:document:{candidate.document_id}"
+            ))
+        ):
+            continue
+        valid.append(signal)
+    if not valid or len({signal.polarity for signal in valid}) != 1:
+        return _Outcome(
+            status="unknown",
+            explanation="目前沒有可核對且版本有效的官方資料，無法確認此需求。",
+        )
+    polarity = valid[0].polarity
+    return _Outcome(
+        status="matched" if polarity == "available" else "not_matched",
+        explanation=(
+            "官方資料明列此設施或服務。" if polarity == "available"
+            else "官方資料明確表示不提供此設施或服務。"
+        ),
+        citations=[valid[0].evidence],
+    )
 
 
 def rank_eligible(

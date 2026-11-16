@@ -1,10 +1,12 @@
 from io import BytesIO
 
 import pytest
-from exangent.adapters.azure import document_intelligence
-from exangent.services import document_ingestion
 from pypdf import PdfWriter
 from pypdf.annotations import Link
+
+from exangent.adapters.azure import document_intelligence
+from exangent.domain.models import Evidence, Requirement
+from exangent.services import document_ingestion
 
 
 def call_validator(content: bytes, filename: str, existing_pages: int = 0):
@@ -17,6 +19,63 @@ def validation_error_type():
     error_type = getattr(document_ingestion, "PdfValidationError", None)
     assert isinstance(error_type, type), "PdfValidationError must be implemented"
     return error_type
+
+
+def test_reviewed_cefr_exam_restriction_must_appear_in_source_excerpt():
+    excerpt = "English CEFR B2; only TOEIC is accepted"
+    rule = Requirement(
+        side="home", field="language", operator="gte",
+        value={"framework": "CEFR", "language": "English", "minimum_level": "B2", "accepted_exams": ["TOEIC"]},
+        evidence=Evidence(kind="home_pdf", title="rules.pdf", page=1, excerpt=excerpt),
+    )
+    assert document_ingestion.requirement_value_is_supported(rule, excerpt)
+    assert not document_ingestion.requirement_value_is_supported(rule, "English CEFR B2")
+    rule.value.pop("accepted_exams")
+    assert not document_ingestion.requirement_value_is_supported(rule, excerpt)
+
+
+@pytest.mark.parametrize(("excerpt", "exam", "field"), [
+    ("English CEFR B2; TOEIC is not accepted", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; TOEIC is not an accepted test", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; TOEIC is unacceptable", "TOEIC", "accepted_exams"),
+    ("English CEFR B2；多益非可接受檢定", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; TOEIC is accepted", "TOEIC", "excluded_exams"),
+    ("English CEFR B2; TOEIC Bridge only", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; TOEIC-Bridge only", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; TOEIC accepted; IELTS only", "TOEIC", "accepted_exams"),
+    ("English CEFR B2; IELTS only; TOEIC not accepted", "TOEIC", "excluded_exams"),
+    ("English CEFR B2; TOEIC not accepted; TFI not accepted", "TFI", "excluded_exams"),
+])
+def test_cefr_exam_lists_need_matching_source_polarity_and_exact_exam(excerpt, exam, field):
+    rule = Requirement(
+        side="home", field="language", operator="gte",
+        value={"framework": "CEFR", "language": "English", "minimum_level": "B2", field: [exam]},
+        evidence=Evidence(kind="home_pdf", title="rules.pdf", page=1, excerpt=excerpt),
+    )
+    assert not document_ingestion.requirement_value_is_supported(rule, excerpt)
+
+
+def test_cefr_excluded_exam_is_supported_by_matching_negative_source():
+    excerpt = "English CEFR B2; TOEIC is not recognized"
+    rule = Requirement(
+        side="home", field="language", operator="gte",
+        value={"framework": "CEFR", "language": "English", "minimum_level": "B2", "excluded_exams": ["TOEIC"]},
+        evidence=Evidence(kind="home_pdf", title="rules.pdf", page=1, excerpt=excerpt),
+    )
+    assert document_ingestion.requirement_value_is_supported(rule, excerpt)
+
+
+def test_cefr_complete_acceptance_and_exclusion_lists_are_source_supported():
+    excerpt = "English CEFR B2; IELTS only; TOEIC and TOEFL iBT not accepted"
+    rule = Requirement(
+        side="home", field="language", operator="gte",
+        value={
+            "framework": "CEFR", "language": "English", "minimum_level": "B2",
+            "accepted_exams": ["IELTS"], "excluded_exams": ["TOEIC", "TOEFL iBT"],
+        },
+        evidence=Evidence(kind="home_pdf", title="rules.pdf", page=1, excerpt=excerpt),
+    )
+    assert document_ingestion.requirement_value_is_supported(rule, excerpt)
 
 
 def test_valid_pdf_returns_sanitized_name_and_page_count(make_pdf):

@@ -84,6 +84,9 @@ function CandidateCard({
               <li key={id}>
                 <strong>{check.requirement.field ?? '條件群組'}：{check.status === 'met' ? '符合' : check.status === 'unmet' ? '未符合' : '未知'}</strong>
                 <span>{check.reason}</span>
+                {check.reference_url && <a href={check.reference_url} target="_blank" rel="noreferrer">
+                  CEFR 對照來源（{check.reference_version ?? '參考資料'}）
+                </a>}
                 <span>{check.requirement.evidence.title}{check.requirement.evidence.page ? `，第 ${check.requirement.evidence.page} 頁` : ''}</span>
               </li>
             ))}
@@ -201,7 +204,10 @@ export function Recommendations({
   const confirmed = Boolean(
     advisorState?.confirmed_at &&
       advisorState.confirmed_facts &&
-      advisorState.confirmed_preferences,
+      advisorState.confirmed_preferences &&
+      typeof advisorState.confirmed_revision === 'number' &&
+      advisorState.confirmed_revision === advisorState.summary_revision &&
+      !advisorState.pending_confirmation,
   )
   const ready = Boolean(
     sessionId &&

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
 from exangent.adapters.store import Store
 from exangent.domain import eligibility, geography, ranking
 from exangent.domain.models import (
@@ -446,6 +447,19 @@ def test_new_host_requirement_returns_a_typed_cited_follow_up_field():
         ProfileFacts(), _candidate(), [], [rule], _evidence_state(host_sources=[_host_source()])
     )
     assert skipped_answer.status == "unknown"
+
+
+def test_form_exam_name_and_numeric_grade_scale_match_equivalent_official_labels():
+    language_rule = _host_rule("language", "gte", {"exam": "IELTS　Academic", "score": 7})
+    grade_rule = _host_rule("grade", "gte", {"scale": "4.0", "minimum": 3.5})
+    facts = ProfileFacts(
+        language_tests=[{"exam": "IELTS Academic", "score": 7.5}],
+        grade=3.8,
+        grade_scale="4",
+    )
+
+    assert eligibility.requirement_fact_status(language_rule, facts) == "met"
+    assert eligibility.requirement_fact_status(grade_rule, facts) == "met"
 
 
 def test_store_builds_a_versioned_evidence_snapshot_and_records_empty_home_coverage(tmp_path):
@@ -1093,3 +1107,260 @@ def test_ranker_caps_results_at_five():
 
     assert len(ranked) == 5
     assert [item.rank for item in ranked] == [1, 2, 3, 4, 5]
+
+
+def _preference_signal(candidate_id: str, key: str, feature: str, *,
+                       polarity: str = "available", version: str = "host-v1") -> dict:
+    return {
+        "candidate_id": candidate_id,
+        "source_id": "host_web:https://host.example.edu/about",
+        "key": key,
+        "feature": feature,
+        "polarity": polarity,
+        "evidence": Evidence(
+            kind="host_web", title="Official student life", url="https://host.example.edu/about",
+            excerpt="On-campus housing is available. Campus shuttle service is available.",
+            source_version=version,
+        ),
+    }
+
+
+def test_lifestyle_and_transport_score_only_explicit_current_candidate_evidence():
+    candidate = _rank_candidate("school-1")
+    context = _ranking_context(candidate)
+    context["eligibility"].coverage.sources[1].source_id = "host_web:https://host.example.edu/about"
+    context["approved_preference_sources"] = {"host_web:https://host.example.edu/about": "host-v1"}
+    context["preference_signals"] = [
+        _preference_signal("school-1", "lifestyle", "campus_housing"),
+        _preference_signal("school-1", "transport", "campus_shuttle"),
+    ]
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(factors=[
+            _preference("lifestyle", "校內住宿"),
+            _preference("transport", "校園接駁"),
+        ]), [candidate], _ranking_snapshot(context),
+    )
+    assert ranked[0].score == 1.0
+    assert [(match.key, match.status) for match in ranked[0].matches] == [
+        ("lifestyle", "matched"), ("transport", "matched")
+    ]
+    assert all(match.citations[0].url == "https://host.example.edu/about" for match in ranked[0].matches)
+
+
+def test_generic_convenience_is_not_scored_and_absence_is_unknown():
+    candidate = _rank_candidate("school-1")
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(factors=[
+            _preference("lifestyle", "生活熱鬧"),
+            _preference("transport", "交通方便"),
+            _preference("transport", "校園接駁"),
+        ]), [candidate], _ranking_snapshot(_ranking_context(candidate)),
+    )
+    assert [(item.value, item.status) for item in ranked[0].matches] == [
+        ("生活熱鬧", "not_scored"), ("交通方便", "not_scored"),
+        ("校園接駁", "unknown"),
+    ]
+    assert ranked[0].score == 0
+
+
+def test_negative_source_statement_is_not_a_positive_match():
+    from exangent.domain.preference_signals import extract_preference_signals
+
+    signals = extract_preference_signals(
+        candidate_id="school-1", source_id="host_web:school-1",
+        evidence=Evidence(
+            kind="host_web", title="Official student life", url="https://host.example.edu/about",
+            excerpt="No on-campus housing is available.", source_version="host-v1",
+        ),
+        text="No on-campus housing is available.",
+    )
+    assert [(item.feature, item.polarity) for item in signals] == [
+        ("campus_housing", "unavailable")
+    ]
+
+
+def test_preference_signal_negation_stays_with_its_clause():
+    from exangent.domain.preference_signals import extract_preference_signals
+
+    signals = extract_preference_signals(
+        candidate_id="school-1", source_id="host_web:https://host.example.edu/life",
+        evidence=Evidence(
+            kind="host_web", title="Student life", url="https://host.example.edu/life",
+            excerpt="", source_version="host-v1",
+        ),
+        text="No on-campus housing is available, but student clubs are available.",
+    )
+    assert {(signal.feature, signal.polarity) for signal in signals} == {
+        ("campus_housing", "unavailable"), ("student_clubs", "available"),
+    }
+
+
+def test_preference_signal_does_not_treat_no_extra_fee_as_no_shuttle():
+    from exangent.domain.preference_signals import extract_preference_signals
+
+    signals = extract_preference_signals(
+        candidate_id="school-1", source_id="host_web:https://host.example.edu/life",
+        evidence=Evidence(kind="host_web", title="Transport", excerpt="",
+                          url="https://host.example.edu/life", source_version="host-v1"),
+        text="No extra fee for campus shuttle service is required.",
+    )
+    assert signals == []
+
+
+def test_preference_signal_splits_opposite_polarities_at_semicolon():
+    from exangent.domain.preference_signals import extract_preference_signals
+
+    signals = extract_preference_signals(
+        candidate_id="school-1", source_id="host_web:https://host.example.edu/life",
+        evidence=Evidence(kind="host_web", title="Transport", excerpt="",
+                          url="https://host.example.edu/life", source_version="host-v1"),
+        text="No campus shuttle is offered; bus service is available.",
+    )
+    assert {(signal.feature, signal.polarity) for signal in signals} == {
+        ("campus_shuttle", "unavailable"), ("bus", "available"),
+    }
+
+
+@pytest.mark.parametrize("statement", [
+    "On-campus housing is available for graduate students only.",
+    "On-campus housing is available for graduate students.",
+    "校內住宿僅供研究生使用。",
+])
+def test_preference_signal_rejects_restricted_degree_claim(statement):
+    from exangent.domain.preference_signals import extract_preference_signals
+
+    signals = extract_preference_signals(
+        candidate_id="school-1", source_id="host_web:https://host.example.edu/life",
+        evidence=Evidence(kind="host_web", title="Housing", excerpt="",
+                          url="https://host.example.edu/life", source_version="host-v1"),
+        text=statement,
+    )
+    assert signals == []
+
+
+@pytest.mark.parametrize("approval,version,candidate_id", [
+    ({}, "host-v1", "school-1"),
+    ({"host_web:https://host.example.edu/about": "host-v1"}, "host-v2", "school-1"),
+    ({"host_web:https://host.example.edu/about": "host-v1"}, "host-v1", "other-school"),
+])
+def test_preference_signal_rejects_unapproved_stale_or_other_candidate_page(
+    approval, version, candidate_id
+):
+    candidate = _rank_candidate("school-1")
+    context = _ranking_context(candidate)
+    context["eligibility"].coverage.sources[1].source_id = "host_web:https://host.example.edu/about"
+    context["approved_preference_sources"] = approval
+    context["preference_signals"] = [
+        _preference_signal(candidate_id, "lifestyle", "campus_housing", version=version)
+    ]
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(factors=[_preference("lifestyle", "校內住宿")]),
+        [candidate], _ranking_snapshot(context),
+    )
+    assert ranked[0].matches[0].status == "unknown"
+    assert ranked[0].score == 0
+
+
+def test_preference_signal_citations_survive_recommendation_response():
+    from exangent.api.routes.recommendations import _recommendation_item
+
+    candidate = _rank_candidate("school-1")
+    context = _ranking_context(candidate)
+    context["eligibility"].coverage.sources[1].source_id = "host_web:https://host.example.edu/about"
+    context["approved_preference_sources"] = {"host_web:https://host.example.edu/about": "host-v1"}
+    context["preference_signals"] = [_preference_signal("school-1", "lifestyle", "campus_housing")]
+    ranked = ranking.rank_eligible(
+        ProfileFacts(), ConfirmedPreference(factors=[_preference("lifestyle", "校內住宿")]),
+        [candidate], _ranking_snapshot(context),
+    )[0]
+    output = _recommendation_item(
+        candidate, context["eligibility"],
+        {"evidence_state": {"home_sources": [], "host_sources": []}, "candidate": {}},
+        ranked,
+    )
+    assert output.preference_matches[0].citations[0].excerpt.startswith("On-campus housing")
+    assert any(source.url == "https://host.example.edu/about" for source in output.sources)
+
+
+def test_store_returns_only_candidate_approved_fresh_preference_pages(tmp_path):
+    store = Store(tmp_path / "preferences.sqlite", tmp_path / "uploads")
+    session_id = store.create_session()
+    document = store.add_document(session_id, "partners.pdf", b"private partner list")
+    store.save_document_review(session_id, document["id"], [
+        {"id": candidate_id, "name": "Host University", "source_page": index,
+         "country": "Germany", "program": "Exchange", "home_reviewed": True}
+        for index, candidate_id in enumerate(("school-1", "school-2"), start=1)
+    ], [], [])
+    page = store.save_shared_official_page(SharedOfficialPage(
+        school_id="host-university", school_name="Host University",
+        canonical_url="https://host.example.edu/life", topic_class="general",
+        fetched_at=NOW - timedelta(days=1),
+        public_text="On-campus housing is available.", embedding_version="unindexed-v1",
+    ))
+    store.confirm_candidate_source(session_id, "school-1", page["id"])
+
+    assert [item["id"] for item in store.get_usable_preference_pages(session_id, "school-1", now=NOW)] == [page["id"]]
+    assert store.get_usable_preference_pages(session_id, "school-2", now=NOW) == []
+    assert store.get_usable_preference_pages(session_id, "school-1", now=NOW + timedelta(days=31)) == []
+
+    store.save_shared_official_page(SharedOfficialPage(
+        school_id="host-university", school_name="Host University",
+        canonical_url="https://host.example.edu/life", topic_class="general",
+        fetched_at=NOW,
+        public_text="Updated page without the old claim.", embedding_version="unindexed-v1",
+    ))
+    assert store.get_usable_preference_pages(session_id, "school-1", now=NOW) == []
+
+
+def test_recommendation_evidence_assembles_official_page_signals():
+    from exangent.api.routes.recommendations import _candidate_ranking_evidence
+
+    candidate = _rank_candidate("school-1")
+    context = _ranking_context(candidate)
+    context["eligibility"].coverage.sources[1].source_id = "host_web:https://host.example.edu/life"
+    context["eligibility"].coverage.sources[1].version = "page-v1"
+    context["evidence_state"] = {
+        "home_sources": [{
+            "document_id": "doc-1", "source_id": "home_pdf:document:doc-1",
+            "content_hash": "home-v1", "filename": "partners.pdf", "reviewed": True,
+        }],
+        "host_sources": [],
+    }
+    context["candidate"] = {"document_created_at": "2026-11-15T00:00:00Z"}
+    page = {
+        "canonical_url": "https://host.example.edu/life", "content_hash": "page-v1",
+        "school_name": "Host University", "fetched_at": "2026-11-15T10:00:00Z",
+        "public_text": "On-campus housing is available. Campus shuttle service is available.",
+    }
+    assembled = _candidate_ranking_evidence(
+        candidate, context["eligibility"], context, 3, [page]
+    )
+    assert {(signal.key, signal.feature) for signal in assembled.preference_signals} == {
+        ("lifestyle", "campus_housing"), ("transport", "campus_shuttle")
+    }
+    assert assembled.approved_preference_sources == {
+        "home_pdf:document:doc-1": "home-v1",
+        "host_web:https://host.example.edu/life": "page-v1",
+    }
+
+
+def test_recommendation_evidence_extracts_only_relevant_reviewed_pdf_cells():
+    from exangent.api.routes.recommendations import _candidate_ranking_evidence
+
+    candidate = _rank_candidate("school-1", raw_cells={
+        "校內住宿": "提供宿舍", "備註": "校園接駁有待確認",
+    })
+    context = _ranking_context(candidate)
+    context["evidence_state"] = {
+        "home_sources": [{
+            "document_id": "doc-1", "source_id": "home_pdf:document:doc-1",
+            "content_hash": "home-v1", "filename": "partners.pdf", "reviewed": True,
+        }], "host_sources": [],
+    }
+    context["candidate"] = {"document_created_at": "2026-11-15T00:00:00Z"}
+    signals = _candidate_ranking_evidence(
+        candidate, context["eligibility"], context, 3
+    ).preference_signals
+    assert [(signal.feature, signal.evidence.page) for signal in signals] == [
+        ("campus_housing", 4)
+    ]

@@ -16,6 +16,7 @@ from exangent.adapters.azure.document_intelligence import (
     AnalyzedDocument,
     as_analyzed_document,
 )
+from exangent.domain.language import exam_restrictions_supported
 from exangent.domain.models import (
     Candidate,
     Evidence,
@@ -198,6 +199,18 @@ def requirement_value_is_supported(requirement: Requirement, source_excerpt: str
         return minimum in numbers and scale in numbers
     if requirement.field == "language" and requirement.operator == "gte":
         value = requirement.value
+        if isinstance(value, dict) and str(value.get("framework", "")).casefold() == "cefr":
+            language = str(value.get("language", "")).strip()
+            level = str(value.get("minimum_level", "")).strip()
+            accepted = value.get("accepted_exams")
+            excluded = value.get("excluded_exams")
+            if not language or not level or not _contains_value(source_excerpt, language) or not _contains_value(source_excerpt, level):
+                return False
+            if any(entry is not None and (not isinstance(entry, list) or not entry) for entry in (accepted, excluded)):
+                return False
+            if not all(isinstance(name, str) and name.strip() for name in (accepted or []) + (excluded or [])):
+                return False
+            return exam_restrictions_supported(source_excerpt, accepted, excluded)
         if (
             not isinstance(value, dict)
             or not isinstance(value.get("exam"), str)

@@ -435,17 +435,20 @@ class Store:
         *,
         expected_summary_revision: int | None = None,
         expected_turn_count: int | None = None,
+        expected_state: dict | None = None,
     ) -> None:
         self._require_session(session_id)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if expected_summary_revision is not None or expected_turn_count is not None:
+            if expected_summary_revision is not None or expected_turn_count is not None or expected_state is not None:
                 current = db.execute(
                     "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
                 ).fetchone()
                 if current is None:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
                 current_state = json.loads(current["data"])
+                if expected_state is not None and current_state != expected_state:
+                    raise AdvisorConcurrencyError("advisor state changed concurrently")
                 if expected_summary_revision is not None and current_state.get("summary_revision") != expected_summary_revision:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
                 if expected_turn_count is not None and current_state.get("turn_count") != expected_turn_count:
@@ -478,6 +481,28 @@ class Store:
             ).fetchone()
         return dict(row) if row else None
 
+    def abandon_pending_advisor_turn(
+        self, session_id: str, state: dict, *, expected_state: dict
+    ) -> None:
+        """Discard one unsaved private answer and update its state in one transaction."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
+            ).fetchone()
+            if row is None or json.loads(row["data"]) != expected_state:
+                raise AdvisorConcurrencyError("advisor state changed concurrently")
+            deleted = db.execute(
+                "DELETE FROM pending_advisor_turns WHERE session_id=?", (session_id,)
+            )
+            if deleted.rowcount != 1:
+                raise AdvisorConcurrencyError("pending advisor answer changed concurrently")
+            db.execute(
+                "UPDATE advisor_states SET data=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=?",
+                (json.dumps(state, ensure_ascii=False, allow_nan=False), session_id),
+            )
+
     def save_pending_advisor_turn(
         self,
         session_id: str,
@@ -486,6 +511,7 @@ class Store:
         *,
         expected_turn_count: int,
         expected_summary_revision: int | None = None,
+        expected_state: dict | None = None,
     ) -> None:
         """Persist a failed submission without advancing completed-turn history."""
         self._require_session(session_id)
@@ -496,11 +522,16 @@ class Store:
             ).fetchone()
             if int(row["count"]) != expected_turn_count or state.get("turn_count") != expected_turn_count:
                 raise AdvisorConcurrencyError("advisor turn state changed concurrently")
-            if expected_summary_revision is not None:
+            if expected_summary_revision is not None or expected_state is not None:
                 current = db.execute(
                     "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
                 ).fetchone()
-                if current is None or json.loads(current["data"]).get("summary_revision") != expected_summary_revision:
+                if current is None:
+                    raise AdvisorConcurrencyError("advisor state changed concurrently")
+                current_state = json.loads(current["data"])
+                if expected_state is not None and current_state != expected_state:
+                    raise AdvisorConcurrencyError("advisor state changed concurrently")
+                if expected_summary_revision is not None and current_state.get("summary_revision") != expected_summary_revision:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
             db.execute(
                 "INSERT INTO pending_advisor_turns(session_id, question, field, raw_text, "
@@ -592,6 +623,7 @@ class Store:
         *,
         expected_turn_count: int,
         expected_summary_revision: int | None = None,
+        expected_state: dict | None = None,
     ) -> None:
         """Atomically append a private turn and its corresponding state revision."""
         self._require_session(session_id)
@@ -603,11 +635,16 @@ class Store:
             ).fetchone()
             if int(row["count"]) != expected_turn_count:
                 raise AdvisorConcurrencyError("advisor turn state changed concurrently")
-            if expected_summary_revision is not None:
+            if expected_summary_revision is not None or expected_state is not None:
                 current = db.execute(
                     "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
                 ).fetchone()
-                if current is None or json.loads(current["data"]).get("summary_revision") != expected_summary_revision:
+                if current is None:
+                    raise AdvisorConcurrencyError("advisor state changed concurrently")
+                current_state = json.loads(current["data"])
+                if expected_state is not None and current_state != expected_state:
+                    raise AdvisorConcurrencyError("advisor state changed concurrently")
+                if expected_summary_revision is not None and current_state.get("summary_revision") != expected_summary_revision:
                     raise AdvisorConcurrencyError("advisor summary state changed concurrently")
             if int(state.get("turn_count", -1)) != expected_turn_count + 1:
                 raise ValueError("advisor state turn count must advance by one")
@@ -1535,6 +1572,69 @@ class Store:
             return None
         newest = max(current_pages, key=lambda page: (page.fetched_at, page.recorded_at, page.id))
         return newest.model_dump(mode="json")
+
+    def get_usable_preference_pages(
+        self, session_id: str, candidate_id: str, *, now: datetime | None = None
+    ) -> list[dict]:
+        """All current official pages approved for this reviewed candidate's preferences."""
+        self._require_session(session_id)
+        now = now or datetime.now(UTC)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must include a timezone")
+        now = now.astimezone(UTC)
+        with self._db() as db:
+            candidate = db.execute(
+                "SELECT candidates.data, documents.analysis_status FROM candidates "
+                "JOIN documents ON documents.id=candidates.document_id "
+                "AND documents.session_id=candidates.session_id "
+                "WHERE candidates.session_id=? AND candidates.id=?",
+                (session_id, candidate_id),
+            ).fetchone()
+            if (
+                candidate is None
+                or candidate["analysis_status"] != "reviewed"
+                or json.loads(candidate["data"]).get("home_reviewed") is not True
+            ):
+                return []
+            candidate_data = json.loads(candidate["data"])
+            approved = db.execute(
+                "SELECT page.school_id, page.canonical_url, page.topic_class, "
+                "page.content_hash, link.provenance FROM session_candidate_sources AS link "
+                "JOIN shared_official_pages AS page ON page.id=link.page_id "
+                "WHERE link.session_id=? AND link.candidate_id=? "
+                "AND link.approval_status='approved' AND link.provenance IS NOT NULL "
+                "AND link.authorized_at IS NOT NULL "
+                "AND page.topic_class IN ('general', 'condition')",
+                (session_id, candidate_id),
+            ).fetchall()
+            pages = {}
+            for source in approved:
+                if source["provenance"] == "reviewed_pdf_url":
+                    pdf_url = candidate_data.get("official_url")
+                    try:
+                        if canonicalize_https_url(pdf_url) != source["canonical_url"]:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                elif source["provenance"] != "session_user_confirmation":
+                    continue
+                latest = db.execute(
+                    "SELECT * FROM shared_official_pages WHERE school_id=? AND canonical_url=? "
+                    "ORDER BY fetched_at DESC, recorded_at DESC, id DESC LIMIT 1",
+                    (source["school_id"], source["canonical_url"]),
+                ).fetchone()
+                if (
+                    latest is None
+                    or latest["content_hash"] != source["content_hash"]
+                    or latest["topic_class"] != source["topic_class"]
+                    or not latest["public_text"].strip()
+                ):
+                    continue
+                page = self._shared_page_model(latest)
+                max_age = timedelta(days=30) if page.topic_class == "general" else timedelta(hours=24)
+                if timedelta(0) <= now - page.fetched_at <= max_age:
+                    pages[page.id] = page.model_dump(mode="json")
+        return list(pages.values())
 
     def get_shared_official_page_versions(
         self,

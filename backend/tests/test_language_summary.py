@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+
 from exangent import config
 from exangent.adapters.azure import language
 

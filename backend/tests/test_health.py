@@ -1,9 +1,11 @@
-from exangent.api.main import app
-from exangent.config import Settings
 from fastapi.testclient import TestClient
 
+from exangent.api.main import app
+from exangent.config import Settings
 
-def test_health_reports_configuration_without_secret_values():
+
+def test_health_reports_configuration_without_secret_values(monkeypatch):
+    monkeypatch.setattr("exangent.api.main.get_settings", lambda: Settings.model_construct())
     response = TestClient(app).get("/api/health")
     assert response.status_code == 200
     body = response.json()

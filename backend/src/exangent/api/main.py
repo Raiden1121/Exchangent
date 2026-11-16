@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 from fastapi import FastAPI
 
 from exangent.adapters.store import Store
+from exangent.api.routes.advisor import reference_router
 from exangent.api.routes.advisor import router as advisor_router
 from exangent.api.routes.chat import router as chat_router
 from exangent.api.routes.documents import router as documents_router
@@ -58,6 +59,7 @@ app = FastAPI(title="Exchangent", version="0.1.0", lifespan=lifespan)
 app.include_router(sessions_router)
 app.include_router(documents_router)
 app.include_router(advisor_router)
+app.include_router(reference_router)
 app.include_router(chat_router)
 app.include_router(recommendations_router)
 

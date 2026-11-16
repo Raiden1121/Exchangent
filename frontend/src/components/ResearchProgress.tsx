@@ -129,8 +129,8 @@ export function ResearchProgress({
       advisorState.confirmed_facts &&
       advisorState.confirmed_preferences &&
       !advisorState.pending_confirmation &&
-      (advisorState.confirmed_revision == null ||
-        advisorState.confirmed_revision === advisorState.summary_revision),
+      typeof advisorState.confirmed_revision === 'number' &&
+      advisorState.confirmed_revision === advisorState.summary_revision,
   )
   const followUpPending = advisorState?.phase === 'follow_up' || advisorState?.phase === 'intake'
   const researchRunning =
@@ -280,7 +280,7 @@ export function ResearchProgress({
           {showFollowUp && (advisorState?.phase === 'follow_up' ? advisorState.question : followUpField?.question) && (
             <p className="follow-up-prompt">
               {advisorState?.phase === 'follow_up' ? advisorState.question : followUpField?.question}
-              {advisorState?.phase === 'follow_up' && advisorState.question_field && advisorState.question_field !== 'introduction' && (
+              {advisorState?.phase === 'follow_up' && advisorState.question_field && advisorState.question_field !== 'introduction' && advisorState.question_field !== 'additional_info' && (
                 <span>（補充{advisorFieldLabels[advisorState.question_field]}）</span>
               )}
               {followUpField?.candidate_id && candidatesById.has(followUpField.candidate_id) && (

@@ -4,7 +4,51 @@ from pathlib import Path
 from threading import Event, local
 
 import pytest
-from exangent.adapters.store import Store
+
+from exangent.adapters.store import AdvisorConcurrencyError, Store
+from exangent.domain.models import AdvisorState
+
+
+@pytest.mark.parametrize("operation", ["state", "turn", "pending"])
+def test_advisor_writes_reject_changed_state_even_when_counters_match(tmp_path, operation):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    session_id = store.create_session()
+    original = AdvisorState(
+        pending_question="你目前就讀哪一所大學？", pending_field="home_institution"
+    ).model_dump(mode="json")
+    store.create_advisor_state(session_id, original)
+    changed = {**original, "pending_question": "目前資料已確認"}
+    store.save_advisor_state(session_id, changed)
+
+    with pytest.raises(AdvisorConcurrencyError):
+        if operation == "state":
+            store.save_advisor_state(
+                session_id, original, expected_turn_count=0,
+                expected_summary_revision=0, expected_state=original,
+            )
+        elif operation == "turn":
+            store.save_advisor_turn(
+                session_id,
+                {"question": original["pending_question"], "field": "home_institution"},
+                {**original, "turn_count": 1}, expected_turn_count=0,
+                expected_summary_revision=0, expected_state=original,
+            )
+        else:
+            store.save_pending_advisor_turn(
+                session_id,
+                {"question": original["pending_question"], "field": "home_institution"},
+                original, expected_turn_count=0, expected_summary_revision=0,
+                expected_state=original,
+            )
+
+    assert store.get_advisor_state(session_id) == changed
+    assert store.get_advisor_turns(session_id) == []
+    assert store.get_pending_advisor_turn(session_id) is None
+
+
+def test_advisor_additional_info_is_only_a_conversation_slot():
+    state = AdvisorState(pending_question="還想補充什麼？", pending_field="additional_info")
+    assert AdvisorState.model_validate(state.model_dump(mode="json")).pending_field == "additional_info"
 
 
 def test_store_keeps_sessions_isolated_and_deletes_uploaded_files(tmp_path):

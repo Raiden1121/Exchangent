@@ -1,7 +1,9 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from exangent.domain.eligibility import evaluate_candidate
+from pydantic import ValidationError
+
+from exangent.domain.eligibility import evaluate_candidate, requirement_fact_status
 from exangent.domain.models import (
     AdvisorDraft,
     Candidate,
@@ -11,7 +13,6 @@ from exangent.domain.models import (
     Profile,
     Requirement,
 )
-from pydantic import ValidationError
 
 HOME = Evidence(kind="home_pdf", title="quota.pdf", page=2, excerpt="IELTS 6.5")
 HOST = Evidence(
@@ -102,6 +103,117 @@ def test_missing_language_score_is_unknown():
     result = evaluate_candidate(school, Profile())
     assert result.status == "unknown"
     assert result.checks[0].status == "unknown"
+
+
+def test_toeic_reference_can_meet_unrestricted_english_b2_with_source_reason():
+    rule = _cefr_requirement("英語")
+    result = evaluate_candidate(candidate(rule), Profile(language_tests=[{"exam": "多益", "score": 855}]))
+    assert result.status == "eligible"
+    assert result.checks[0].status == "met"
+    assert "TOEIC" in result.checks[0].reason
+    assert "B2" in result.checks[0].reason
+    assert result.checks[0].reference_url.startswith("https://")
+    assert result.checks[0].reference_version
+
+
+def test_restricted_cefr_rule_filters_exams_and_untyped_levels():
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": "English CEFR B2; TOEFL iBT or TOEIC accepted"})
+    rule.value["accepted_exams"] = ["TOEFL iBT"]
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "unknown"
+    assert requirement_fact_status(rule, Profile(language_levels=[{"language": "English", "level": "B2"}])) == "unknown"
+    rule.value["accepted_exams"] = ["TOEIC"]
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "unknown"
+    rule.value["accepted_exams"] = ["TOEFL iBT", "TOEIC"]
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "met"
+
+
+def test_cefr_rule_with_exam_list_without_source_support_remains_unknown():
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": "English CEFR B2"})
+    rule.value["accepted_exams"] = ["TOEIC"]
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "unknown"
+
+
+def test_unstructured_exam_restriction_keeps_cefr_unknown():
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": "English B2; IELTS only"})
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "unknown"
+
+
+@pytest.mark.parametrize(("excerpt", "lists"), [
+    ("English CEFR B2; TOEIC is not recognized", {}),
+    ("English CEFR B2; TOEIC is not accepted", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC is not an accepted test", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC is unacceptable", {}),
+    ("English CEFR B2；多益非可接受檢定", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC is accepted", {"excluded_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC Bridge only", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC-Bridge only", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; Cambridge English only", {}),
+    ("English CEFR B2; TOEFL only", {}),
+    ("English CEFR B2; TOEIC accepted; IELTS only", {"accepted_exams": ["TOEIC"]}),
+    ("English CEFR B2; IELTS only; TOEIC not accepted", {"excluded_exams": ["TOEIC"]}),
+    ("English CEFR B2; TOEIC not accepted; TFI not accepted", {"excluded_exams": ["TFI"]}),
+])
+def test_cefr_exam_restriction_without_matching_structured_evidence_is_unknown(excerpt, lists):
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": excerpt})
+    rule.value.update(lists)
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEIC", "score": 855}])) == "unknown"
+
+
+def test_exclusive_ielts_cannot_be_lost_when_only_toeic_exclusion_is_structured():
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": "English CEFR B2; IELTS only; TOEIC not accepted"})
+    rule.value["excluded_exams"] = ["TOEIC"]
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEFL iBT", "score": 95, "score_scale": "0-120"}])) == "unknown"
+
+
+def test_exam_alternatives_in_source_require_structured_acceptance_list():
+    rule = _cefr_requirement("English")
+    rule.evidence = HOST.model_copy(update={"excerpt": "English CEFR B2: IELTS or TOEIC"})
+    profile = Profile(language_tests=[{"exam": "TOEFL iBT", "score": 4, "score_scale": "1-6"}])
+    assert requirement_fact_status(rule, profile) == "unknown"
+
+
+def test_new_ibt_does_not_meet_legacy_score_without_reported_comparable_total():
+    rule = Requirement(
+        side="host", field="language", operator="gte",
+        value={"exam": "TOEFL iBT", "score": 80, "score_scale": "0-120"}, evidence=HOST,
+    )
+    new = {"exam": "TOEFL iBT", "score": 4, "score_scale": "1-6"}
+    assert requirement_fact_status(rule, Profile(language_tests=[new])) == "unknown"
+    assert requirement_fact_status(rule, Profile(language_tests=[{**new, "reported_legacy_total": 85}])) == "met"
+    assert requirement_fact_status(rule, Profile(language_tests=[{"exam": "TOEFL iBT", "score": 90, "score_scale": "0-120"}])) == "met"
+
+
+def test_new_ibt_inconsistent_reported_old_total_cannot_meet_legacy_threshold():
+    rule = Requirement(
+        side="host", field="language", operator="gte",
+        value={"exam": "TOEFL iBT", "score": 115, "score_scale": "0-120"}, evidence=HOST,
+    )
+    profile = Profile(language_tests=[{
+        "exam": "TOEFL iBT", "score": 4.5, "score_scale": "1-6", "reported_legacy_total": 120,
+    }])
+    assert requirement_fact_status(rule, profile) == "unknown"
+
+
+def test_section_only_exam_rule_compares_reported_sections_without_total():
+    rule = Requirement(
+        side="host", field="language", operator="gte",
+        value={"exam": "TOEIC Speaking and Writing", "sections": {"Speaking": 160, "Writing": 150}},
+        evidence=HOST,
+    )
+    profile = Profile(language_tests=[{
+        "exam": "TOEIC Speaking and Writing", "sections": {"Speaking": 160, "Writing": 160},
+    }])
+    assert requirement_fact_status(rule, profile) == "met"
+
+
+def test_degree_comparison_accepts_common_bachelor_alias():
+    rule = Requirement(side="host", field="degree", operator="eq", value="Bachelor", evidence=HOST)
+    assert requirement_fact_status(rule, Profile(degree="學士")) == "met"
 
 
 def test_major_restriction_that_fails_is_ineligible():

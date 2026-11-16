@@ -51,12 +51,16 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
     input.advisor?.confirmed_at &&
       input.advisor.confirmed_facts &&
       input.advisor.confirmed_preferences &&
-      !(input.advisor.phase === 'review' && input.advisor.pending_confirmation),
+      input.advisor.phase !== 'intake' &&
+      !input.advisor.pending_confirmation &&
+      typeof input.advisor.confirmed_revision === 'number' &&
+      input.advisor.confirmed_revision === input.advisor.summary_revision,
   )
   const researchComplete = Boolean(
     summaryConfirmed &&
       !input.advisor?.pending_confirmation &&
-      (input.advisor?.confirmed_revision == null || input.advisor.confirmed_revision === input.advisor.summary_revision) &&
+      typeof input.advisor?.confirmed_revision === 'number' &&
+      input.advisor.confirmed_revision === input.advisor.summary_revision &&
       hasReviewedSchool &&
       input.advisor?.phase === 'ready' &&
       input.advisor.research_status === 'complete' &&
@@ -65,7 +69,7 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
   const completed = [hasUpload, hasReviewedSchool, summaryConfirmed, researchComplete, false]
   const reasons = [
     null,
-    '請先完成交換校或名額清單 PDF 的分析。',
+    '請先上傳並完成交換校或名額清單 PDF 的分析。',
     '請先選擇並儲存至少一間有興趣的學校。',
     '請先完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false

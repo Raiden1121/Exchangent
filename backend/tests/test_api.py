@@ -6,6 +6,8 @@ from threading import Barrier, Lock
 from uuid import UUID
 
 import pytest
+from fastapi.testclient import TestClient
+
 from exangent import config
 from exangent.adapters.azure import document_intelligence, openai_client
 from exangent.adapters.azure.language import AzureLanguageAnalyzer
@@ -13,7 +15,6 @@ from exangent.adapters.store import Store
 from exangent.api import main as api_main
 from exangent.api.main import app
 from exangent.config import Settings
-from fastapi.testclient import TestClient
 
 
 def _test_settings(azure_enabled: bool = False) -> Settings:
@@ -1157,6 +1158,7 @@ def _seed_recommendation_state(
     state = AdvisorState(
         phase=phase,
         summary_revision=summary_revision,
+        confirmed_revision=summary_revision,
         confirmed_facts=ProfileFacts(year=3),
         confirmed_preferences=ConfirmedPreference(
             factors=[{"key": "destination", "value": "Japan", "confirmed": True}]
@@ -1244,6 +1246,21 @@ def test_recommendations_rejects_revised_summary_until_researched(session_client
         research_revision=1,
     )
     _seed_recommendation_candidates(store, session_id, [{"id": "candidate-stale"}])
+
+    response = _recommendations(client, session_id)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "research_not_current"
+
+
+def test_recommendations_require_exact_confirmed_revision(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _seed_recommendation_state(store, session_id)
+    legacy = store.get_advisor_state(session_id)
+    legacy["confirmed_revision"] = None
+    store.save_advisor_state(session_id, legacy)
+    _seed_recommendation_candidates(store, session_id, [{"id": "candidate-legacy"}])
 
     response = _recommendations(client, session_id)
 

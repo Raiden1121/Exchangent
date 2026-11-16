@@ -10,6 +10,7 @@ const facts = {
   home_institution: '',
   degree: '',
   year: null,
+  departure_year: null,
   major: '',
   grade: null,
   grade_scale: '',
@@ -81,6 +82,9 @@ function researchReadyAdvisorState() {
     question: null,
     question_field: null,
     confirmed_at: '2026-11-15T00:00:00Z',
+    summary_revision: 1,
+    confirmed_revision: 1,
+    pending_confirmation: false,
     confirmed_facts: facts,
     confirmed_preferences: { factors: [] },
     research_status: 'complete',
@@ -151,7 +155,7 @@ function researchJob(status: 'awaiting_approval' | 'complete') {
   }
 }
 
-function mockSessionApi() {
+function mockSessionApi(options: { deleteStatus?: number } = {}) {
   const requests: Array<{ url: string; method: string }> = []
   let questionCount = 0
   let resolveDelayedQuestion: ((response: Response) => void) | null = null
@@ -161,6 +165,7 @@ function mockSessionApi() {
     requests.push({ url, method })
 
     if (method === 'DELETE' && url === '/api/sessions/session-old') {
+      if (options.deleteStatus) return jsonResponse({ detail: 'delete failed' }, options.deleteStatus)
       return new Response(null, { status: 204 })
     }
     if (method === 'POST' && url === '/api/sessions/session-old/questions') {
@@ -207,13 +212,15 @@ it('deletes private server data and starts a fresh browser-tab session', async (
   const user = userEvent.setup()
   const { requests } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
-  vi.spyOn(window, 'confirm').mockReturnValue(true)
 
   render(<App />)
 
   const deleteButton = await screen.findByRole('button', { name: '刪除本次資料' })
   await waitFor(() => expect((deleteButton as HTMLButtonElement).disabled).toBe(false))
   await user.click(deleteButton)
+  expect(screen.getByRole('dialog', { name: '刪除本次資料？' })).toBeTruthy()
+  expect(requests.some(({ method }) => method === 'DELETE')).toBe(false)
+  await user.click(screen.getByRole('button', { name: '確認刪除' }))
 
   await waitFor(() => {
     expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe('session-new')
@@ -228,23 +235,40 @@ it('keeps the session when the applicant cancels deletion', async () => {
   const user = userEvent.setup()
   const { requests } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
-  vi.spyOn(window, 'confirm').mockReturnValue(false)
 
   render(<App />)
 
   const deleteButton = await screen.findByRole('button', { name: '刪除本次資料' })
   await waitFor(() => expect((deleteButton as HTMLButtonElement).disabled).toBe(false))
   await user.click(deleteButton)
+  await user.click(screen.getByRole('button', { name: '取消刪除' }))
 
   expect(requests.some(({ method }) => method === 'DELETE')).toBe(false)
   expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe('session-old')
+})
+
+it('shows a visible error and keeps the current page when deletion fails', async () => {
+  const user = userEvent.setup()
+  const { requests } = mockSessionApi({ deleteStatus: 500 })
+  window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
+  window.sessionStorage.setItem('exangent.step.session-old', 'results')
+
+  render(<App />)
+  await screen.findByRole('heading', { name: '推薦結果', level: 1 })
+  await user.click(screen.getByRole('button', { name: '刪除本次資料' }))
+  await user.click(screen.getByRole('button', { name: '確認刪除' }))
+
+  await screen.findByRole('alert', { name: '刪除失敗' })
+  expect(screen.getByRole('heading', { name: '推薦結果', level: 1 })).toBeTruthy()
+  expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe('session-old')
+  expect(requests).toContainEqual({ url: '/api/sessions/session-old', method: 'DELETE' })
+  expect(requests.some(({ url, method }) => url === '/api/sessions' && method === 'POST')).toBe(false)
 })
 
 it('clears prior-session Q&A drafts and ignores an in-flight private response after reset', async () => {
   const user = userEvent.setup()
   const { requests, resolveDelayedQuestion } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
-  vi.spyOn(window, 'confirm').mockReturnValue(true)
 
   render(<App />)
 
@@ -265,11 +289,12 @@ it('clears prior-session Q&A drafts and ignores an in-flight private response af
 
   const deleteButton = screen.getByRole('button', { name: '刪除本次資料' })
   await user.click(deleteButton)
+  await user.click(screen.getByRole('button', { name: '確認刪除' }))
   await screen.findByRole('status', { name: '工作階段已重設' })
 
   expect(screen.queryByText('舊工作階段的私人回答')).toBeNull()
   expect(screen.queryByRole('link', { name: '私人校務.pdf，第 2 頁' })).toBeNull()
-  expect((screen.getByLabelText('回答') as HTMLTextAreaElement).value).toBe('')
+  expect(screen.queryByLabelText('回答')).toBeNull()
   expect((screen.getByLabelText('問題') as HTMLTextAreaElement).value).toBe('')
 
   await act(async () => {
@@ -324,7 +349,6 @@ it('ignores a late old-session source decision refresh after reset', async () =>
   })
   vi.stubGlobal('fetch', fetchMock)
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
-  vi.spyOn(window, 'confirm').mockReturnValue(true)
 
   render(<App />)
 
@@ -352,6 +376,7 @@ it('ignores a late old-session source decision refresh after reset', async () =>
   })
 
   await user.click(screen.getByRole('button', { name: '刪除本次資料' }))
+  await user.click(screen.getByRole('button', { name: '確認刪除' }))
   await screen.findByRole('status', { name: '工作階段已重設' })
   const oldAdvisorReadsBeforeDecisionCompletes = requests.filter(
     ({ url, method }) => url === '/api/sessions/session-old/advisor/turns' && method === 'POST',

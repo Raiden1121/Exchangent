@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+
 from exangent.adapters.azure import openai_client
 from exangent.config import Settings
 

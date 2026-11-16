@@ -1,9 +1,13 @@
 import socket
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
+from threading import Event
 
 import pytest
+from fastapi.testclient import TestClient
+
 from exangent import config
 from exangent.adapters.store import ResearchJobConflict, Store
 from exangent.api.main import app
@@ -15,7 +19,6 @@ from exangent.domain.models import (
     ProfileFacts,
     Requirement,
 )
-from fastapi.testclient import TestClient
 
 
 @pytest.fixture
@@ -23,7 +26,9 @@ def research_client(tmp_path, monkeypatch):
     store = Store(tmp_path / "research.sqlite", tmp_path / "uploads")
     old_store = getattr(app.state, "store", None)
     old_service = getattr(app.state, "web_research_service", None)
+    old_advisor_service = getattr(app.state, "advisor_service", None)
     app.state.store = store
+    app.state.advisor_service = None
     if hasattr(app.state, "web_research_service"):
         delattr(app.state, "web_research_service")
     monkeypatch.setattr(
@@ -47,6 +52,7 @@ def research_client(tmp_path, monkeypatch):
             yield client, store
     finally:
         app.state.store = old_store
+        app.state.advisor_service = old_advisor_service
         if old_service is None:
             if hasattr(app.state, "web_research_service"):
                 delattr(app.state, "web_research_service")
@@ -65,6 +71,175 @@ def test_research_requires_a_confirmed_summary(research_client):
 
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "confirmed_summary_required"
+
+
+def test_research_requires_confirmed_revision_to_match_draft(research_client):
+    client, store = research_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _confirm_summary(store, session_id)
+    state = store.get_advisor_state(session_id)
+    state["confirmed_revision"] = None
+    store.save_advisor_state(session_id, state)
+    _add_reviewed_candidates(store, session_id, ["candidate-1"])
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/research",
+        json={"candidate_ids": ["candidate-1"]},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "confirmed_summary_required"
+
+
+def test_research_start_conflicts_when_interview_reopens_after_state_read(research_client, monkeypatch):
+    client, store = research_client
+    session_id = client.post("/api/sessions").json()["id"]
+    _confirm_summary(store, session_id)
+    _add_reviewed_candidates(store, session_id, ["candidate-1"])
+    read_started = Event()
+    resume_read = Event()
+    original = store.get_reviewed_candidates
+
+    def paused_reviewed_candidates(loaded_session_id):
+        read_started.set()
+        assert resume_read.wait(timeout=5)
+        return original(loaded_session_id)
+
+    monkeypatch.setattr(store, "get_reviewed_candidates", paused_reviewed_candidates)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        research = workers.submit(
+            client.post, f"/api/sessions/{session_id}/advisor/research",
+            json={"candidate_ids": ["candidate-1"]},
+        )
+        assert read_started.wait(timeout=5)
+        reopened = client.post(f"/api/sessions/{session_id}/advisor/continue")
+        resume_read.set()
+        conflict = research.result(timeout=5)
+
+    assert reopened.status_code == 200, reopened.text
+    assert conflict.status_code == 409
+    assert store.get_advisor_state(session_id)["phase"] == "intake"
+
+
+def test_research_worker_does_not_replace_reopened_interview_with_same_revision(
+    research_client, monkeypatch
+):
+    client, store = research_client
+    session_id = _new_session(client)
+    _confirm_summary(store, session_id)
+    _add_reviewed_candidates(store, session_id, ["candidate-1"])
+    service = _install_research_service(research_client, FakeWebSearcher(), FakePageReader())
+    job = service.start(session_id, {"candidate_ids": ["candidate-1"]})
+    entered = Event()
+    resume = Event()
+
+    def paused_candidate(_session_id, _candidate):
+        entered.set()
+        assert resume.wait(timeout=5)
+        return service._failed_outcome("candidate-1", "unavailable", "暫時無法研究。"), []
+
+    monkeypatch.setattr(service, "_research_candidate", paused_candidate)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        worker = workers.submit(service.run_job, session_id, job["job_id"])
+        assert entered.wait(timeout=5)
+        reopened = store.get_advisor_state(session_id)
+        reopened.update({
+            "phase": "intake", "pending_field": "additional_info",
+            "pending_question": "還想補充什麼？", "pending_confirmation": True,
+        })
+        store.save_advisor_state(session_id, reopened)
+        resume.set()
+        result = worker.result(timeout=5)
+
+    assert result["status"] == "stale"
+    saved = store.get_advisor_state(session_id)
+    assert saved["phase"] == "intake"
+    assert saved["pending_confirmation"] is True
+    assert saved["pending_field"] == "additional_info"
+
+
+def test_research_worker_detects_state_change_between_final_read_and_save(
+    research_client, monkeypatch
+):
+    client, store = research_client
+    session_id = _new_session(client)
+    _confirm_summary(store, session_id)
+    _add_reviewed_candidates(store, session_id, ["candidate-1"])
+    service = _install_research_service(research_client, FakeWebSearcher(), FakePageReader())
+    job = service.start(session_id, {"candidate_ids": ["candidate-1"]})
+    entered = Event()
+    resume = Event()
+    original_save = store.save_advisor_state
+
+    def paused_save(*args, **kwargs):
+        entered.set()
+        assert resume.wait(timeout=5)
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_advisor_state", paused_save)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        worker = workers.submit(service.run_job, session_id, job["job_id"])
+        assert entered.wait(timeout=5)
+        changed = store.get_advisor_state(session_id)
+        changed.update({
+            "phase": "intake", "pending_field": "additional_info",
+            "pending_question": "還想補充什麼？", "pending_confirmation": True,
+        })
+        original_save(session_id, changed)
+        resume.set()
+        result = worker.result(timeout=5)
+
+    assert result["status"] == "stale"
+    assert store.get_advisor_state(session_id)["pending_confirmation"] is True
+
+
+def test_source_decision_cannot_replace_reopened_interview(
+    research_client, monkeypatch
+):
+    client, store = research_client
+    session_id = _new_session(client)
+    _confirm_summary(store, session_id)
+    researching = store.get_advisor_state(session_id)
+    researching.update({"phase": "research", "research_status": "running"})
+    store.save_advisor_state(session_id, researching)
+    service = _install_research_service(research_client, FakeWebSearcher(), FakePageReader())
+    job = store.create_research_job(session_id, {
+        "summary_revision": 1, "status": "awaiting_approval", "phase": "research",
+        "outcomes": [{
+            "candidate_id": "candidate-1", "status": "awaiting_approval",
+            "sources": [{
+                "canonical_url": "https://host.example.edu/exchange",
+                "approval_status": "pending",
+            }],
+            "errors": [],
+        }],
+    })
+    entered = Event()
+    resume = Event()
+    original_save = store.save_advisor_state
+
+    def paused_save(*args, **kwargs):
+        entered.set()
+        assert resume.wait(timeout=5)
+        return original_save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_advisor_state", paused_save)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        worker = workers.submit(
+            service._reconcile_source_decision, session_id, "candidate-1",
+            "https://host.example.edu/exchange", "rejected", None,
+        )
+        assert entered.wait(timeout=5)
+        reopened = store.get_advisor_state(session_id)
+        reopened.update({
+            "phase": "intake", "pending_field": "additional_info",
+            "pending_question": "還想補充什麼？", "pending_confirmation": True,
+        })
+        original_save(session_id, reopened)
+        resume.set()
+        worker.result(timeout=5)
+
+    assert store.get_research_job(session_id, job["job_id"])["status"] == "stale"
+    assert store.get_advisor_state(session_id)["pending_confirmation"] is True
 
 
 def _confirm_summary(
@@ -92,6 +267,7 @@ def _confirm_summary(
                 ]
             ),
             confirmed_at="2026-11-14T00:00:00Z",
+            confirmed_revision=1,
         ).model_dump(mode="json"),
     )
 
@@ -694,7 +870,7 @@ def test_research_discovered_restriction_creates_one_follow_up_question(research
             {
                 url: _public_page(
                     url,
-                    "Eligibility: applicants must provide their nationality and select an exchange term.",
+                    "Eligibility: applicants must provide their nationality and select an exchange term. Year of study is also listed.",
                 )
             }
         ),
@@ -705,15 +881,15 @@ def test_research_discovered_restriction_creates_one_follow_up_question(research
     state = AdvisorState.model_validate(store.get_advisor_state(session_id))
 
     assert job["phase"] == "follow_up"
-    assert job["missing_facts"] == ["nationality", "term"]
-    assert [item["field"] for item in job["missing_fields"]] == ["nationality", "term"]
+    assert job["missing_facts"] == ["nationality"]
+    assert [item["field"] for item in job["missing_fields"]] == ["nationality"]
     assert all(item["candidate_id"] == "candidate-follow-up" for item in job["missing_fields"])
     assert all(item["citations"][0]["url"] == url for item in job["missing_fields"])
     assert job["source_coverage"]["pages"][0]["readable"] is True
     assert job["source_coverage"]["pages"][0]["approval_status"] == "approved"
     assert state.phase == "follow_up"
     assert state.pending_field == "nationality"
-    assert state.unresolved == ["nationality", "term"]
+    assert state.unresolved == ["nationality"]
     assert state.pending_question.count("？") + state.pending_question.count("?") == 1
 
 
@@ -796,6 +972,50 @@ def test_research_uses_evaluator_for_missing_gpa_scale_and_test_sections(researc
     assert state.pending_prompts
     assert state.pending_prompts[0].requirement.field == "grade"
     assert state.unresolved == ["grade_scale", "language_tests"]
+
+
+def test_structured_official_rules_can_request_optional_school_study_year_and_term(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+    url = "https://source-facts.example.edu/exchange/requirements"
+    source = Evidence(
+        kind="host_web", title="Exchange Requirements", url=url,
+        excerpt="Home University applicants in year 3 may apply for Fall 2027.",
+        observed_at=now.isoformat(),
+    )
+    requirements = [
+        Requirement(side="host", field="home_institution", operator="eq", value="Home University", evidence=source),
+        Requirement(side="host", field="year", operator="gte", value=3, evidence=source),
+        Requirement(side="host", field="term", operator="eq", value="Fall 2027", evidence=source),
+    ]
+    _confirm_summary(
+        store, session_id,
+        facts=ProfileFacts(major="Computer Science", degree="Bachelor", departure_year=2027),
+    )
+    _add_reviewed_candidates(
+        store, session_id, ["candidate-typed-optional"],
+        official_url=url, requirements=requirements,
+    )
+    page = _seed_shared_page(
+        store, school_id="typed-optional-school", url=url, topic="condition",
+        fetched_at=now.isoformat(), text=source.excerpt,
+    )
+    _approve_page(store, session_id, "candidate-typed-optional", page)
+    _install_research_service(research_client, FakeWebSearcher(), FakePageReader(), now=lambda: now)
+
+    started = _start_research(client, session_id, ["candidate-typed-optional"])
+    job = _get_job(client, session_id, started["job_id"])
+    state = AdvisorState.model_validate(store.get_advisor_state(session_id))
+
+    assert job["phase"] == "follow_up"
+    assert {item["field"] for item in job["missing_fields"]} == {
+        "home_institution", "year", "term",
+    }
+    assert {prompt.field for prompt in state.pending_prompts} == {
+        "home_institution", "year", "term",
+    }
+    assert all(prompt.requirement is not None for prompt in state.pending_prompts)
 
 
 def test_toefl_rule_prompt_is_carried_into_advisor_state(research_client):

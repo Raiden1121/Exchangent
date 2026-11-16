@@ -7,13 +7,15 @@ import { Recommendations } from '../src/components/Recommendations'
 
 function readyState(): AdvisorResponse {
   const facts = {
-    home_institution: 'Home University', degree: 'Bachelor', year: 3, major: 'Computer Science',
+    home_institution: 'Home University', degree: 'Bachelor', year: 3, departure_year: 2027, major: 'Computer Science',
     grade: 3.8, grade_scale: '4.3', language_tests: [], language_levels: [], nationality: 'Taiwan', term: '2027 Fall',
   }
   return {
     phase: 'ready', question: null, question_field: null, pending_prompts: [], deferred_prompts: [],
     draft: { facts, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
-    history: [], unresolved: [], turn_count: 8, summary_revision: 2, confirmed_at: '2026-11-15T00:00:00Z',
+    history: [], unresolved: [], turn_count: 8, summary_revision: 2,
+    confirmed_revision: 2, pending_confirmation: false,
+    confirmed_at: '2026-11-15T00:00:00Z',
     confirmed_facts: facts, confirmed_preferences: { factors: [] }, research_status: 'complete', agent_status: 'available', service_error: null,
   }
 }
@@ -32,7 +34,7 @@ it('groups all eligibility outcomes and explains missing evidence and supported 
     evaluated_at: '2026-11-15T04:00:00Z', summary_revision: 2, partial: true, warnings: [],
     eligible: [{
       candidate_id: 'candidate-1', school: '北方大學', program: '交換計畫', country: '日本', status: 'eligible', rank: 1, score: 0.82,
-      checks: [{ requirement: { side: 'home', field: 'grade', operator: 'gte', value: 3, evidence: { kind: 'home_pdf', title: 'partners.pdf', excerpt: 'GPA >= 3.0', page: 2 } }, status: 'met', reason: '符合 GPA 要求。', subchecks: [] }],
+      checks: [{ requirement: { side: 'home', field: 'grade', operator: 'gte', value: 3, evidence: { kind: 'home_pdf', title: 'partners.pdf', excerpt: 'GPA >= 3.0', page: 2 } }, status: 'met', reason: 'TOEIC 855 → CEFR B2 參考級別', reference_url: 'https://www.ets.org/toeic', reference_version: 'ETS 2025', reference_estimated: true, subchecks: [] }],
       missing_fields: [], reasons: [], needed_evidence: [],
       sources: [{ kind: 'home_pdf', title: 'partners.pdf', excerpt: '交換計畫', page: 2, document_id: 'document-1' }],
       preference_matches: [{ key: 'regional_travel', value: '附近國家', status: 'matched', explanation: '日本有陸地鄰國；這只是鄰接近似訊號，不代表實際路線或入境可行。', citations: [{ kind: 'geo_reference', title: 'Natural Earth v5.1', excerpt: '陸地鄰接', url: 'https://example.org/geo' }] }],
@@ -56,6 +58,7 @@ it('groups all eligibility outcomes and explains missing evidence and supported 
   expect(screen.getByRole('heading', { name: '資料不足，尚無法判定' })).toBeTruthy()
   expect(screen.getByRole('heading', { name: '不符合資格' })).toBeTruthy()
   const eligible = screen.getByRole('article', { name: '北方大學：交換計畫' })
+  expect(within(eligible).getByRole('link', { name: 'CEFR 對照來源（ETS 2025）' }).getAttribute('href')).toBe('https://www.ets.org/toeic')
   expect(within(eligible).getByText('鄰接近似訊號')).toBeTruthy()
   expect(within(eligible).getByRole('link', { name: /partners.pdf，第 2 頁/ }).getAttribute('href')).toContain('/documents/document-1/file#page=2')
   const unknown = screen.getByRole('article', { name: '中部大學：春季交換' })
@@ -68,6 +71,15 @@ it('does not request recommendations while follow-up or research is incomplete',
   const fetchMock = vi.fn()
   vi.stubGlobal('fetch', fetchMock)
   render(<Recommendations sessionId="session-1" advisorState={{ ...readyState(), phase: 'follow_up', research_status: 'running' }} />)
+
+  expect(screen.getByText(/完成摘要確認、官方資料研究與資格補問後/)).toBeTruthy()
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('does not request recommendations for a stale confirmation', () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Recommendations sessionId="session-1" advisorState={{ ...readyState(), confirmed_revision: null }} />)
 
   expect(screen.getByText(/完成摘要確認、官方資料研究與資格補問後/)).toBeTruthy()
   expect(fetchMock).not.toHaveBeenCalled()

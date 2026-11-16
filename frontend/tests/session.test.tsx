@@ -83,6 +83,7 @@ function researchReadyAdvisorState() {
     confirmed_at: '2026-11-15T00:00:00Z',
     confirmed_facts: facts,
     confirmed_preferences: { factors: [] },
+    research_status: 'complete',
   }
 }
 
@@ -175,10 +176,10 @@ function mockSessionApi() {
       return jsonResponse({ id: 'session-new', expires_at: '2027-01-01T00:00:00Z' }, 201)
     }
     if (url.endsWith('/advisor/turns')) {
-      return jsonResponse(advisorState())
+      return jsonResponse(url.includes('session-old') ? researchReadyAdvisorState() : advisorState())
     }
     if (url.endsWith('/documents')) {
-      return jsonResponse([])
+      return jsonResponse(url.includes('session-old') ? [reviewedDocument()] : [])
     }
     throw new Error(`Unexpected request: ${method} ${url}`)
   })
@@ -239,7 +240,7 @@ it('keeps the session when the applicant cancels deletion', async () => {
   expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe('session-old')
 })
 
-it('clears prior-session drafts and ignores an in-flight private Q&A response after reset', async () => {
+it('clears prior-session Q&A drafts and ignores an in-flight private response after reset', async () => {
   const user = userEvent.setup()
   const { requests, resolveDelayedQuestion } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
@@ -247,9 +248,7 @@ it('clears prior-session drafts and ignores an in-flight private Q&A response af
 
   render(<App />)
 
-  const interviewAnswerField = await screen.findByLabelText('回答')
-  const interviewAnswer = interviewAnswerField as HTMLTextAreaElement
-  await user.type(interviewAnswer, '尚未送出的私人訪談草稿')
+  await user.click(await screen.findByRole('button', { name: /05 · 推薦結果/ }))
   const question = screen.getByLabelText('問題') as HTMLTextAreaElement
   await user.type(question, '舊工作階段的私人問題')
   await user.click(screen.getByRole('button', { name: '送出問題' }))
@@ -329,13 +328,16 @@ it('ignores a late old-session source decision refresh after reset', async () =>
 
   render(<App />)
 
+  await screen.findByRole('heading', { name: '推薦結果', level: 1 })
+  await user.click(await screen.findByRole('button', { name: /04 · 查找官網/ }))
+
   const candidateToggle = await screen.findByRole('checkbox', {
     name: 'Example University（Canada · Exchange）',
   })
   if (!(candidateToggle as HTMLInputElement).checked) {
     await user.click(candidateToggle)
   }
-  const startButton = await screen.findByRole('button', { name: '開始研究' })
+  const startButton = await screen.findByRole('button', { name: '重新研究' })
   await waitFor(() => expect((startButton as HTMLButtonElement).disabled).toBe(false))
   await user.click(startButton)
   const approveButton = await screen.findByRole('button', {

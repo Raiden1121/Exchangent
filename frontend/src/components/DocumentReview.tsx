@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { ThinkingOrb } from 'thinking-orbs'
 
 import {
   documentFileUrl,
@@ -14,6 +15,7 @@ import {
   type DocumentUploadResponse,
   type ReviewedCandidateSummary,
 } from '../api/client'
+import type { WorkflowDocument } from '../workflow'
 
 type ReviewCandidate = DocumentCandidate & { confirmed: boolean }
 type ReviewDocument = Omit<DocumentUploadResponse, 'candidates'> & {
@@ -48,7 +50,7 @@ function toReviewDocument(
 
 function readableDocumentError(error: ApiFailure): string {
   if (error.kind === 'network') {
-    return '無法連線到本機 Exangent API，請確認後端服務已啟動。'
+    return '暫時無法連線到文件服務，請稍後重試。'
   }
   if (error.kind === 'storage') {
     return '瀏覽器工作階段不可用，請重新載入頁面後再試。'
@@ -130,21 +132,28 @@ function duplicateCandidateIds(candidates: ReviewCandidate[]): Set<string> {
 export function DocumentReview({
   sessionId,
   onReviewedCandidatesChange,
+  onDocumentsChange,
+  mode = 'all',
 }: {
   sessionId: string | null
   onReviewedCandidatesChange?: (candidates: ReviewedCandidateSummary[]) => void
+  onDocumentsChange?: (documents: WorkflowDocument[], loaded: boolean) => void
+  mode?: 'upload' | 'review' | 'all'
 }) {
   const [documents, setDocuments] = useState<ReviewDocument[]>([])
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [loadingDocuments, setLoadingDocuments] = useState(false)
+  const [documentsLoaded, setDocumentsLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [mobilePreview, setMobilePreview] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     let active = true
     setDocuments([])
     setError(null)
+    setDocumentsLoaded(false)
     if (!sessionId) {
       setLoadingDocuments(false)
       return () => {
@@ -164,6 +173,7 @@ export function DocumentReview({
         setDocuments(result.data.map((document) => toReviewDocument(document)))
       }
       setLoadingDocuments(false)
+      setDocumentsLoaded(true)
     })
     return () => {
       active = false
@@ -189,6 +199,21 @@ export function DocumentReview({
     )
     onReviewedCandidatesChange(reviewed)
   }, [documents, onReviewedCandidatesChange])
+
+  useEffect(() => {
+    onDocumentsChange?.(
+      documents.map((document) => ({
+        id: document.document_id,
+        filename: document.filename,
+        status: document.status,
+        reviewRevision: document.review_revision,
+        confirmedCount: document.candidates.filter((candidate) => candidate.confirmed).length,
+        candidateCount: document.candidates.length,
+        saved: document.saved,
+      })),
+      documentsLoaded,
+    )
+  }, [documents, documentsLoaded, onDocumentsChange])
 
   function onFileChange(event: ChangeEvent<HTMLInputElement>) {
     setError(null)
@@ -343,11 +368,14 @@ export function DocumentReview({
 
   return (
     <section className="document-review">
-      <h2>交換文件</h2>
+      <h2>{mode === 'upload' ? '上傳交換校清單' : mode === 'review' ? '核對學校資料' : '交換文件'}</h2>
       <p>
-        上傳合作校清單 PDF，逐列對照原始內容。只有你勾選確認的列會列入後續研究；未確認列不會當成已核對資料。
+        {mode === 'upload'
+          ? '請上傳母校提供的交換校或名額清單 PDF。系統會擷取可核對的學校列。'
+          : '逐列對照原始 PDF。只有你確認並儲存的學校列會列入後續研究。'}
       </p>
 
+      {(mode === 'upload' || mode === 'all') && (
       <div className="document-upload">
         <label>
           上傳學校清單 PDF
@@ -373,11 +401,27 @@ export function DocumentReview({
           每個工作階段最多 {MAX_DOCUMENTS_PER_SESSION} 份 PDF，每份不超過 10 MiB，總頁數上限為 {MAX_PAGES_PER_SESSION} 頁。
         </p>
       </div>
+      )}
 
       {!sessionId && <p role="status">工作階段載入後即可上傳與核對文件。</p>}
       {loadingDocuments && <p role="status">正在載入此工作階段已上傳的文件…</p>}
+      {busy && <div className="ai-progress" role="status"><ThinkingOrb state="working" size={32} aria-hidden="true" /><span>正在分析 PDF 並整理可核對的學校列…</span></div>}
       {error && <p className="page-error" role="alert">{error}</p>}
 
+      {mode === 'upload' && documents.length > 0 && (
+        <div className="uploaded-documents" aria-label="已上傳文件">
+          <h3>已上傳文件</h3>
+          {documents.map((document) => (
+            <article key={document.document_id} className="uploaded-document">
+              <strong>{document.filename}</strong>
+              <span>{document.page_count} 頁 · {statusLabel(document.status)} · {document.candidates.length} 列可核對資料</span>
+              {document.status === 'analysis_failed' && <p>解析未完成。請檢查 PDF 後重新上傳，或開啟原檔確認內容。</p>}
+            </article>
+          ))}
+        </div>
+      )}
+
+      {(mode === 'review' || mode === 'all') && (
       <div className="document-list">
         {documents.map((document) => {
           const fileUrl = documentFileUrl(sessionId ?? '', document.document_id)
@@ -417,7 +461,11 @@ export function DocumentReview({
                 </div>
               )}
 
-              <div className="document-review-layout">
+              <div className="mobile-pdf-switch" aria-label={`查看 ${document.filename}`}>
+                <button type="button" className={mobilePreview === document.document_id ? 'secondary-button' : ''} onClick={() => setMobilePreview(null)}>學校列</button>
+                <button type="button" className={mobilePreview === document.document_id ? '' : 'secondary-button'} onClick={() => setMobilePreview(document.document_id)}>原始 PDF</button>
+              </div>
+              <div className="document-review-layout" data-mobile-view={mobilePreview === document.document_id ? 'pdf' : 'rows'}>
                 <div className="candidate-list">
                   <h4>擷取的學校列</h4>
                   {document.candidates.length === 0 ? (
@@ -581,6 +629,7 @@ export function DocumentReview({
           )
         })}
       </div>
+      )}
     </section>
   )
 }

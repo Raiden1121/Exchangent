@@ -15,6 +15,7 @@ interface RecommendationsProps {
   sessionId: string | null
   advisorState: AdvisorResponse | null
   reviewedCandidates?: ReviewedCandidateSummary[]
+  blockedByDocumentChange?: boolean
 }
 
 function citationLink(
@@ -190,6 +191,7 @@ export function Recommendations({
   sessionId,
   advisorState,
   reviewedCandidates = [],
+  blockedByDocumentChange = false,
 }: RecommendationsProps) {
   const [response, setResponse] = useState<RecommendationResponse | null>(null)
   const [loading, setLoading] = useState(false)
@@ -205,7 +207,8 @@ export function Recommendations({
     sessionId &&
       confirmed &&
       advisorState?.phase === 'ready' &&
-      advisorState.research_status === 'complete',
+      advisorState.research_status === 'complete' &&
+      !blockedByDocumentChange,
   )
   const documentsByCandidate = new Map(
     reviewedCandidates.map((candidate) => [candidate.id, candidate.document_id]),
@@ -249,6 +252,7 @@ export function Recommendations({
   return (
     <section className="recommendations-panel" aria-labelledby="recommendations-heading">
       <h2 id="recommendations-heading">推薦結果</h2>
+      {blockedByDocumentChange && <p className="research-gap" role="status">學校核對資料已變更，請重新查找官方資訊後再查看推薦。</p>}
       {!ready && <p role="status">完成摘要確認、官方資料研究與資格補問後，這裡會列出分組推薦。</p>}
       {loading && <p role="status">正在依據目前摘要與已核准來源計算推薦…</p>}
       {error && <p role="alert">{error}</p>}

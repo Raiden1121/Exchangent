@@ -101,11 +101,25 @@ function stubJsonFetch(...bodies: unknown[]) {
   }
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     if (!init?.method && String(input).endsWith('/documents')) {
-      return Promise.resolve({ ok: true, status: 200, json: async () => [] })
+      return Promise.resolve({ ok: true, status: 200, json: async () => [reviewedDocument()] })
     }
     return fetchMock(input, init)
   })
   return fetchMock
+}
+
+function reviewedDocument() {
+  return {
+    document_id: 'document-1', filename: 'partner-schools.pdf', page_count: 1,
+    status: 'reviewed', review_revision: 1, review_issues: [], home_requirements: [],
+    rule_drafting_status: 'complete', candidates: [{
+      id: 'candidate-1', document_id: 'document-1', name: 'Example University',
+      country: 'Japan', program: 'Exchange', quota: '1', source_page: 1,
+      language_text: '', notes_text: '', raw_cells: {}, source_cells: [],
+      review_issues: [], source_filename: 'partner-schools.pdf', home_reviewed: true,
+      host_verified: false, official_url: null, requirements: [],
+    }],
+  }
 }
 
 afterEach(() => {
@@ -197,6 +211,8 @@ it('allows editing uncertain preferences and confirms the edited facts and test 
 
   cleanup()
   render(<App />)
+  await screen.findByRole('heading', { name: '查找官網', level: 1 })
+  await user.click(await screen.findByRole('button', { name: /03 · 申請訪談/ }))
   const reloadedPreferences = await screen.findByRole('group', { name: '待確認偏好' })
   expect(
     (within(reloadedPreferences).getByLabelText('偏好內容 1') as HTMLInputElement).value,
@@ -213,7 +229,7 @@ it('allows editing uncertain preferences and confirms the edited facts and test 
   expect(secondConfirmation.preferences.factors).toEqual(editedPreferences)
 })
 
-it('does not allow research-ready confirmation while the interview is incomplete', async () => {
+it('keeps summary confirmation unavailable while the interview is incomplete', async () => {
   const incomplete = advisorState({ phase: 'intake', question: '你的 GPA 是多少？' })
   stubJsonFetch(
     { id: 'summary-session', expires_at: '2026-11-16T00:00:00Z' },
@@ -222,12 +238,10 @@ it('does not allow research-ready confirmation while the interview is incomplete
 
   render(<App />)
 
-  const confirm = await screen.findByRole('button', { name: '確認摘要' })
-  expect((confirm as HTMLButtonElement).disabled).toBe(true)
-  expect(screen.getByLabelText('GPA').matches(':disabled')).toBe(true)
-  expect(screen.getByLabelText('偏好內容 1').matches(':disabled')).toBe(true)
-  expect(screen.getByText('完成訪談後即可編輯摘要。')).toBeTruthy()
-  expect(screen.getByText(/完成訪談並確認摘要後才能開始研究/)).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: '你的 GPA 是多少？' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '確認摘要' })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: /04 · 查找官網/ }))
+  expect(screen.getByText('請先完成訪談並確認申請條件與偏好。')).toBeTruthy()
 })
 
 it('requires a GPA scale when GPA is provided, but allows an unknown GPA', async () => {

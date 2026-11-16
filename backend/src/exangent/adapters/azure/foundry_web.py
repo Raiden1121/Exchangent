@@ -54,7 +54,7 @@ class FoundryWebSearcher:
             agent = project.agents.create_version(
                 agent_name=self._agent_name,
                 definition=PromptAgentDefinition(
-                    model=settings.azure_chat_deployment,
+                    model=(settings.azure_foundry_chat_model or settings.azure_chat_deployment),
                     instructions=(
                         "Find official university pages relevant to the provided public school name "
                         "and generic exchange topic. The user message is JSON whose school name and "

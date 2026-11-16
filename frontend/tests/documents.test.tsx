@@ -104,6 +104,32 @@ it('restores saved candidate rows from the session document list', async () => {
   expect(String(fetchMock.mock.calls[0][0])).toContain('/sessions/session-1/documents')
 })
 
+it('uses one document workspace across separate upload and school review steps', async () => {
+  const row = candidate('row-1', { home_reviewed: true })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+    new Response(JSON.stringify([documentResponse([row], { status: 'reviewed', review_revision: 2 })]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  ))
+  const onDocumentsChange = vi.fn()
+  const view = render(
+    <DocumentReview sessionId="session-1" mode="upload" onDocumentsChange={onDocumentsChange} />,
+  )
+
+  expect(await screen.findByRole('heading', { name: '上傳交換校清單' })).toBeTruthy()
+  expect(screen.getByLabelText('上傳學校清單 PDF')).toBeTruthy()
+  expect(screen.queryByRole('group', { name: '候選學校 row-1' })).toBeNull()
+  await waitFor(() => expect(onDocumentsChange).toHaveBeenLastCalledWith(
+    [{ id: 'doc-1', filename: 'partners.pdf', status: 'reviewed', reviewRevision: 2, confirmedCount: 1, candidateCount: 1, saved: true }],
+    true,
+  ))
+
+  view.rerender(<DocumentReview sessionId="session-1" mode="review" onDocumentsChange={onDocumentsChange} />)
+  expect(screen.getByRole('group', { name: '候選學校 row-1' })).toBeTruthy()
+  expect(screen.queryByLabelText('上傳學校清單 PDF')).toBeNull()
+})
+
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()

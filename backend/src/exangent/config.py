@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     azure_openai_endpoint: str = ""
     azure_openai_key: str = ""
     azure_chat_deployment: str = ""
+    azure_foundry_chat_model: str = ""
     azure_embedding_deployment: str = ""
     azure_foundry_project_endpoint: str = ""
 

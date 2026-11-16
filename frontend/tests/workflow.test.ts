@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest'
+
+import { deriveWorkflow, type WorkflowDocument } from '../src/workflow'
+
+const reviewedDocument: WorkflowDocument = {
+  id: 'document-1',
+  filename: 'schools.pdf',
+  status: 'reviewed',
+  reviewRevision: 1,
+  confirmedCount: 1,
+  candidateCount: 2,
+  saved: true,
+}
+
+describe('guided workflow', () => {
+  it('starts with upload and unlocks review only after a document exists', () => {
+    const initial = deriveWorkflow({ documents: [], reviewedCount: 0, advisor: null })
+    expect(initial.map((step) => step.state)).toEqual(['current', 'locked', 'locked', 'locked', 'locked'])
+    expect(initial[1].reason).toMatch(/上傳/)
+
+    const uploaded = deriveWorkflow({ documents: [reviewedDocument], reviewedCount: 0, advisor: null })
+    expect(uploaded.map((step) => step.state)).toEqual(['complete', 'current', 'locked', 'locked', 'locked'])
+  })
+
+  it('requires a saved school row, confirmed summary, and current research in order', () => {
+    const base = {
+      documents: [reviewedDocument],
+      reviewedCount: 1,
+      advisor: { confirmed_at: null, confirmed_facts: null, confirmed_preferences: null, phase: 'intake', research_status: 'not_started' },
+    }
+    expect(deriveWorkflow(base).map((step) => step.state)).toEqual(['complete', 'complete', 'current', 'locked', 'locked'])
+
+    const confirmed = {
+      ...base,
+      advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, phase: 'review', research_status: 'not_started' },
+    }
+    expect(deriveWorkflow(confirmed).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'current', 'locked'])
+
+    const ready = { ...confirmed, advisor: { ...confirmed.advisor, phase: 'ready', research_status: 'complete' } }
+    expect(deriveWorkflow(ready).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'complete', 'current'])
+    expect(deriveWorkflow({ ...ready, researchDocumentsMatch: false })[4].state).toBe('locked')
+    expect(deriveWorkflow({ ...ready, researchDocumentsMatch: false })[3].reason).toMatch(/重新查找/)
+    expect(deriveWorkflow({ ...ready, advisor: { ...ready.advisor, phase: 'review', research_status: 'stale' } })[3].reason).toMatch(/申請資料已變更/)
+  })
+})

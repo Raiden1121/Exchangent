@@ -113,7 +113,7 @@ class FoundryAdvisorAgent:
             agent = project.agents.create_version(
                 agent_name=self._agent_name,
                 definition=PromptAgentDefinition(
-                    model=settings.azure_chat_deployment,
+                    model=(settings.azure_foundry_chat_model or settings.azure_chat_deployment),
                     instructions=instructions,
                     tools=[tool],
                     tool_choice="required",

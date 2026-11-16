@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none" role="img" aria-labelledby="title">
+  <title id="title">Exchangent</title>
+  <path d="M12 27 60 8l48 19-48 19-48-19Z" fill="#123A56"/>
+  <path d="M60 8 108 27 60 46V8Z" fill="#F37026"/>
+  <path d="M29 42v15c8-5 19-8 31-8s23 3 31 8V42L60 54 29 42Z" fill="#123A56"/>
+  <path d="M60 54c12 0 23 3 31 8V42L60 54Z" fill="#F37026"/>
+  <path d="M108 27v23" stroke="#F37026" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="108" cy="53" r="4" fill="#F37026"/>
+  <path d="M20 73c2-12 9-21 20-27l-8-5c-11 6-19 17-22 31-5 21 7 42 27 49l-5-14C22 99 17 86 20 73Z" fill="#123A56"/>
+  <path d="M97 65c6 14 2 31-10 41l-7-7-2 20 21-4-6-6c15-14 20-37 11-56-3-7-8-13-14-17v12c3 5 5 10 7 17Z" fill="#F37026"/>
+  <circle cx="60" cy="82" r="13" stroke="#123A56" stroke-width="3.5"/>
+  <path d="M55 88c-2-2-3-4-3-7a8 8 0 0 1 16 0" stroke="#F37026" stroke-width="3" stroke-linecap="round"/>
+  <path d="M60 62v-7m-17 12-5-5m39 5 5-5M41 82h-8m54 0h-8M46 96l-5 5m38-5 5 5M60 101v7" stroke="#123A56" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="60" cy="54" r="3" fill="#123A56"/><circle cx="36" cy="60" r="3" fill="#123A56"/><circle cx="84" cy="60" r="3" fill="#F37026"/>
+  <circle cx="31" cy="82" r="3" fill="#123A56"/><circle cx="89" cy="82" r="3" fill="#F37026"/><circle cx="39" cy="103" r="3" fill="#123A56"/><circle cx="60" cy="110" r="3" fill="#123A56"/>
+</svg>

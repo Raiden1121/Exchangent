@@ -73,6 +73,7 @@ function jsonResponse(body: unknown, status = 200) {
 
 afterEach(() => {
   cleanup()
+  window.sessionStorage.clear()
   vi.unstubAllGlobals()
 })
 
@@ -92,6 +93,18 @@ it('gates research until the summary and at least one reviewed school row are re
     <ResearchProgress sessionId="session-1" advisorState={advisorState()} reviewedCandidates={candidates()} onAdvisorStateRefresh={vi.fn()} />,
   )
   expect((screen.getByRole('button', { name: '開始研究' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+it('asks for a new research run after confirmed applicant or school data changes', () => {
+  const { rerender } = render(
+    <ResearchProgress sessionId="session-1" advisorState={advisorState({ research_status: 'stale' })} reviewedCandidates={candidates()} onAdvisorStateRefresh={vi.fn()} />,
+  )
+  expect(screen.getByText(/已確認的申請資料已變更/)).toBeTruthy()
+
+  rerender(
+    <ResearchProgress sessionId="session-1" advisorState={advisorState()} reviewedCandidates={candidates()} onAdvisorStateRefresh={vi.fn()} documentsChanged />,
+  )
+  expect(screen.getByText(/核對後的學校資料已變更/)).toBeTruthy()
 })
 
 it('asks the applicant to narrow a selection above 20 without polling a job', async () => {

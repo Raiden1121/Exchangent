@@ -40,7 +40,7 @@ it('returns a typed network failure instead of throwing', async () => {
     ok: false,
     error: {
       kind: 'network',
-      message: 'Could not reach the local Exangent API.',
+      message: 'Could not reach the local Exchangent API.',
     },
   })
 })

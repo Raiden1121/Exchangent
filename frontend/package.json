@@ -10,8 +10,10 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
+    "lucide-react": "^1.73.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "thinking-orbs": "^0.3.2"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",

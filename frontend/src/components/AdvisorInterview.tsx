@@ -33,16 +33,20 @@ interface AdvisorInterviewProps {
   state: AdvisorResponse | null
   loading: boolean
   busy: boolean
+  processing?: boolean
   error: string | null
   onTurn: (request: AdvisorTurnRequest) => Promise<boolean>
+  title?: string
 }
 
 export function AdvisorInterview({
   state,
   loading,
   busy,
+  processing = false,
   error,
   onTurn,
+  title = '交換目標訪談',
 }: AdvisorInterviewProps) {
   const [answer, setAnswer] = useState('')
   const [revisionField, setRevisionField] = useState<AdvisorSlot | null>(null)
@@ -82,7 +86,7 @@ export function AdvisorInterview({
 
   return (
     <section aria-labelledby="advisor-interview-heading">
-      <h2 id="advisor-interview-heading">交換目標訪談</h2>
+      <h2 id="advisor-interview-heading">{title}</h2>
       {loading && <p role="status">正在載入本次訪談…</p>}
       {!loading && !state && <p role="status">目前沒有可顯示的訪談。</p>}
       {state && (
@@ -114,6 +118,7 @@ export function AdvisorInterview({
                   目前待回答：{state.question}
                 </p>
               )}
+              {processing && <p role="status">正在處理回答，請稍候…</p>}
               <form onSubmit={submitAnswer}>
                 <label htmlFor="advisor-answer">
                   {revisionField

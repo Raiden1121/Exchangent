@@ -27,7 +27,7 @@
 
 展示前依根目錄 [`.env.example`](../.env.example) 設定資源，並先閱讀 [README 的 Azure 資料流與費用界線](../README.md#資料流費用與保留期限)。使用假姓名、假聯絡方式和假成績，不送入真實個資。Foundry Web Search 會向 Grounding with Bing 傳送由已核對學校名稱及一般主題組成的查詢，可能產生額外費用且適用外部服務條款；額度、權限及資料政策未確認時保持 `AZURE_ENABLED=0`。
 
-固定資料自動測試與實際 Azure 操作須分開記錄。20 分鐘流程見 [`docs/demo-script.md`](../docs/demo-script.md)；真實服務結果要依 Plan 05 Task 5 記錄，不能把 fixture 或預演描述為 Azure 驗收。
+固定資料自動測試與實際 Azure 操作須分開記錄。20 分鐘流程見 [`docs/demo-script.md`](../docs/demo-script.md)。截至 2026-11-15，Task 5 的 live 預檢因本機 Azure 設定與登入不存在而標記為 **blocked**；沒有呼叫 Azure，也沒有把兩份 PDF 上傳至雲端。細節、fixture 測試和重啟條件見[本次 acceptance 記錄](../docs/acceptance/2026-11-15-live-azure.md)。
 
 ## 附帶的地理鄰接資料
 

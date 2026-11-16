@@ -61,11 +61,25 @@ function stubJsonFetch(...bodies: unknown[]) {
   }
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     if (!init?.method && String(input).endsWith('/documents')) {
-      return Promise.resolve({ ok: true, status: 200, json: async () => [] })
+      return Promise.resolve({ ok: true, status: 200, json: async () => [reviewedDocument()] })
     }
     return fetchMock(input, init)
   })
   return fetchMock
+}
+
+function reviewedDocument() {
+  return {
+    document_id: 'document-1', filename: 'partner-schools.pdf', page_count: 1,
+    status: 'reviewed', review_revision: 1, review_issues: [], home_requirements: [],
+    rule_drafting_status: 'complete', candidates: [{
+      id: 'candidate-1', document_id: 'document-1', name: 'Example University',
+      country: 'Japan', program: 'Exchange', quota: '1', source_page: 1,
+      language_text: '', notes_text: '', raw_cells: {}, source_cells: [],
+      review_issues: [], source_filename: 'partner-schools.pdf', home_reviewed: true,
+      host_verified: false, official_url: null, requirements: [],
+    }],
+  }
 }
 
 function session(id = 'session-1') {
@@ -284,7 +298,7 @@ it('replaces an expired stored session once during initial load', async () => {
     })
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     if (!init?.method && String(input).endsWith('/documents')) {
-      return Promise.resolve({ ok: true, status: 200, json: async () => [] })
+      return Promise.resolve({ ok: true, status: 200, json: async () => [reviewedDocument()] })
     }
     return fetchMock(input, init)
   })

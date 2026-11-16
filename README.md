@@ -1,12 +1,12 @@
-# Exangent：交換學校推薦與證據問答
+# Exchangent：交換學校推薦與證據問答
 
-Exangent 協助交換申請者整理申請資料、核對母校 PDF 中的合作校列、查找主辦校官網條件，再以有來源的資格檢查、偏好排序和問答整理結果。它不是錄取判定，也不提供即時名額保證。
+Exchangent 協助交換申請者整理申請資料、核對母校 PDF 中的合作校列、查找主辦校官網條件，再以有來源的資格檢查、偏好排序和問答整理結果。它不是錄取判定，也不提供即時名額保證。
 
 ## 目前狀態
 
 目前本機介面已串接逐題訪談、摘要確認、PDF 上傳及合作校列核對、官網研究與來源審核、必要條件追問、資格結果與偏好排序、引用問答，以及刪除／到期清理工作階段。研究只接受已確認摘要與已核對的 PDF 學校列；官網資料必須由使用者在本次工作階段審核。資格依固定規則判定，偏好只排序符合資格的學校。
 
-固定資料測試與本機瀏覽器流程不等於 Azure 服務已驗收。尚未完成的實際驗收包含：用 Azure Document Intelligence 對兩份 NCU 原始 PDF 逐列核對、確認各 Azure 資源與部署可用，以及執行完整的真實 Azure 展示。請勿把測試 fixture 或程式碼中已實作的 adapter 說成已成功呼叫 Azure。後續真實服務驗收依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 單獨記錄。
+固定資料測試與本機瀏覽器流程不等於 Azure 服務已驗收。2026-11-15 的真實服務預檢因本機沒有 Azure 設定而受阻；沒有送出 Azure 請求，也沒有解析 NCU PDF。各資源、部署、權限和額度仍待確認。請勿把測試 fixture 或程式碼中已實作的 adapter 說成已成功呼叫 Azure；逐項結果見[本次 live acceptance 記錄](docs/acceptance/2026-11-15-live-azure.md)，後續驗收仍依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 執行。
 
 ## 本機需求與啟動
 
@@ -64,8 +64,9 @@ npm run build
 | `AZURE_LANGUAGE_KEY` | 該資源的 Key；目前 adapter 使用 Text PII、NER 和可選的 extractive summary。[Azure 文件已將 summarization 列入需規劃遷移的 retiring Language 功能](https://learn.microsoft.com/en-us/azure/foundry/how-to/develop/sdk-overview)，真實展示前請確認替代服務與可用性。 |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI 資源 base endpoint（例如 `https://<resource>.openai.azure.com/`），不要填部署 URL。 |
 | `AZURE_OPENAI_KEY` | 該資源的 Key。 |
-| `AZURE_CHAT_DEPLOYMENT` | 已建立且支援本專案所需 chat、工具呼叫／結構化輸出的部署名稱；不是基礎模型名稱。此部署也供 Foundry Agent 使用。 |
+| `AZURE_CHAT_DEPLOYMENT` | Azure OpenAI 資源中已建立且支援本專案所需 chat、工具呼叫／結構化輸出的部署名稱；不是基礎模型名稱。 |
 | `AZURE_EMBEDDING_DEPLOYMENT` | 已建立的 embedding 部署名稱。 |
+| `AZURE_FOUNDRY_CHAT_MODEL` | 可選的 Foundry 連線模型識別名稱，格式為 `<connection-name>/<model-name>`。設定後供 Foundry Agent 和 Web Search 使用；未設定時沿用 `AZURE_CHAT_DEPLOYMENT`。 |
 | `AZURE_FOUNDRY_PROJECT_ENDPOINT` | Foundry **專案** endpoint，格式為 `https://<resource>.services.ai.azure.com/api/projects/<project>`；請以 Portal 提供的值為準，不要只填資源根 endpoint。 |
 | `AZURE_ENABLED` | 預設 `0`。只有確認服務、權限、資料處理條款及費用後，才改為 `true`。 |
 
@@ -85,7 +86,7 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 
 | 現象或訊息 | 檢查方式 |
 | --- | --- |
-| 「無法連線到本機 Exangent API，請確認後端服務已啟動。」 | 確認終端機 A 正常運行，並以 `http://127.0.0.1:8000/api/health` 檢查 API 程序。 |
+| 「無法連線到本機 Exchangent API，請確認後端服務已啟動。」 | 確認終端機 A 正常運行，並以 `http://127.0.0.1:8000/api/health` 檢查 API 程序。 |
 | 健康檢查顯示 `configuration_status: incomplete` | 查看回應的 `missing` 欄位名稱並修正根目錄 `.env`。健康檢查不會回傳 Key。 |
 | `Azure services are disabled. Set AZURE_ENABLED=true ...` | 預設是刻意停用。確認額度、資料邊界與設定後才啟用；不要在未知額度下測試付費服務。 |
 | `Missing Foundry Agent settings`、`Missing Azure OpenAI ... settings` 或 `Missing Foundry Web Search settings` | 補齊錯誤訊息列出的 endpoint／deployment；Foundry 還需可用的 Azure Identity 與專案權限。 |

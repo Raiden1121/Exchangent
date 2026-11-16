@@ -163,7 +163,7 @@ class OfficialPageReader:
                 "GET",
                 path,
                 headers={
-                    "User-Agent": "ExangentPublicResearch/0.1",
+                    "User-Agent": "ExchangentPublicResearch/0.1",
                     "Accept": "text/html,application/xhtml+xml,text/plain;q=0.8",
                     "Accept-Encoding": "identity",
                     "Connection": "close",

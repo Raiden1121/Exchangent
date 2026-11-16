@@ -32,6 +32,7 @@ type EditableFacts = Omit<ProfileFacts, 'language_tests' | 'language_levels'> & 
 interface AdvisorSummaryProps {
   state: AdvisorResponse | null
   busy: boolean
+  saving: boolean
   error: string | null
   onConfirm: (request: AdvisorSummaryRequest) => Promise<boolean>
 }
@@ -167,7 +168,13 @@ function buildFacts(draft: EditableFacts): ProfileFacts {
   }
 }
 
-export function AdvisorSummary({ state, busy, error, onConfirm }: AdvisorSummaryProps) {
+export function AdvisorSummary({
+  state,
+  busy,
+  saving,
+  error,
+  onConfirm,
+}: AdvisorSummaryProps) {
   const [facts, setFacts] = useState<EditableFacts | null>(null)
   const [factors, setFactors] = useState<PreferenceFactor[]>([])
   const [dirty, setDirty] = useState(false)
@@ -297,7 +304,7 @@ export function AdvisorSummary({ state, busy, error, onConfirm }: AdvisorSummary
                 : '完成訪談後即可編輯摘要。'}
             </p>
           )}
-          {busy && <p role="status">正在儲存摘要，請稍候。</p>}
+          {saving && <p role="status">正在儲存摘要，請稍候。</p>}
           <form onSubmit={submitSummary}>
             <fieldset disabled={!canEdit || busy}>
               <legend>固定事實</legend>

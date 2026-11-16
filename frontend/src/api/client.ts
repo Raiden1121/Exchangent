@@ -571,7 +571,7 @@ export async function requestJson<T>(
       ok: false,
       error: {
         kind: 'network',
-        message: 'Could not reach the local Exangent API.',
+        message: 'Could not reach the local Exchangent API.',
       },
     }
   }

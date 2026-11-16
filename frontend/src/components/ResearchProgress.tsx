@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { ThinkingOrb } from 'thinking-orbs'
 
 import {
   decideCandidateSource,
@@ -15,6 +16,8 @@ interface ResearchProgressProps {
   advisorState: AdvisorResponse | null
   reviewedCandidates: ReviewedCandidateSummary[]
   onAdvisorStateRefresh: () => Promise<void>
+  onResearchStart?: () => void
+  documentsChanged?: boolean
 }
 
 const stepLabels: Record<string, string> = {
@@ -44,6 +47,8 @@ export function ResearchProgress({
   advisorState,
   reviewedCandidates,
   onAdvisorStateRefresh,
+  onResearchStart,
+  documentsChanged = false,
 }: ResearchProgressProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [job, setJob] = useState<ResearchJob | null>(null)
@@ -58,6 +63,18 @@ export function ResearchProgress({
     [reviewedCandidates],
   )
   const candidateSignature = reviewedCandidates.map((candidate) => candidate.id).join('\u0000')
+
+  useEffect(() => {
+    setJob(null)
+    setJobId(sessionId ? window.sessionStorage.getItem(`exangent.researchJob.${sessionId}`) : null)
+  }, [sessionId])
+
+  useEffect(() => {
+    if (advisorState?.research_status !== 'stale') return
+    setJob(null)
+    setJobId(null)
+    if (sessionId) window.sessionStorage.removeItem(`exangent.researchJob.${sessionId}`)
+  }, [advisorState?.research_status, sessionId])
 
   useEffect(() => {
     refreshCallback.current = onAdvisorStateRefresh
@@ -160,6 +177,8 @@ export function ResearchProgress({
       return
     }
     setJobId(result.data.job_id)
+    window.sessionStorage.setItem(`exangent.researchJob.${sessionId}`, result.data.job_id)
+    onResearchStart?.()
     setNotice('研究工作已排入佇列，正在讀取進度。')
   }
 
@@ -209,6 +228,9 @@ export function ResearchProgress({
       {followUpPending && (
         <p role="status">請先在訪談區回答或略過目前的一題資格補問，再查看推薦。</p>
       )}
+      {(advisorState?.research_status === 'stale' || documentsChanged) && (
+        <p className="research-gap" role="status">{documentsChanged ? '核對後的學校資料已變更。請重新研究，更新官網來源與推薦。' : '已確認的申請資料已變更。請重新研究，更新資格判斷。'}</p>
+      )}
       {reviewedCandidates.length > 0 && (
         <fieldset className="research-candidate-list" disabled={starting || Boolean(jobId)}>
           <legend>選擇要研究的已核對學校／方案</legend>
@@ -235,9 +257,10 @@ export function ResearchProgress({
         <span>{selectedIds.size} 個方案已選取</span>
       </div>
       {notice && <p className="inline-notice" role="status">{notice}</p>}
+      {(starting || jobId) && <div className="ai-progress" role="status"><ThinkingOrb state="searching" size={32} aria-hidden="true" /><span>{starting ? '正在啟動官方資料研究…' : '正在查找與整理官方資料，進度會持續更新。'}</span></div>}
       {error && <p className="page-error" role="alert">{error}</p>}
 
-      {job && (
+      {job && !documentsChanged && (
         <div className="research-results" aria-live="polite">
           <div className="research-job-heading">
             <strong>{job.message}</strong>

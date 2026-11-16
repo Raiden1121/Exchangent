@@ -54,7 +54,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
             close()
 
 
-app = FastAPI(title="Exangent", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Exchangent", version="0.1.0", lifespan=lifespan)
 app.include_router(sessions_router)
 app.include_router(documents_router)
 app.include_router(advisor_router)

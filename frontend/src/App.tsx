@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, Check, ClipboardCheck, GraduationCap, Lock, MessageCircle, Search, ShieldCheck, Upload } from 'lucide-react'
 
 import {
   clearStoredSession,
@@ -19,16 +20,25 @@ import { Chat } from './components/Chat'
 import { DocumentReview } from './components/DocumentReview'
 import { ResearchProgress } from './components/ResearchProgress'
 import { Recommendations } from './components/Recommendations'
+import { deriveWorkflow, documentRevisionSignature, workflowIds, type WorkflowDocument, type WorkflowId } from './workflow'
+
+const stepDetails = [
+  { id: 'upload', label: '上傳資料', detail: '提供交換校與名額清單', icon: Upload },
+  { id: 'review', label: '核對學校', detail: '確認擷取出的學校列', icon: ClipboardCheck },
+  { id: 'interview', label: '申請訪談', detail: '整理條件與偏好', icon: MessageCircle },
+  { id: 'research', label: '查找官網', detail: '檢查官方資格資訊', icon: Search },
+  { id: 'results', label: '推薦結果', detail: '比較原因與資料來源', icon: GraduationCap },
+] as const
 
 function readableError(error: ApiFailure): string {
   if (error.kind === 'network') {
-    return '無法連線到本機 Exangent API，請確認後端服務已啟動。'
+    return '暫時無法連線到服務，請稍後重試。'
   }
   if (error.kind === 'storage') {
     return '瀏覽器無法保存本次工作階段，請允許此分頁使用 sessionStorage 後重新載入。'
   }
   if (error.kind === 'invalid_response') {
-    return '本機服務回傳了無法讀取的資料，請重新載入或稍後再試。'
+    return '服務回傳了無法讀取的資料，請重新載入或稍後再試。'
   }
   if (error.status === 404) {
     return '本次工作階段已不存在或已逾期，請重新載入頁面建立新工作階段。'
@@ -39,21 +49,62 @@ function readableError(error: ApiFailure): string {
   if (error.status >= 500) {
     return '訪談服務目前無法使用；你仍可查看已載入的草稿，稍後再試。'
   }
-  return `本機服務暫時無法完成操作（HTTP ${error.status}）。`
+  return `服務暫時無法完成操作（HTTP ${error.status}）。`
 }
 
 export default function App() {
   const sessionEpoch = useRef(0)
   const [advisorState, setAdvisorState] = useState<AdvisorResponse | null>(null)
   const [reviewedCandidates, setReviewedCandidates] = useState<ReviewedCandidateSummary[]>([])
+  const [documents, setDocuments] = useState<WorkflowDocument[]>([])
+  const [documentsLoaded, setDocumentsLoaded] = useState(false)
+  const [activeStep, setActiveStep] = useState<WorkflowId>('upload')
+  const [stepInitialized, setStepInitialized] = useState(false)
+  const [researchDocumentKey, setResearchDocumentKey] = useState<string | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState(false)
+  const [busyAction, setBusyAction] = useState<'turn' | 'summary' | null>(null)
+  const busy = busyAction !== null
   const [resetting, setResetting] = useState(false)
   const [resetNotice, setResetNotice] = useState<string | null>(null)
   const [pageError, setPageError] = useState<string | null>(null)
   const [turnError, setTurnError] = useState<string | null>(null)
   const [summaryError, setSummaryError] = useState<string | null>(null)
+  const currentDocumentKey = documentRevisionSignature(documents)
+  const researchDocumentsMatch = researchDocumentKey === null || researchDocumentKey === currentDocumentKey
+  const steps = deriveWorkflow({
+    documents,
+    reviewedCount: reviewedCandidates.length,
+    advisor: advisorState,
+    researchDocumentsMatch,
+  })
+  const activeStepStatus = steps.find((step) => step.id === activeStep) ?? steps[0]
+  const firstPending = steps.find((step) => step.state === 'current') ?? steps[0]
+
+  const handleDocumentsChange = useCallback((items: WorkflowDocument[], loaded: boolean) => {
+    setDocuments(items)
+    setDocumentsLoaded(loaded)
+  }, [])
+
+  useEffect(() => {
+    if (!sessionId || !documentsLoaded || !advisorState || stepInitialized) return
+    const stored = window.sessionStorage.getItem(`exangent.step.${sessionId}`)
+    const restoredStep = workflowIds.find((id) => id === stored)
+    setResearchDocumentKey(window.sessionStorage.getItem(`exangent.researchDocuments.${sessionId}`))
+    setActiveStep(restoredStep ?? firstPending.id)
+    setStepInitialized(true)
+  }, [advisorState, documentsLoaded, firstPending.id, sessionId, stepInitialized])
+
+  function openStep(step: WorkflowId) {
+    setActiveStep(step)
+    if (sessionId) window.sessionStorage.setItem(`exangent.step.${sessionId}`, step)
+    document.getElementById('workflow-content')?.focus()
+  }
+
+  function rememberResearchDocuments() {
+    setResearchDocumentKey(currentDocumentKey)
+    if (sessionId) window.sessionStorage.setItem(`exangent.researchDocuments.${sessionId}`, currentDocumentKey)
+  }
 
   useEffect(() => {
     let active = true
@@ -127,13 +178,13 @@ export default function App() {
       return false
     }
     const requestEpoch = sessionEpoch.current
-    setBusy(true)
+    setBusyAction('turn')
     setTurnError(null)
     const result = await submitAdvisorTurn(sessionId, request)
     if (sessionEpoch.current !== requestEpoch) {
       return false
     }
-    setBusy(false)
+    setBusyAction(null)
     if (!result.ok) {
       setTurnError(readableError(result.error))
       return false
@@ -148,13 +199,13 @@ export default function App() {
       return false
     }
     const requestEpoch = sessionEpoch.current
-    setBusy(true)
+    setBusyAction('summary')
     setSummaryError(null)
     const result = await confirmAdvisorSummary(sessionId, request)
     if (sessionEpoch.current !== requestEpoch) {
       return false
     }
-    setBusy(false)
+    setBusyAction(null)
     if (!result.ok) {
       setSummaryError(readableError(result.error))
       return false
@@ -195,7 +246,7 @@ export default function App() {
 
     const resetEpoch = ++sessionEpoch.current
     setResetting(true)
-    setBusy(false)
+    setBusyAction(null)
     setResetNotice(null)
     setPageError(null)
     setTurnError(null)
@@ -204,6 +255,14 @@ export default function App() {
     setSessionId(null)
     setAdvisorState(null)
     setReviewedCandidates([])
+    setDocuments([])
+    setDocumentsLoaded(false)
+    setActiveStep('upload')
+    setStepInitialized(false)
+    setResearchDocumentKey(null)
+    window.sessionStorage.removeItem(`exangent.step.${currentSessionId}`)
+    window.sessionStorage.removeItem(`exangent.researchDocuments.${currentSessionId}`)
+    window.sessionStorage.removeItem(`exangent.researchJob.${currentSessionId}`)
     const deletion = await deleteSession(currentSessionId)
     if (sessionEpoch.current !== resetEpoch) {
       return
@@ -284,67 +343,94 @@ export default function App() {
   }
 
   return (
-    <main className="shell">
-      <header>
-        <p className="eyebrow">交換學校規劃 · 本機展示</p>
-        <h1>Exangent</h1>
-        <p>以確認過的申請資料和文件證據整理交換選項</p>
-        <p className="notice">
-          資格結果依上傳文件與已確認的校方頁面整理，不代表錄取結果或即時名額保證。
-        </p>
-        <aside className="privacy-notice" role="note" aria-label="Azure 資料使用說明">
-          <strong>開始前請先了解資料使用方式：</strong>
-          原始回答會傳送至 Azure Language 執行 PII／NER；遮蔽後文字會傳送至 Foundry
-          Agent，當中仍可能包含 GPA 與檢定分數。只有你確認的摘要才可作為後續研究資料。
-        </aside>
-        <div className="session-actions">
-          <p>本次私人資料會在建立後 24 小時到期清除。</p>
-          <button
-            className="secondary-button"
-            type="button"
-            disabled={!sessionId || loading || busy || resetting}
-            onClick={() => void deleteAndResetSession()}
-          >
+    <main className="product-shell">
+      <header className="product-header">
+        <div className="brand-lockup">
+          <img src="/exchangent-logo.svg" alt="" width="54" height="54" />
+          <div><span className="brand-name">Exchangent</span><span className="brand-tagline">交換學校規劃</span></div>
+        </div>
+        <div className="header-actions">
+          <span className="session-lifetime"><ShieldCheck size={17} aria-hidden="true" /> 本次資料 24 小時後清除</span>
+          <button className="secondary-button" type="button" disabled={!sessionId || loading || busy || resetting} onClick={() => void deleteAndResetSession()}>
             {resetting ? '正在刪除…' : '刪除本次資料'}
           </button>
         </div>
-        {resetNotice && (
-          <p role="status" aria-label="工作階段已重設">{resetNotice}</p>
-        )}
       </header>
 
-      {pageError && <p className="page-error" role="alert">{pageError}</p>}
+      <div className="product-layout" key={sessionId ?? 'no-session'}>
+        <aside className="workflow-sidebar">
+          <div className="sidebar-heading"><span>你的申請流程</span><strong>{steps.filter((step) => step.state === 'complete').length} / 4 前置步驟完成</strong></div>
+          <nav aria-label="申請流程" className="workflow-nav">
+            {stepDetails.map((detail, index) => {
+              const step = steps[index]
+              const Icon = detail.icon
+              return <button key={detail.id} type="button" className={`step-link step-${step.state} ${activeStep === detail.id ? 'selected' : ''}`} aria-label={`${String(index + 1).padStart(2, '0')} · ${detail.label}${step.state === 'locked' ? '，尚未解鎖' : ''}`} aria-current={activeStep === detail.id ? 'step' : undefined} onClick={() => openStep(detail.id)}>
+                <span className="step-icon">{step.state === 'complete' ? <Check size={19} aria-hidden="true" /> : step.state === 'locked' ? <Lock size={17} aria-hidden="true" /> : <Icon size={19} aria-hidden="true" />}</span>
+                <span className="step-copy"><strong>{String(index + 1).padStart(2, '0')} · {detail.label}</strong><small>{detail.detail}</small></span>
+              </button>
+            })}
+          </nav>
+          <p className="sidebar-help">每一步都可以返回修改。資料變動後，系統會提醒你重新查找官網。</p>
+        </aside>
 
-      <div className="grid" key={sessionId ?? 'no-session'}>
-        <AdvisorInterview
-          state={advisorState}
-          loading={loading}
-          busy={busy}
-          error={turnError}
-          onTurn={sendTurn}
-        />
-        <AdvisorSummary
-          state={advisorState}
-          busy={busy}
-          error={summaryError}
-          onConfirm={confirmSummary}
-        />
-        <DocumentReview
-          sessionId={sessionId}
-          onReviewedCandidatesChange={setReviewedCandidates}
-        />
-        <ResearchProgress
-          sessionId={sessionId}
-          advisorState={advisorState}
-          reviewedCandidates={reviewedCandidates}
-          onAdvisorStateRefresh={refreshAdvisorState}
-        />
-        <Recommendations
-          sessionId={sessionId}
-          advisorState={advisorState}
-          reviewedCandidates={reviewedCandidates}
-        />
-        <Chat sessionId={sessionId} reviewedCandidates={reviewedCandidates} />
+        <div className="workflow-main">
+          <div className="mobile-progress" aria-label="目前進度">第 {workflowIds.indexOf(activeStep) + 1} 步，共 5 步</div>
+          <div className="workflow-intro">
+            <span className="eyebrow">STEP {String(workflowIds.indexOf(activeStep) + 1).padStart(2, '0')} / 05</span>
+            <h1>{stepDetails.find((step) => step.id === activeStep)?.label}</h1>
+            <p>{stepDetails.find((step) => step.id === activeStep)?.detail}</p>
+          </div>
+          {pageError && <p className="page-error" role="alert">{pageError}</p>}
+          {resetNotice && <p role="status" aria-label="工作階段已重設">{resetNotice}</p>}
+
+          {activeStep === 'interview' && activeStepStatus.state !== 'locked' && (
+            <aside className="privacy-notice interview-privacy" role="note" aria-label="Azure 資料使用說明">
+              <strong>作答前請先了解資料如何使用</strong>
+              <p>原始回答會傳送至 Azure Language 執行 PII／NER；遮蔽後文字會傳送至 Foundry Agent，當中仍可能包含 GPA 與檢定分數。只有你確認的摘要才可作為後續研究資料。</p>
+            </aside>
+          )}
+
+          <div id="workflow-content" tabIndex={-1}>
+            {activeStepStatus.state === 'locked' && (
+              <section className="locked-preview" aria-labelledby="locked-title">
+                <div className="locked-icon"><Lock size={24} aria-hidden="true" /></div>
+                <h2 id="locked-title">完成前面的步驟後即可開始</h2>
+                <p>{activeStepStatus.reason}</p>
+                <button type="button" onClick={() => openStep(firstPending.id)}>前往「{stepDetails.find((step) => step.id === firstPending.id)?.label}」<ArrowRight size={17} aria-hidden="true" /></button>
+              </section>
+            )}
+
+            <div hidden={!(activeStep === 'upload' || activeStep === 'review') || activeStepStatus.state === 'locked'}>
+              <DocumentReview sessionId={sessionId} mode={activeStep === 'review' ? 'review' : 'upload'} onReviewedCandidatesChange={setReviewedCandidates} onDocumentsChange={handleDocumentsChange} />
+            </div>
+            <div className="interview-step" hidden={activeStep !== 'interview' || activeStepStatus.state === 'locked'}>
+              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError} onTurn={sendTurn} />
+              {(advisorState?.phase === 'review' || Boolean(advisorState?.confirmed_at)) && <AdvisorSummary state={advisorState} busy={busy} saving={busyAction === 'summary'} error={summaryError} onConfirm={confirmSummary} />}
+            </div>
+            <div className="research-step" hidden={activeStep !== 'research' || activeStepStatus.state === 'locked'}>
+              {advisorState?.phase === 'follow_up' && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError} onTurn={sendTurn} title="補充資格資料" />}
+              <ResearchProgress sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} onAdvisorStateRefresh={refreshAdvisorState} onResearchStart={rememberResearchDocuments} documentsChanged={!researchDocumentsMatch} />
+            </div>
+            <div className="results-step" hidden={activeStep !== 'results' || activeStepStatus.state === 'locked'}>
+              <Recommendations sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} blockedByDocumentChange={!researchDocumentsMatch} />
+              <Chat sessionId={sessionId} reviewedCandidates={reviewedCandidates} />
+            </div>
+          </div>
+
+          {activeStepStatus.state !== 'locked' && (
+            <div className="workflow-footer">
+              {activeStep !== 'upload' && <button type="button" className="secondary-button" onClick={() => openStep(workflowIds[workflowIds.indexOf(activeStep) - 1])}><ArrowLeft size={17} aria-hidden="true" /> 上一步</button>}
+              {activeStep !== 'results' && <button type="button" disabled={activeStepStatus.state !== 'complete'} onClick={() => openStep(workflowIds[workflowIds.indexOf(activeStep) + 1])}>下一步 <ArrowRight size={17} aria-hidden="true" /></button>}
+              {activeStepStatus.state === 'current' && <span className="footer-hint">{activeStepStatus.reason}</span>}
+            </div>
+          )}
+
+          {activeStep !== 'interview' && <aside className="privacy-notice" role="note" aria-label="Azure 資料使用說明">
+            <strong>資料如何使用</strong>
+            <p>原始回答會傳送至 Azure Language 執行 PII／NER；遮蔽後文字會傳送至 Foundry Agent，當中仍可能包含 GPA 與檢定分數。只有你確認的摘要才可作為後續研究資料。</p>
+            <p>資格結果依上傳文件與已確認的校方頁面整理，不代表錄取結果或即時名額保證。</p>
+          </aside>}
+        </div>
       </div>
     </main>
   )

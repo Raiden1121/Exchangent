@@ -26,6 +26,8 @@ export type AdvisorSlot =
   | 'term'
   | 'preferences'
 
+export type AdvisorQuestionField = AdvisorSlot | 'introduction'
+
 export type PreferenceKey =
   | 'destination'
   | 'regional_travel'
@@ -82,7 +84,7 @@ export interface AdvisorHistoryEntry {
   question: string
   redacted_answer: string | null
   skipped: boolean
-  field: AdvisorSlot
+  field: AdvisorQuestionField
   revised_field: AdvisorSlot | null
   next_question: string | null
 }
@@ -90,7 +92,7 @@ export interface AdvisorHistoryEntry {
 export interface AdvisorResponse {
   phase: AdvisorPhase
   question: string | null
-  question_field: AdvisorSlot | null
+  question_field: AdvisorQuestionField | null
   pending_prompts: unknown[]
   deferred_prompts: unknown[]
   draft: { facts: ProfileFacts; preference_draft: PreferenceDraft }
@@ -106,7 +108,7 @@ export interface AdvisorResponse {
   confirmed_preferences: { factors: PreferenceFactor[] } | null
   research_status: 'not_started' | 'stale' | 'running' | 'complete'
   agent_status: 'available' | 'unavailable'
-  service_error: { code: string; message: string } | null
+  service_error: { code: string; message: string; stage?: string | null; reason?: string | null } | null
 }
 
 export interface AdvisorTurnRequest {

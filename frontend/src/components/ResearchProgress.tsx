@@ -280,7 +280,7 @@ export function ResearchProgress({
           {showFollowUp && (advisorState?.phase === 'follow_up' ? advisorState.question : followUpField?.question) && (
             <p className="follow-up-prompt">
               {advisorState?.phase === 'follow_up' ? advisorState.question : followUpField?.question}
-              {advisorState?.phase === 'follow_up' && advisorState.question_field && (
+              {advisorState?.phase === 'follow_up' && advisorState.question_field && advisorState.question_field !== 'introduction' && (
                 <span>（補充{advisorFieldLabels[advisorState.question_field]}）</span>
               )}
               {followUpField?.candidate_id && candidatesById.has(followUpField.candidate_id) && (

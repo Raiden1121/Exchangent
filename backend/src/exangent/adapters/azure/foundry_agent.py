@@ -4,10 +4,10 @@ import json
 import logging
 import re
 from contextlib import suppress
-from typing import Any
+from typing import Any, get_args
 
 from exangent import config
-
+from exangent.domain.models import AdvisorSlot, PreferenceKey
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +39,55 @@ def _safe_failure(stage: str, exc: Exception) -> FoundryAgentUnavailable:
         status = None
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", {}) or {}
-    request_id = headers.get("x-ms-request-id") or headers.get("x-request-id")
+    request_id = (
+        headers.get("x-ms-request-id")
+        or headers.get("x-request-id")
+        or headers.get("apim-request-id")
+        or headers.get("x-ms-correlation-request-id")
+    )
     if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", request_id):
         request_id = None
     provider_error = getattr(exc, "error", None)
-    error_code = getattr(provider_error, "code", None)
+    error_code = (
+        provider_error.get("code")
+        if isinstance(provider_error, dict)
+        else getattr(provider_error, "code", None)
+    )
+    if not isinstance(error_code, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", error_code):
+        error_code = None
+    # Agent initialization only sends this adapter's fixed instructions and schema,
+    # never interview answers. Capture the service's short error message here so a
+    # generic HTTP 500 can be diagnosed without logging conversation data elsewhere.
+    diagnostic = None
+    if stage == "initialization":
+        error_message = (
+            provider_error.get("message")
+            if isinstance(provider_error, dict)
+            else getattr(provider_error, "message", None)
+        )
+        if not isinstance(error_message, str) and response is not None:
+            try:
+                body = json.loads(response.text())
+            except (AttributeError, TypeError, ValueError):
+                body = None
+            if isinstance(body, dict):
+                body_error = body.get("error", body)
+                if isinstance(body_error, dict):
+                    body_code = body_error.get("code")
+                    body_message = body_error.get("message")
+                    if error_code is None and isinstance(body_code, str):
+                        error_code = body_code
+                    if isinstance(body_message, str):
+                        error_message = body_message
+        if not isinstance(error_message, str):
+            error_message = str(exc)
+        if isinstance(error_message, str):
+            diagnostic = re.sub(r"[\r\n\t]+", " ", error_message).strip()
+            diagnostic = re.sub(
+                r"(?i)(api[-_ ]?key|authorization|bearer|token|password)(\s*[:=]\s*)\S+",
+                r"\1\2[redacted]",
+                diagnostic,
+            )[:500]
     if not isinstance(error_code, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", error_code):
         error_code = None
     category = (
@@ -54,8 +98,8 @@ def _safe_failure(stage: str, exc: Exception) -> FoundryAgentUnavailable:
         "service"
     )
     logger.warning(
-        "Foundry advisor failed: stage=%s category=%s status=%s error_code=%s exception=%s request_id=%s",
-        stage, category, status, error_code, type(exc).__name__, request_id,
+        "Foundry advisor failed: stage=%s category=%s status=%s error_code=%s exception=%s request_id=%s detail=%s",
+        stage, category, status, error_code, type(exc).__name__, request_id, diagnostic,
     )
     return FoundryAgentUnavailable(
         "Foundry Agent request failed.",
@@ -115,6 +159,8 @@ class FoundryAdvisorAgent:
                 category="configuration",
             ) from exc
 
+        allowed_slots = list(get_args(AdvisorSlot))
+        allowed_preference_keys = list(get_args(PreferenceKey))
         tool = FunctionTool(
             name="propose_advisor_turn",
             description=(
@@ -124,14 +170,62 @@ class FoundryAdvisorAgent:
             parameters={
                 "type": "object",
                 "properties": {
-                    "question": {"type": ["string", "null"]},
-                    "question_field": {"type": ["string", "null"]},
+                    "question": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Ask about exactly one question_field in one Chinese sentence "
+                            "with at most one question mark (? or ？). Never combine two questions."
+                        ),
+                    },
+                    "question_field": {
+                        "type": ["string", "null"],
+                        "enum": [*allowed_slots, None],
+                    },
                     "complete": {"type": "boolean"},
-                    "fact_updates": {"type": "object"},
-                    "preference_factors": {"type": "array", "items": {"type": "object"}},
-                    "clear_fields": {"type": "array", "items": {"type": "string"}},
-                    "remove_preference_keys": {"type": "array", "items": {"type": "string"}},
-                    "unresolved": {"type": "array", "items": {"type": "string"}},
+                    "fact_updates": {
+                        "type": "object",
+                        "properties": {
+                            "home_institution": {"type": "string"},
+                            "degree": {
+                                "type": "string",
+                                "description": "Current degree explicitly stated, such as 學士, 碩士, or 博士.",
+                            },
+                            "year": {"type": "integer"},
+                            "major": {"type": "string"},
+                            "grade": {"type": "number"},
+                            "grade_scale": {"type": "string"},
+                            "language_tests": {"type": "array", "items": {"type": "object"}},
+                            "language_levels": {"type": "array", "items": {"type": "object"}},
+                            "nationality": {"type": "string"},
+                            "term": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                    "preference_factors": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {"type": "string", "enum": allowed_preference_keys},
+                                "value": {"type": "string"},
+                                "evidence": {"type": "string"},
+                                "negated": {"type": "boolean"},
+                                "confidence": {"type": ["number", "null"]},
+                            },
+                            "required": ["key", "value", "evidence"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "clear_fields": {
+                        "type": "array", "items": {"type": "string", "enum": allowed_slots}
+                    },
+                    "remove_preference_keys": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": allowed_preference_keys},
+                    },
+                    "unresolved": {
+                        "type": "array", "items": {"type": "string", "enum": allowed_slots}
+                    },
                     "tool_call_count": {"type": "integer"},
                 },
                 "required": [
@@ -154,11 +248,49 @@ class FoundryAdvisorAgent:
             "only facts explicitly stated by the user. Never infer GPA, GPA scale, language "
             "scores, proficiency levels, identity, or eligibility from preferences. Put soft wishes such as nearby "
             "country travel in preference_factors with an exact short evidence quote from the "
-            "latest redacted answer; leave them unconfirmed. Keep unanswered facts unresolved. "
+            "latest redacted answer; each factor must have key, value, and evidence fields, "
+            "never a category-named object. Leave them unconfirmed. Keep unanswered facts unresolved. "
             "When pending_prompts contains requirements, ask about the first pending prompt and follow "
             "its requested exam, grade scale, or other detail exactly; do not substitute a different "
             "credential or scale. Requirements in deferred_prompts were skipped by the user; do not ask "
             "them again during this interview. "
+            "Use only the question_field, clear_fields, and unresolved values listed in the "
+            "propose_advisor_turn tool schema. A university name answers home_institution; "
+            "do not invent a separate field for its city or campus. "
+            "When pending_field is introduction, extract every applicant fact explicitly stated "
+            "in the latest redacted self-introduction into fact_updates, including multiple "
+            "fields in one call; do not include the applicant's name or contact details. "
+            "The missing_core_fields list describes what was missing before this answer. "
+            "After proposing fact_updates, recompute which of home_institution, major, degree, "
+            "and year remain missing; skipped_fields must not be asked again. Ask one natural "
+            "question about any remaining core field before optional applicant details. "
+            "During research follow-up, ask about a still unresolved applicant field before "
+            "marking the interview complete; a repair request lists those fields in "
+            "remaining_follow_up_fields. "
+            "Use the prior dialogue to clarify a misunderstood answer instead of repeating "
+            "the same wording. If no unskipped core field remains, ask a useful optional "
+            "question or finish. "
+            "If draft.question_repair is present, the prior proposal's fact updates have "
+            "already been validated. Return only a corrected question and question_field "
+            "for the updated missing_core_fields, or complete true when none is needed. "
+            "If question_repair.allowed_question_fields is nonempty, choose exactly one of "
+            "those fields. Respect question_repair.max_question_marks: write one short "
+            "sentence with at most one ? or ？, and never join two questions. "
+            "In a question repair, fact_updates must be empty and preference_factors, "
+            "clear_fields, and remove_preference_keys must be empty arrays. "
+            "If draft.proposal_repair is present, the prior full proposal failed structure, "
+            "fact-value, or preference-evidence validation. Regenerate the full proposal "
+            "from the latest redacted answer and "
+            "field metadata. When complete is false, provide a nonempty question and its "
+            "question_field. When complete is true, set both question and question_field "
+            "to null. Preference evidence must be an exact substring of the latest "
+            "redacted answer. Do not invent missing facts to satisfy the format. "
+            "The year field means the year of study when the exchange begins, not the current "
+            "year of study; leave it empty unless the departure year is explicit. "
+            "On other turns, update the pending field only and do not resend known facts. "
+            "If the latest answer to a degree question explicitly says 學士, 碩士, or 博士, "
+            "copy that value to fact_updates.degree and remove degree from unresolved. "
+            "Do not re-ask a field listed in known_fact_fields after it has been answered. "
             "Ask at most one question. When enough interview context is collected, set complete "
             "true and return no question. For explicit corrections, use clear_fields to remove an "
             "old fact and remove_preference_keys to remove an old preference; never clear an unrelated "
@@ -204,8 +336,6 @@ class FoundryAdvisorAgent:
         del project  # The project remains owned by this adapter for process lifetime.
         conversation = None
         try:
-            from openai.types.responses.response_input_param import FunctionCallOutput
-
             conversation = openai.conversations.create()
             response = openai.responses.create(
                 input=json.dumps(
@@ -228,23 +358,8 @@ class FoundryAdvisorAgent:
             if not isinstance(proposal, dict):
                 raise FoundryAgentUnavailable("Foundry returned a non-object interview proposal.")
 
-            # Complete the function-call protocol, then reject any attempt to loop.
-            follow_up = openai.responses.create(
-                input=[
-                    FunctionCallOutput(
-                        type="function_call_output",
-                        call_id=call.call_id,
-                        output=json.dumps({"accepted": True}),
-                    )
-                ],
-                conversation=conversation.id,
-                tool_choice="none",
-            )
-            additional_calls = [
-                item for item in follow_up.output if item.type == "function_call"
-            ]
-            if additional_calls:
-                raise FoundryToolCallLimitExceeded(1 + len(additional_calls))
+            # This tool only returns the proposal. The conversation is deleted
+            # below, so no follow-up request is needed after reading its arguments.
             proposal["tool_call_count"] = 1
             return proposal
         except (FoundryAgentUnavailable, FoundryToolCallLimitExceeded):

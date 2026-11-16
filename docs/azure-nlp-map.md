@@ -1,15 +1,15 @@
 # Azure 服務與 NLP 技術對照
 
-本文依目前程式整理各服務用途與資料邊界。adapter 和 fixture 測試已存在，不代表 Azure 資源、部署、權限或額度可用。2026-11-15 live 預檢因本機缺少 Azure 設定而受阻，沒有發出 Azure 請求；逐項狀態見[獨立 acceptance 記錄](acceptance/2026-11-15-live-azure.md)。課程大綱列出的主題可能調整；本表說明的是專題採用方式，不宣稱每項都已授課。
+本文依目前程式整理各服務用途與資料邊界。adapter 和 fixture 測試不能代替真實 Azure 驗收。2026-11-16 已以合成自介／學位回答完成 Azure Language 加 Foundry 訪談路徑驗證；其他 Azure 功能仍須逐項驗收。[2026-11-15 預檢記錄](acceptance/2026-11-15-live-azure.md) 是當時未設定 Azure 的歷史快照。課程大綱列出的主題可能調整；本表說明的是專題採用方式，不宣稱每項都已授課。
 
 ## 功能對照與狀態
 
 | 階段 | Azure 服務／本機元件 | NLP／處理技術 | 輸入 → 輸出 | 專題中的角色與目前狀態 |
 | --- | --- | --- | --- | --- |
 | 交換文件 | [Azure AI Document Intelligence `prebuilt-layout`](https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/prebuilt/layout) | OCR、版面與表格結構擷取 | PDF → 頁碼、文字、表格列、跨列／欄資訊 | 提供候選校與母校規則的草稿；保留來源頁碼與原文並由使用者核對。adapter 與合成結果測試存在；尚未以 Azure 解析並人工比對兩份 NCU 原始 PDF。 |
-| 個資防護 | [Azure Language Text PII](https://learn.microsoft.com/en-us/azure/ai-services/language-service/personally-identifiable-information/overview) | PII 偵測與遮蔽 | 使用者回答 → 遮蔽文字與命中位置／類別 | 在送入訪談 Agent 前遮蔽回答。遮蔽不保證抓到所有個資，原文在呼叫前會顯示資料告知。adapter 使用 `disable_service_logs=True`；真實服務結果未驗收。 |
-| 地名與實體 | [Azure Language NER](https://learn.microsoft.com/en-us/azure/ai-services/language-service/named-entity-recognition/overview) | 命名實體辨識 | PII 遮蔽後文字 → 地點、組織、技能等候選實體 | 僅作偏好理解的輸入線索；「附近國家」需要語意理解，NER 單獨不會推出目的地。adapter 有 fixture 測試；真實 Azure 結果未驗收。 |
-| 逐題訪談 | [Microsoft Foundry Agent function calling](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/function-calling) ＋後端驗證 | 結構化槽位擷取、工具呼叫、對話狀態管理 | PII 遮蔽後回答與既有草稿 → 一個下一題、事實更新、偏好草稿與未解欄位 | Agent 每回合只能提出一個結構化建議；後端決定狀態、允許的欄位及摘要修訂，Agent 不能新增候選校或判資格。接線與 adapter 測試存在；實際部署未驗收。 |
+| 個資防護 | [Azure Language Text PII](https://learn.microsoft.com/en-us/azure/ai-services/language-service/personally-identifiable-information/overview) | PII 偵測與遮蔽 | 使用者回答 → 處理後文字與命中位置／類別 | Azure 標為組織、身分類型（如「學士」）、年齡、一般日期與地名的片段會保留；姓名、電話、證件號碼、聯絡方式與其他直接識別資訊維持遮蔽。分類重疊時優先遮蔽，位置無法安全對齊時沿用 Azure 原始遮蔽結果。偵測不保證抓到所有個資，原文在呼叫前會顯示資料告知。adapter 使用 `disable_service_logs=True`。 |
+| 地名與實體 | [Azure Language NER](https://learn.microsoft.com/en-us/azure/ai-services/language-service/named-entity-recognition/overview) | 命名實體辨識 | 遮蔽直接識別資訊後的回答 → 仍可見的地點、組織、技能候選實體 | NER 只收到處理後文字，Agent 也只收到處理後文字。「附近國家」仍需語意理解，NER 單獨不會推出目的地。 |
+| 自介與缺漏追問 | [Microsoft Foundry Agent function calling](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/function-calling) ＋後端驗證 | 多欄槽位擷取、單題追問、對話狀態管理 | 遮蔽後自介 → 已明說的申請事實與偏好草稿；後續答案 → 單欄修正或下一題 | 首題可擷取多項；後端提供已知、缺漏及略過欄位，Agent 選擇缺漏資料並依對話撰寫單一追問。後端驗證問題和資料更新，完成標記與下一題欄位矛盾時先清理過期欄位，再驗證下一題；其他無效提案最多要求一次重產。沒有本題原文證據的偏好會被捨棄，有效學位仍可保存；後續只允許當前欄位變更。Agent 不能新增候選校或判資格。先前合成文字的真實 Azure 自介路徑曾通過；後續獨立暫存工作階段的一次真實呼叫無服務錯誤，但漏擷取已明說的學校與科系，多欄擷取品質尚未驗收；其他資格流程也未完成雲端驗收。 |
 | 官網發現 | [Foundry Agent Web Search](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-search) | 受控搜尋工具呼叫、URL citation 擷取 | 已核對的公開學校名稱＋固定的一般主題 → 網址與標題 | 只用於找候選官方頁面；頁面還要安全讀取、驗證網域並由本工作階段核准。程式限制每個候選的搜尋呼叫；fixture 測試不代表 Bing grounding 的即時結果或額度。 |
 | 官網長文提示 | Azure Language extractive summarization | 擷取式摘要、原文位置對照 | 已讀取的公開網頁片段 → 原文句子、偏移位置及顯示摘要 | 只在問答引用中作輔助顯示；答案引用仍必須對應原始證據，不使用摘要決定資格。adapter 接線與 fixture 測試存在；服務可用性未驗收。Microsoft 的[Foundry SDK／端點總覽](https://learn.microsoft.com/en-us/azure/foundry/how-to/develop/sdk-overview)目前將 summarization 列入需規劃遷移的 retiring Language 功能，故不保證真實展示時仍可使用。 |
 | 語意檢索 | [Azure OpenAI embeddings](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/embeddings) ＋本機 SQLite | 分段、embedding、餘弦相似度 | 私有 PDF 列、已核准的公開網頁片段與提問 → 相關證據片段 | 私有 PDF 向量依 session 隔離；公開頁面版本和向量跨 session 重用，來源核准仍按 session 隔離。不使用 Azure AI Search。adapter 與固定向量測試存在；真實 embedding 部署未驗收。 |
@@ -19,7 +19,7 @@
 ## 資料流
 
 ```text
-使用者回答原文 ──→ Azure Language PII ──→ 遮蔽文字＋NER ──→ Foundry Agent
+使用者回答原文 ──→ Azure Language PII／NER ──→ 處理後文字 ──→ Foundry Agent
                                                            │
 PDF ──→ 本機格式／頁數驗證 ──→ Azure Document Intelligence ──→ 使用者核對
                                                            │

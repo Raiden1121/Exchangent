@@ -194,6 +194,7 @@ AdvisorSlot = Literal[
     "term",
     "preferences",
 ]
+AdvisorQuestionSlot = AdvisorSlot | Literal["introduction"]
 
 
 class HomeDocumentEvidenceState(BaseModel):
@@ -343,7 +344,7 @@ class AdvisorTurnHistory(BaseModel):
     question: str
     redacted_answer: str | None = None
     skipped: bool = False
-    field: AdvisorSlot
+    field: AdvisorQuestionSlot
     revised_field: AdvisorSlot | None = None
     next_question: str | None = None
 
@@ -353,6 +354,8 @@ class AdvisorServiceError(BaseModel):
 
     code: str
     message: str
+    stage: str | None = None
+    reason: str | None = None
 
 
 class AdvisorState(BaseModel):
@@ -360,7 +363,7 @@ class AdvisorState(BaseModel):
 
     phase: Literal["intake", "review", "research", "follow_up", "ready"] = "intake"
     pending_question: str | None = None
-    pending_field: AdvisorSlot | None = None
+    pending_field: AdvisorQuestionSlot | None = None
     pending_prompts: list[MissingFieldPrompt] = Field(default_factory=list)
     deferred_prompts: list[MissingFieldPrompt] = Field(default_factory=list)
     draft: AdvisorDraft = Field(default_factory=AdvisorDraft)
@@ -374,7 +377,7 @@ class AdvisorState(BaseModel):
     retry_available: bool = False
     revision_mode: bool = False
     resume_question: str | None = None
-    resume_field: AdvisorSlot | None = None
+    resume_field: AdvisorQuestionSlot | None = None
     resume_phase: Literal["intake", "follow_up"] | None = None
     confirmed_facts: ProfileFacts | None = None
     confirmed_preferences: ConfirmedPreference | None = None
@@ -480,8 +483,6 @@ class AdvisorAgentProposal(BaseModel):
         else:
             if not self.question or not self.question.strip():
                 raise ValueError("an incomplete proposal must contain one question")
-            if self.question.count("?") + self.question.count("？") > 1:
-                raise ValueError("the Agent must ask at most one question per turn")
         return self
 
 

@@ -4,9 +4,9 @@ Exchangent 協助交換申請者整理申請資料、核對母校 PDF 中的合�
 
 ## 目前狀態
 
-目前本機介面已串接逐題訪談、摘要確認、PDF 上傳及合作校列核對、官網研究與來源審核、必要條件追問、資格結果與偏好排序、引用問答，以及刪除／到期清理工作階段。研究只接受已確認摘要與已核對的 PDF 學校列；官網資料必須由使用者在本次工作階段審核。資格依固定規則判定，偏好只排序符合資格的學校。
+目前本機介面已串接自由自介開場、缺漏追問、逐欄修正與摘要確認，以及 PDF 上傳及合作校列核對、官網研究與來源審核、必要條件追問、資格結果與偏好排序、引用問答、刪除／到期清理工作階段。研究只接受已確認摘要與已核對的 PDF 學校列；官網資料必須由使用者在本次工作階段審核。資格依固定規則判定，偏好只排序符合資格的學校。
 
-固定資料測試與本機瀏覽器流程不等於 Azure 服務已驗收。2026-11-15 的真實服務預檢因本機沒有 Azure 設定而受阻；沒有送出 Azure 請求，也沒有解析 NCU PDF。各資源、部署、權限和額度仍待確認。請勿把測試 fixture 或程式碼中已實作的 adapter 說成已成功呼叫 Azure；逐項結果見[本次 live acceptance 記錄](docs/acceptance/2026-11-15-live-azure.md)，後續驗收仍依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 執行。
+2026-11-16 已用不含個資的合成文字，在當時的本機程式中呼叫真實 Azure Language 與 Foundry Agent，確認自介可一次儲存學校、科系、學位及出發時年級，也確認只提供部分資料時會追問學位、單答「學士」可保存；測試 session 已刪除。後續改成 Agent 自行產生缺漏追問，曾有一次 Azure Language 呼叫因本機 DNS 無法解析端點而受阻；之後的獨立暫存工作階段完成一回真實 Azure 自介且無服務錯誤，但 Agent 當次只擷取年級和交換時間，未達多欄擷取的完整驗收。這些都不代表 PDF 解析、官網研究、推薦或完整瀏覽器流程已通過。較早的 [2026-11-15 預檢記錄](docs/acceptance/2026-11-15-live-azure.md) 僅描述當時未設定 Azure 的狀態，後續完整驗收仍依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 執行。
 
 ## 本機需求與啟動
 
@@ -76,7 +76,8 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 
 ## 資料流、費用與保留期限
 
-- 使用者回答原文會送至 Azure Language 執行 PII 遮蔽與 NER；遮蔽後文字送至 Foundry Agent，仍可能包含 GPA 或考試分數。PII 遮蔽可能漏掉個資，展示時使用假姓名、假電話和假成績。
+- 新訪談首題請使用者自由介紹就讀學校、科系、學位與預計交換出發時年級；可自願提供其他申請資訊與交換偏好。後端只在首題容許一次擷取多個事實，之後以缺漏欄位追問。自介回答可從對話中選擇具體欄位修正；已建立的舊工作階段仍沿用原有題目。簡短且明確的「學士／碩士／博士」學位回答可由後端直接保存，避免 Agent 漏填後重問。使用者仍須在摘要確認擷取結果。
+- 使用者回答原文會送至 Azure Language 執行 PII 遮蔽與 NER；Azure 標為組織、身分類型（例如「學士」）、年齡、一般日期與地名的片段會保留，讓學校、科系、學位等申請資訊可供 Foundry Agent 整理。姓名、電話、證件號碼、聯絡方式及其他直接識別資訊維持遮蔽；分類重疊時優先遮蔽，無法安全對齊位置時沿用 Azure 原始遮蔽結果。傳送給 Agent 的文字仍可能包含 GPA 或考試分數。PII 偵測可能漏掉個資，展示時使用假姓名、假電話和假成績。
 - 啟用 PDF 分析時，PDF 內容會送至 Document Intelligence。PDF 片段與公開頁面片段的 embedding 會送至 Azure OpenAI；向量和工作階段資料保存在本機 SQLite。
 - Foundry Web Search 的查詢由核對過的學校名稱和固定的一般主題組成，不送入回答原句、成績、數字預算或 PDF 文字。Web Search 使用 Grounding with Bing，會依 Microsoft 文件所述產生額外費用，且傳送資料適用其獨立條款與隱私聲明；資料會流至 Azure 合規及地理邊界之外。啟用前先閱讀 [Web Search 費用與資料邊界](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-search) 和 [Web grounding 概覽](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-overview)，確認可用額度及資料政策。
 - 後端將私有對話、摘要、PDF、候選校、來源核准、研究工作及私有 PDF 向量保存在本機。手動刪除或到期清理會移除這些資料及 PDF 檔；共用的公開官網版本和向量保留供之後工作階段重用。Azure 服務本身的資料處理與保留仍依各服務條款，不能由本機刪除 API 代替。
@@ -103,6 +104,7 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 - [20 分鐘展示逐段腳本與一頁 NLP 對照投影片](docs/demo-script.md)
 - [Azure／NLP 技術、資料流與驗收狀態](docs/azure-nlp-map.md)
 - [系統設計規格](docs/superpowers/specs/2026-11-03-exchange-advisor-design.md)
+- [自由自介與缺漏追問設計](docs/superpowers/specs/2026-11-16-free-introduction-interview-design.md)
 - [實作計畫索引](docs/superpowers/README.md)
 
 資格只根據經核對的母校規則、主辦校官方來源與已確認的個人事實；偏好只影響符合資格學校的排序。「附近國家」是標示清楚的粗略地理鄰接訊號，不代表交通、簽證或旅費可行。

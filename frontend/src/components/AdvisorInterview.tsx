@@ -1,7 +1,7 @@
 import { useState, type FormEvent, type KeyboardEvent } from 'react'
 import { Check, RotateCcw, Send, SkipForward } from 'lucide-react'
 
-import type { AdvisorPhase, AdvisorResponse, AdvisorSlot, AdvisorSummaryRequest, AdvisorTurnRequest } from '../api/client'
+import type { AdvisorHistoryEntry, AdvisorPhase, AdvisorResponse, AdvisorSlot, AdvisorSummaryRequest, AdvisorTurnRequest } from '../api/client'
 import { AdvisorSummaryMessage } from './AdvisorSummaryMessage'
 import { AdvisorAgentMessage } from './AdvisorAgentMessage'
 
@@ -70,6 +70,17 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
     setShowRevisions(false)
   }
 
+  function reviseHistoryEntry(entry: AdvisorHistoryEntry) {
+    const field = entry.revised_field ?? entry.field
+    if (field === 'introduction') {
+      setRevisionField(null)
+      setAnswer('')
+      setShowRevisions(true)
+      return
+    }
+    startRevision(field)
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault()
@@ -80,7 +91,7 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
   return (
     <section className="advisor-chat" aria-labelledby="advisor-interview-heading">
       <div className="advisor-chat-heading">
-        <div><h2 id="advisor-interview-heading">{title}</h2><p>一次聊一個問題，最後一起確認需求。</p></div>
+        <div><h2 id="advisor-interview-heading">{title}</h2><p>先介紹自己，再補充缺少的資料；最後一起確認需求。</p></div>
         {state && <span className="phase-badge">{state.service_error ? '等候重試' : phaseLabels[state.phase]}</span>}
       </div>
       {loading && <p role="status">正在載入本次訪談…</p>}
@@ -91,7 +102,7 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
             <AdvisorAgentMessage><p>{entry.question}</p></AdvisorAgentMessage>
             <div className="advisor-message advisor-message-user">
               <p className="advisor-message-label">你</p><p>{entry.skipped ? '已略過這題' : entry.redacted_answer || '回答已遮蔽'}</p>
-              <button type="button" className="text-button" disabled={busy} onClick={() => startRevision(entry.revised_field ?? entry.field)}>修改這項回答</button>
+              <button type="button" className="text-button" disabled={busy} onClick={() => reviseHistoryEntry(entry)}>{entry.field === 'introduction' && !entry.revised_field ? '修改自介中的資料' : '修改這項回答'}</button>
             </div>
           </div>)}
           {showSummary && <AdvisorSummaryMessage state={state} />}

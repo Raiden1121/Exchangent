@@ -39,8 +39,51 @@ def _create_client(settings: config.Settings) -> Any:
     )
 
 
+_VISIBLE_PII_CATEGORIES = frozenset({
+    "Organization", "PersonType", "Age", "Date", "City", "GPE", "Location",
+    "State", "ZipCode"
+})
+
+
+def _restore_non_identifying_spans(
+    text: str, redacted_text: str, pii_entities: list[Any]
+) -> str:
+    """Keep study context visible while retaining masks on direct identifiers."""
+    if len(text) != len(redacted_text):
+        return redacted_text
+    pii_spans = []
+    for entity in pii_entities:
+        start = getattr(entity, "offset", None)
+        length = getattr(entity, "length", None)
+        if (
+            not isinstance(start, int)
+            or not isinstance(length, int)
+            or start < 0
+            or length <= 0
+            or start + length > len(text)
+            or text[start:start + length] != getattr(entity, "text", None)
+        ):
+            return redacted_text
+        pii_spans.append((start, start + length, getattr(entity, "category", None)))
+
+    result = list(redacted_text)
+    for start, end, category in pii_spans:
+        if category not in _VISIBLE_PII_CATEGORIES:
+            continue
+        if any(
+            other_category not in _VISIBLE_PII_CATEGORIES
+            and start < other_end and other_start < end
+            for other_start, other_end, other_category in pii_spans
+        ):
+            continue
+        if redacted_text[start:end] != "*" * (end - start):
+            continue
+        result[start:end] = text[start:end]
+    return "".join(result)
+
+
 class AzureLanguageAnalyzer:
-    """Redact PII before extracting entities or passing user text to an Agent."""
+    """Redact direct identifiers before sending user text to an Agent."""
 
     def analyze(self, text: str) -> dict[str, Any]:
         settings = config.get_settings()
@@ -51,7 +94,8 @@ class AzureLanguageAnalyzer:
         client = _create_client(settings)
         try:
             pii_result = client.recognize_pii_entities(
-                [text], language="zh-hant", disable_service_logs=True
+                [text], language="zh-hant", string_index_type="UnicodeCodePoint",
+                disable_service_logs=True,
             )[0]
             if getattr(pii_result, "is_error", False):
                 raise LanguageServiceUnavailable(
@@ -62,14 +106,22 @@ class AzureLanguageAnalyzer:
                 raise LanguageServiceUnavailable(
                     "Azure Language returned no redacted answer."
                 )
+            pii_entities_raw = list(getattr(pii_result, "entities", []))
+            redacted_text = _restore_non_identifying_spans(
+                text, redacted_text, pii_entities_raw
+            )
 
             entity_result = client.recognize_entities(
-                [redacted_text], language="zh-hant", disable_service_logs=True
+                [redacted_text],
+                language="zh-hant", string_index_type="UnicodeCodePoint",
+                disable_service_logs=True,
             )[0]
             if getattr(entity_result, "is_error", False):
                 raise LanguageServiceUnavailable(
                     "Azure Language could not analyze the redacted answer."
                 )
+
+            named_entities = list(getattr(entity_result, "entities", []))
 
             # Only entities useful for preference interpretation leave this adapter.
             # PII entity text is deliberately omitted from the result.
@@ -80,8 +132,9 @@ class AzureLanguageAnalyzer:
                     "offset": entity.offset,
                     "length": entity.length,
                 }
-                for entity in getattr(entity_result, "entities", [])
+                for entity in named_entities
                 if entity.category in {"Location", "Organization", "Skill"}
+                and entity.text in redacted_text
             ]
             pii_entities = [
                 {
@@ -89,7 +142,7 @@ class AzureLanguageAnalyzer:
                     "offset": entity.offset,
                     "length": entity.length,
                 }
-                for entity in getattr(pii_result, "entities", [])
+                for entity in pii_entities_raw
             ]
             return {
                 "redacted_text": redacted_text,

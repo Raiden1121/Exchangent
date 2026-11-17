@@ -59,6 +59,82 @@ class RetrievalService:
         self.embeddings = embeddings or AzureEmbeddingProvider()
         self._now = now or (lambda: datetime.now(UTC))
 
+    def index_private_document_sections(
+        self, session_id: str, document_id: str, scope: str,
+        school_id: str | None, sections: list,
+    ) -> list[dict]:
+        """Index page text only inside its explicit home or linked-school scope."""
+        documents = self.store.get_documents(session_id)
+        document = next((item for item in documents if item["id"] == document_id), None)
+        if document is None or scope not in {"home_rules", "school_material"}:
+            raise RetrievalError("invalid_document_scope", "Document or scope is invalid.")
+        if document["document_type"] != scope:
+            raise RetrievalError("invalid_document_scope", "Document role does not match the scope.")
+        if scope == "home_rules" and school_id is not None:
+            raise RetrievalError("invalid_document_scope", "Home rules cannot be bound to a school.")
+        if scope == "school_material":
+            if not school_id:
+                raise RetrievalError("school_link_required", "School material must be linked first.")
+            links = [
+                item for item in self.store.get_school_document_links(session_id, school_id)
+                if item["document_id"] == document_id
+            ]
+            if not links:
+                raise RetrievalError("school_link_required", "School material must be linked first.")
+        else:
+            links = []
+        records = []
+        version = self._embedding_version()
+        cached = {
+            (item["document_id"], item["page"]): item
+            for item in self.store.get_private_document_sections(session_id, scope, school_id, version)
+        }
+        for section in sections:
+            if not section.exact_text.strip() or not 1 <= section.page <= document["page_count"]:
+                continue
+            if links and not any(
+                item["first_page"] <= section.page <= item["last_page"] for item in links
+            ):
+                continue
+            digest = hashlib.sha256(section.exact_text.encode("utf-8")).hexdigest()
+            old = cached.get((document_id, section.page))
+            if old and old["content_hash"] == digest:
+                records.append(old)
+                continue
+            record = {
+                "session_id": session_id, "document_id": document_id,
+                "scope": scope, "school_id": school_id or "", "page": section.page,
+                "heading": section.heading, "excerpt": section.exact_text,
+                "content_hash": digest, "embedding_version": version,
+                "vector": self._embed([section.exact_text])[0],
+            }
+            self.store.save_private_document_section(record)
+            records.append(record)
+        return records
+
+    def retrieve_private_document_sections(
+        self, session_id: str, query: str, scope: str,
+        school_id: str | None = None, limit: int = 8,
+    ) -> list[dict]:
+        if not query.strip() or scope not in {"home_rules", "school_material"}:
+            raise RetrievalError("invalid_query", "Query or document scope is invalid.")
+        if scope == "school_material" and not school_id:
+            raise RetrievalError("school_link_required", "School ID is required.")
+        rows = self.store.get_private_document_sections(
+            session_id, scope, school_id, self._embedding_version()
+        )
+        if not rows:
+            return []
+        vector = self._embed([query])[0]
+        ranked = [
+            {**row, "score": _cosine_similarity(vector, row["vector"])}
+            for row in rows
+        ]
+        return sorted(
+            (row for row in ranked if row["score"] is not None),
+            key=lambda row: row["score"], reverse=True,
+        )[:limit]
+
     def index_private_pdf(self, session_id: str, reviewed_row: Mapping[str, Any]) -> dict | None:
         """Index one reviewed table row as a single evidence unit, never split by prose."""
         candidate_id = reviewed_row.get("id")

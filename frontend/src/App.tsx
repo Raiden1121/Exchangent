@@ -34,8 +34,8 @@ const stepDetails = [
   { id: 'upload', label: '上傳資料', detail: '提供交換校與名額清單', icon: Upload },
   { id: 'review', label: '選擇學校', detail: '篩選並選擇有興趣的學校', icon: ClipboardCheck },
   { id: 'interview', label: '申請訪談', detail: '整理條件與偏好', icon: MessageCircle },
-  { id: 'research', label: '適配排名', detail: '初步符合本校條件的自動排名', icon: Search },
-  { id: 'results', label: '學校詳情', detail: '查看方案資訊、來源與單校問答', icon: GraduationCap },
+  { id: 'research', label: '學校比較', detail: '簡介、偏好排序與最多五校選擇', icon: Search },
+  { id: 'results', label: '深入探索', detail: '分主題研究、來源與單校對話', icon: GraduationCap },
 ] as const
 
 function readableError(error: ApiFailure): string {
@@ -576,6 +576,9 @@ export default function App() {
                 sessionId={sessionId}
                 schoolId={selectedSchoolId}
                 onBackToRanking={returnToExplorationRanking}
+                onSelectSchool={selectExplorationSchool}
+                onSupplementHomeRules={() => openStep('upload')}
+                onSupplementHomeFacts={openHomeSupplement}
               />}
             </div>
           </div>
@@ -583,8 +586,9 @@ export default function App() {
           {activeStepStatus.state !== 'locked' && (
             <div className="workflow-footer">
               {activeStep !== 'upload' && <button type="button" className="secondary-button" onClick={() => openStep(workflowIds[workflowIds.indexOf(activeStep) - 1])}><ArrowLeft size={17} aria-hidden="true" /> 上一步</button>}
-              {activeStep !== 'results' && <button type="button" disabled={activeStepStatus.state !== 'complete'} onClick={() => openStep(workflowIds[workflowIds.indexOf(activeStep) + 1])}>下一步 <ArrowRight size={17} aria-hidden="true" /></button>}
-              {activeStepStatus.state === 'current' && <span className="footer-hint">{activeStepStatus.reason}</span>}
+              {activeStep !== 'results' && activeStep !== 'research' && <button type="button" disabled={activeStepStatus.state !== 'complete'} onClick={() => openStep(workflowIds[workflowIds.indexOf(activeStep) + 1])}>下一步 <ArrowRight size={17} aria-hidden="true" /></button>}
+              {activeStep === 'research' && <span className="footer-hint">{activeStepStatus.reason ?? '可勾選最多五所學校，確認後進入 Step 5 深入探索。'}</span>}
+              {activeStep !== 'research' && activeStepStatus.state === 'current' && <span className="footer-hint">{activeStepStatus.reason}</span>}
             </div>
           )}
 

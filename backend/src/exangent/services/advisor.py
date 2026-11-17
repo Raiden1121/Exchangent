@@ -13,6 +13,7 @@ from exangent.adapters.azure.foundry_agent import (
 from exangent.adapters.azure.language import LanguageServiceUnavailable
 from exangent.adapters.store import AdvisorConcurrencyError, Store
 from exangent.domain.eligibility import refresh_missing_requirement_prompts
+from exangent.domain.language_scores import map_language_test
 from exangent.domain.models import (
     AdvisorAgentProposal,
     AdvisorFactsPatchRequest,
@@ -390,6 +391,21 @@ class AdvisorService:
         if redacted_text:
             draft.preference_draft.redacted_texts.append(redacted_text)
         draft.preference_draft.entities.extend(entities)
+        needs_preference_clarification = (
+            state.intake_mode == "structured_preferences"
+            and not is_follow_up
+            and state.pending_field == "preferences"
+            and not request.skip
+            and not state.revision_mode
+            and not factors
+            and not state.draft.preference_draft.unresolved
+            and bool(redacted_text and len(redacted_text.strip()) > 4)
+            and not any(phrase in redacted_text for phrase in (
+                "沒有其他", "沒其他", "沒有了", "先這樣", "確認目前", "前往下一步"
+            ))
+        )
+        if needs_preference_clarification and redacted_text:
+            draft.preference_draft.unresolved.append(redacted_text.strip()[:200])
 
         pending_prompts = (
             refresh_missing_requirement_prompts(state.pending_prompts, draft.facts)
@@ -607,6 +623,11 @@ class AdvisorService:
                 else _SUPPLEMENT_QUESTION
             )
             next_field = "additional_info"
+        if needs_preference_clarification:
+            next_question = proposal.question if not proposal.complete and proposal.question else (
+                f"你提到「{redacted_text.strip()[:80]}」，想用什麼標準衡量這項偏好？"
+            )
+            next_field = "preferences"
         if ignored_deferred_question:
             phase = "ready"
         if pending_prompts:
@@ -903,6 +924,10 @@ class AdvisorService:
                 "stale_summary_revision",
                 "The summary changed after it was loaded. Reload it before confirming.",
                 409,
+            )
+        if state.intake_mode == "structured_preferences" and not request.facts.language_tests:
+            raise AdvisorRequestError(
+                "language_test_required", "請先填寫並儲存至少一筆語言檢定，再前往 Step 4。", 422
             )
 
         preferences = ConfirmedPreference.model_validate(request.preferences)
@@ -1635,6 +1660,10 @@ class AdvisorService:
                 prompt.model_dump(mode="json") for prompt in state.deferred_prompts
             ],
             "draft": draft,
+            "language_references": [
+                map_language_test(test).model_dump(mode="json")
+                for test in state.draft.facts.language_tests
+            ],
             "history": [turn.model_dump(mode="json") for turn in state.history],
             "unresolved": state.unresolved,
             "turn_count": state.turn_count,

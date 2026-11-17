@@ -1,161 +1,193 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-
 import { SchoolDetail } from '../src/components/SchoolDetail'
 
-function detail(schoolId: string, overrides: Record<string, unknown> = {}) {
-  const fact = (field: string, value: string, page: number) => ({
-    id: `${schoolId}-${field}`, school_id: schoolId, field, value, excerpt: `原文：${value}`,
-    source_id: `${schoolId}-source-${field}`, source_type: 'school_material', source_title: `${schoolId} 校方資料`,
-    source_url: null, source_page: page, content_hash: 'a'.repeat(64), observed_at: null,
-    document_year: '2026-2027', valid_period: null, status: 'usable',
-  })
+const source = { source_id: 'source-overview', source_type: 'general_web', title: 'University official page',
+  url: 'https://university.example.edu/about', page_number: null, observed_at: '2026-11-17', document_year: '2026' }
+function fact(field: string, value: string, overrides: Record<string, unknown> = {}) {
+  return { id: `fact-${field}`, school_id: 'school-1', field, value, excerpt: `Original: ${value}`,
+    source_id: 'source-overview', source_type: 'general_web', source_title: source.title,
+    source_url: source.url, source_page: null, content_hash: 'a'.repeat(64), observed_at: '2026-11-17',
+    document_year: '2026', valid_period: null, status: 'usable', ...overrides }
+}
+function detail(schoolId = 'school-1', overrides: Record<string, unknown> = {}) {
+  const overview = fact('overview', `${schoolId} 官方學校介紹。`)
   return {
-    school_id: schoolId,
-    school_name: schoolId === 'school-1' ? 'Université de Paris' : 'Université de Lyon',
-    country: 'France', region: schoolId === 'school-1' ? 'Paris' : 'Lyon',
-    programs: [{
-      candidate_id: `${schoolId}-program`, program: '秋季交換方案', quota: '2', language: '法語 B1', notes: '須完成學分',
-      home_status: 'met', home_checks: [], supplemental_prompts: [], administrative_todos: [],
-      source: { source_type: 'home_pdf', title: '合作學校清單.pdf', page: 4, document_id: 'home-document', content_hash: 'b'.repeat(64) },
-    }],
-    facts: [fact('overview', `${schoolId} 的校園簡介。`, 5), fact('courses', '提供資料科學與設計課程。', 6), fact('housing', '可申請校內宿舍。', 9), fact('living_cost', '每月生活費約 €900。', 12), fact('transport', '學生可購買月票搭乘大眾運輸。', 14)],
-    overview: [fact('overview', `${schoolId} 的校園簡介。`, 5)],
-    courses: [fact('courses', '提供資料科學與設計課程。', 6)],
-    housing: [fact('housing', '可申請校內宿舍。', 9)],
-    living_cost: [{ ...fact('living_cost', '每月生活費約 €900。', 12), estimate: { status: 'known', approximate_twd: '31500', currency: 'EUR', period: 'month', is_approximate: true, as_of: '2026-11-17', rates_used: [{ source: 'ecb', observed_at: '2026-11-16', source_url: 'https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html' }] }, unknown_reason: null }],
-    transport: [fact('transport', '學生可購買月票搭乘大眾運輸。', 14)],
-    student_life: [], other_facts: {},
-    sources: [{ source_id: `${schoolId}-source-overview`, source_type: 'school_material', school_id: schoolId, school_name: 'Université', country: 'France', title: '2026 法國校方資料', content_hash: 'a'.repeat(64), relative_path: 'France/Université/information.pdf', page_number: 5, document_year: '2026-2027' }],
-    gaps: [], warnings: [],
-    research_progress: { job_id: 'detail-job-1', status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: ['住宿資料只找到校內申請方式，費用仍待查。'] },
-    host_status: { status: 'restriction_mismatch', label: '交換校官方條件不符', reasons: [{ reason: '交換校要求法語 B2，目前確認程度為 B1。' }], sources: [{ title: '交換校資格要求', url: 'https://host.example.edu/eligibility', observed_at: '2026-11-16T00:00:00Z' }] },
+    school_id: schoolId, school_name: schoolId === 'school-1' ? '哥白尼大學' : '第二所大學',
+    country: 'Poland', city: 'Toruń', region: null,
+    detail_summary: { status: 'ready', fingerprint: 'summary-1', sections: { overview: { text: '哥白尼大學位於托倫。', fact_ids: [overview.id] } }, missing_fields: [] },
+    programs: [{ candidate_id: 'program-1', program: '秋季交換', quota: '2', language: 'English B2', notes: '',
+      home_status: 'unknown', home_issues: ['home_rules_missing'], home_checks: [], supplemental_prompts: [], administrative_todos: [],
+      source: { source_type: 'home_pdf', title: '合作學校清單.pdf', page: 4, document_id: 'document-1', content_hash: 'b'.repeat(64) } }],
+    facts: [overview], overview: [overview], courses: [], housing: [], living_cost: [], transport: [], student_life: [], other_facts: {},
+    sources: [source], gaps: [], warnings: [],
+    research_progress: { job_id: 'detail-job', status: 'complete', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [] },
+    host_status: { status: 'not_checked', label: '交換校限制尚未核對', reasons: [], sources: [] },
     ...overrides,
   }
 }
-
-function jsonResponse(body: unknown, status = 200) {
+function response(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
-
-afterEach(() => {
-  cleanup()
-  vi.unstubAllGlobals()
-})
-
-it('loads one school detail, shows sourced programme and living information, warns on host mismatch, and asks only that school', async () => {
-  const requests: Array<{ url: string; method: string; body: unknown }> = []
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    const method = init?.method ?? 'GET'
-    const body = init?.body ? JSON.parse(String(init.body)) : null
-    requests.push({ url, method, body })
-    if (url.endsWith('/exploration/schools/school-1') && method === 'GET') return jsonResponse(detail('school-1'))
-    if (url.endsWith('/exploration/schools/school-1/research') && method === 'POST') return jsonResponse({ job_id: 'detail-job-1', school_id: 'school-1', status: 'queued', phase: 'queued', processed_schools: 0, total_schools: 1, gaps: [], reused: false }, 202)
-    if (url.endsWith('/exploration/schools/school-1/questions')) return jsonResponse({ answer: '課程資料列有資料科學與設計課程。[1]', insufficient_evidence: false, citations: [{ label: 1, evidence_id: 'course-evidence', kind: 'school_information', title: '校方課程資料', excerpt: '提供資料科學與設計課程。', page: 6 }] })
-    throw new Error(`Unexpected request: ${method} ${url}`)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
-
-  expect(await screen.findByRole('heading', { name: 'Université de Paris', level: 2 })).toBeTruthy()
-  expect(screen.getByText('秋季交換方案')).toBeTruthy()
-  expect(screen.getByText('提供資料科學與設計課程。')).toBeTruthy()
-  expect(screen.getByText('可申請校內宿舍。')).toBeTruthy()
-  expect(screen.getByText('學生可購買月票搭乘大眾運輸。')).toBeTruthy()
-  expect(screen.getByText(/約 NT\$31,500/)).toBeTruthy()
-  expect(screen.getAllByText(/資料年份：2026-2027/).length).toBeGreaterThan(0)
-  expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('2026 法國校方資料')
-  expect(screen.getByRole('region', { name: '資料來源' }).textContent).not.toContain('校方提供資料')
-  expect(screen.getByRole('alert', { name: '交換校限制不符' })).toBeTruthy()
-  expect(screen.getByText(/原排名保留/)).toBeTruthy()
-  expect(screen.queryByText(/可申請$/)).toBeNull()
-
-  const question = screen.getByLabelText('問題')
-  await userEvent.type(question, '有哪些課程？')
-  await userEvent.tab()
-  const sendButton = screen.getByRole('button', { name: '送出問題' })
-  expect(document.activeElement).toBe(sendButton)
-  await userEvent.keyboard('{Enter}')
-  expect(await screen.findByText(/課程資料列有資料科學與設計課程/)).toBeTruthy()
-  const questionRequest = requests.find((request) => request.url.endsWith('/questions'))
-  expect(questionRequest?.url).toContain('/exploration/schools/school-1/questions')
-  expect(questionRequest?.body).toEqual({ question: '有哪些課程？' })
-})
-
-it('clears the previous school immediately when the selected school changes', async () => {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    if (url.endsWith('/exploration/schools/school-1')) {
-      return new Promise<Response>((resolve) => window.setTimeout(() => resolve(jsonResponse(detail('school-1'))), 50))
-    }
-    if (url.endsWith('/exploration/schools/school-2') && init?.method !== 'POST') return jsonResponse(detail('school-2'))
-    if (url.endsWith('/exploration/schools/school-2/research')) return jsonResponse({ job_id: 'detail-job-2', school_id: 'school-2', status: 'complete', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [], reused: true }, 202)
-    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
-  view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} />)
-
-  expect(await screen.findByRole('heading', { name: 'Université de Lyon', level: 2 })).toBeTruthy()
-  await waitFor(() => expect(screen.queryByText('Université de Paris 的校園簡介。')).toBeNull())
-})
-
-it('shows missing data without asking applicants to inspect page-level failures', async () => {
-  const noData = detail('school-1', {
-    facts: [], overview: [], courses: [], housing: [], living_cost: [], transport: [], student_life: [],
-    sources: [], gaps: ['沒有可引用的學校介紹資料。'],
-    research_progress: { job_id: 'detail-job-1', status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: ['公開網頁搜尋失敗。'] },
-    host_status: { status: 'not_checked', label: '交換校限制尚未核對', reasons: [], sources: [] },
-  })
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    if (url.endsWith('/exploration/schools/school-1') && init?.method !== 'POST') return jsonResponse(noData)
-    if (url.endsWith('/exploration/schools/school-1/research')) return jsonResponse({ job_id: 'detail-job-1', school_id: 'school-1', status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: ['公開網頁搜尋失敗。'], reused: true }, 202)
-    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
-
-  expect(await screen.findByRole('heading', { name: 'Université de Paris', level: 2 })).toBeTruthy()
-  expect(screen.getAllByText(/目前沒有可引用的/).length).toBeGreaterThan(0)
-  expect(screen.getAllByText(/沒有可引用的學校介紹資料/).length).toBeGreaterThan(0)
-  expect(screen.queryByText(/公開網頁搜尋失敗/)).toBeNull()
-  expect(screen.getByText('交換校限制尚未核對')).toBeTruthy()
-})
-
-it('hides stale notices but retains source dates and conflict warnings', async () => {
-  const base = detail('school-1')
-  const stale = { ...base.overview[0], status: 'stale' }
-  const conflict = { ...base.courses[0], status: 'conflict' }
-  const response = detail('school-1', {
-    overview: [stale], courses: [conflict],
-    warnings: ['overview 資料年份不明或已過期，請先查看來源。', '同一學年課程是否開設的來源互相矛盾，請比較引用原文。'],
-    gaps: ['來源目前無法安全讀取：unsupported_content_type'],
-    research_progress: { ...base.research_progress, gaps: ['web page does not identify the selected school'] },
-  })
+function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: Record<string, unknown[]> = {}) {
+  const calls: Array<{ url: string; method: string; body: unknown }> = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    if (url.endsWith('/exploration/schools/school-1') && init?.method !== 'POST') return jsonResponse(response)
-    if (url.endsWith('/exploration/schools/school-1/research')) return jsonResponse({ ...base.research_progress, reused: true }, 202)
-    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
+    const url = String(input), method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) : null
+    calls.push({ url, method, body })
+    if (url.endsWith('/selection')) return response({ selection_version: 'selection-1', revision: 1,
+      school_ids: Object.keys(details), schools: Object.entries(details).map(([school_id, item]) => ({ school_id, school_name: item.school_name })),
+      researched_school_ids: Object.keys(details), remaining_slots: 5 - Object.keys(details).length })
+    if (url.endsWith('/research-batch')) return response({ selection: {}, jobs: Object.keys(details).map((id) => ({ job_id: `job-${id}`, school_id: id, status: 'complete' })), max_concurrency: 2 }, 202)
+    if (url.endsWith('/comparison')) return response({ selection_version: 'selection-1', schools: Object.entries(details).map(([school_id, item]) => ({
+      school_id, school_name: item.school_name, country: item.country, city: item.city, data_version: `version-${school_id}`,
+      home_status: 'unknown', host_status: 'not_checked', research_progress: item.research_progress,
+      source_index: Object.fromEntries(item.sources.map((entry, index) => [entry.source_id, index + 1])),
+      topics: { programs: { status: 'available', summary: '秋季交換', reason: null, source_ids: [] },
+        courses: { status: 'missing', summary: null, reason: '尚無可核對的課程資料。', source_ids: [] },
+        housing: { status: 'missing', summary: null, reason: '尚無可核對的住宿資料。', source_ids: [] },
+        living_cost: { status: 'reference', summary: '部分價格', reason: '尚無完整月費', source_ids: item.sources.length ? [item.sources[0].source_id] : [],
+          partial_prices: item.sources.length ? [{ fact_id: 'price', item: '餐飲', currency: 'PLN', amount: '100', period: '月', source_id: item.sources[0].source_id }] : [] },
+        transport: { status: 'missing', summary: null, reason: '尚無可核對的交通資料。', source_ids: [] },
+        support_services: { status: 'missing', summary: null, reason: '尚無可核對的學生支援資料。', source_ids: [] } },
+    })) })
+    const id = Object.keys(details).find((item) => url.includes(`/schools/${item}`))
+    if (!id) throw new Error(`Unexpected ${method} ${url}`)
+    if (url.endsWith('/messages') && method === 'GET') return response({ school_id: id, data_version: 'version-1', messages: histories[id] ?? [] })
+    if (url.endsWith('/messages') && method === 'POST') return response({ school_id: id, data_version: 'version-1', messages: [
+      { id: `${id}-q`, role: 'user', text: body.question, created_at: '2026-11-17T00:00:00Z' },
+      { id: `${id}-a`, role: 'assistant', text: '已核對該校資料。[1]', citations: [{ evidence_id: 'evidence-1', label: 1, source_id: 'source-overview', title: source.title, excerpt: 'Original', kind: 'school_information' }], created_at: '2026-11-17T00:00:01Z' },
+    ] })
+    if (method === 'GET') return response(details[id])
+    throw new Error(`Unexpected ${method} ${url}`)
   }))
-  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  return calls
+}
+afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
-  expect(await screen.findByRole('heading', { name: 'Université de Paris', level: 2 })).toBeTruthy()
-  expect(screen.queryByText(/資料可能過期|資料年份不明或已過期|unsupported_content_type|web page does not identify/)).toBeNull()
-  expect(screen.getByText(/同一學年課程是否開設的來源互相矛盾/)).toBeTruthy()
-  expect(screen.getAllByText(/資料年份：2026-2027/).length).toBeGreaterThan(0)
+it('batch starts selected schools, shows a single home notice and a footer source index', async () => {
+  const calls = mockApi({ 'school-1': detail() })
+  const supplement = vi.fn()
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSupplementHomeRules={supplement} />)
+  expect(await screen.findByRole('heading', { name: '哥白尼大學', level: 2 })).toBeTruthy()
+  expect(screen.getAllByText(/本校資格待核對：缺少本校甄選公告/)).toHaveLength(1)
+  expect(screen.getByText(/申請者所屬大學/)).toBeTruthy()
+  expect(screen.getByRole('region', { name: '交換方案' }).textContent).not.toContain('待補本校甄選公告')
+  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')?.getAttribute('href')).toBe('#school-source-school-1-source-overview')
+  expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('University official page')
+  expect(screen.getByRole('region', { name: /研究 Agent 對話/ }).compareDocumentPosition(screen.getByRole('region', { name: '資料來源' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(calls.filter((call) => call.url.endsWith('/research-batch'))).toHaveLength(1)
+  await userEvent.click(screen.getByRole('button', { name: '補充本校甄選公告' }))
+  expect(supplement).toHaveBeenCalledOnce()
 })
 
-it('returns to the ranking when the selected school is no longer valid for this session', async () => {
-  const onBackToRanking = vi.fn()
-  const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ detail: 'school no longer selected' }, 404))
-  vi.stubGlobal('fetch', fetchMock)
-  render(<SchoolDetail sessionId="session-1" schoolId="stale-school" onBackToRanking={onBackToRanking} />)
+it('keeps long English source text in the footer when no Chinese topic summary is available', async () => {
+  const longOriginal = 'This university offers a broad range of study opportunities for international students. '.repeat(12)
+  const overview = fact('overview', longOriginal)
+  mockApi({ 'school-1': detail('school-1', {
+    detail_summary: { status: 'pending', fingerprint: 'summary-2', sections: {}, missing_fields: ['overview'] },
+    facts: [overview], overview: [overview],
+  }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const topic = await screen.findByRole('region', { name: '學校介紹' })
+  expect(topic.textContent).toContain('已找到可核對的原文')
+  expect(topic.textContent).not.toContain(longOriginal)
+  expect(within(screen.getByRole('region', { name: '資料來源' })).getByText(/This university offers a broad range/)).toBeTruthy()
+})
 
-  await waitFor(() => expect(onBackToRanking).toHaveBeenCalledOnce())
-  expect(screen.getByRole('alert')).toBeTruthy()
+it('shows incomplete Toruń price and explains why it cannot be compared', async () => {
+  const price = fact('living_cost', 'zł1,931.52 without rent', { id: 'price-1', source_id: 'city-source', source_type: 'city_web', source_title: 'Toruń prices', source_url: 'https://prices.example.org/torun', school_id: 'city:POL:torun', status: 'stale' })
+  const costs = [{ ...price, monthly_range: null, estimate: null, unknown_reason: '不含房租，不能合計為完整月生活費。' }]
+  mockApi({ 'school-1': detail('school-1', { facts: [fact('overview', '哥白尼大學。'), price], living_cost: costs,
+    sources: [source, { source_id: 'city-source', source_type: 'city_web', title: 'Toruń prices', url: 'https://prices.example.org/torun', observed_at: '2026-11-17' }] }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const living = await screen.findByRole('region', { name: '生活費' })
+  expect(living.textContent).toContain('尚無可比較的完整月生活費')
+  expect(living.textContent).toContain('zł1,931.52 without rent')
+  expect(living.textContent).toContain('不含房租')
+  expect(living.textContent).toContain('資料年度未明')
+  expect(living.textContent).toContain('不參與預算排名')
+})
+
+it('shows structured prices and a relative index without dumping long prose into cost section', async () => {
+  const prose = fact('living_cost', 'Insurance and gym activities are arranged by the student. '.repeat(20), { id: 'prose' })
+  mockApi({ 'school-1': detail('school-1', { facts: [prose], living_cost: [{ ...prose, monthly_range: null, unknown_reason: '資料不足' }],
+    school_cost: { monthly_budget: null, partial_prices: [{ fact_id: 'price', item: '不含房租的生活費', currency: 'PLN', amount: '1931.52', period: '月', source_id: 'city-source' }],
+      comparison_reason: '已找到部分價格，但不含房租，不能作為完整月生活費。',
+      city_index: { city: 'Toruń', country: 'Poland', metric: 'cost_of_living_index', value: 42.5,
+        baseline: 'New York City = 100', includes_rent: false, period: '2026-11',
+        source_url: 'https://licensed.example.org/torun', observed_at: '2026-11-17', provider: 'fixture', licence_status: 'authorized_api' } },
+  }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const living = await screen.findByRole('region', { name: '生活費' })
+  expect(living.textContent).toContain('PLN 1931.52')
+  expect(living.textContent).toContain('相對消費指標 42.5')
+  expect(living.textContent).not.toContain('Insurance and gym activities')
+})
+
+it('keeps cross-currency budget comparison unknown when the exchange rate is missing', async () => {
+  const price = fact('living_cost', 'PLN 2500 per month')
+  const cost = { ...price, monthly_range: { currency: 'PLN', lower: '2500', upper: '2500',
+    lower_twd: null, upper_twd: null, source_scope: 'school' },
+  estimate: { status: 'unknown', unknown_reason: '匯率日期不明。' }, unknown_reason: null }
+  mockApi({ 'school-1': detail('school-1', { facts: [price], living_cost: [cost] }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const living = await screen.findByRole('region', { name: '生活費' })
+  expect(living.textContent).toContain('完整月費（原幣）：PLN 2500–2500／月')
+  expect(living.textContent).toContain('跨幣別預算比較仍未知：匯率日期不明')
+})
+
+it('keeps school conversation history separate when switching schools', async () => {
+  const histories = { 'school-1': [{ id: 'old', role: 'user', text: '哥白尼大學住宿？', created_at: '2026-11-17T00:00:00Z' }] }
+  const calls = mockApi({ 'school-1': detail(), 'school-2': detail('school-2') }, histories)
+  const onSelect = vi.fn()
+  const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+  expect(await screen.findByText('哥白尼大學住宿？')).toBeTruthy()
+  await userEvent.click(within(screen.getByRole('navigation', { name: '深入研究學校切換' })).getByRole('button', { name: '第二所大學' }))
+  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
+  view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+  expect(await screen.findByRole('heading', { name: '第二所大學', level: 2 })).toBeTruthy()
+  expect(screen.queryByText('哥白尼大學住宿？')).toBeNull()
+  const question = screen.getByLabelText('訊息')
+  await userEvent.type(question, '課程呢？')
+  await userEvent.click(screen.getByRole('button', { name: '傳送訊息' }))
+  expect(await screen.findByText('已核對該校資料。[1]')).toBeTruthy()
+  const sent = calls.find((call) => call.method === 'POST' && call.url.endsWith('/schools/school-2/messages'))
+  expect(sent?.body).toEqual({ question: '課程呢？' })
+  expect(within(screen.getByRole('log')).getByRole('link', { name: '來源 [1]' }).getAttribute('href')).toBe('#school-source-school-2-source-overview')
+})
+
+it('puts a five-school comparison before details with school-scoped source anchors', async () => {
+  const onSelect = vi.fn()
+  mockApi({ 'school-1': detail(), 'school-2': detail('school-2') })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+  const table = await screen.findByRole('table')
+  expect(within(table).getAllByRole('row')).toHaveLength(3)
+  expect(within(table).getByRole('columnheader', { name: '住宿' })).toBeTruthy()
+  expect(within(table).getByRole('columnheader', { name: '研究與資料新舊' })).toBeTruthy()
+  expect(screen.getByRole('region', { name: '已選學校比較表，手機可左右捲動' }).getAttribute('tabindex')).toBe('0')
+  expect(table.compareDocumentPosition(screen.getByRole('heading', { name: '哥白尼大學', level: 2 })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  const secondRow = within(table).getByRole('row', { name: /第二所大學/ })
+  const secondButton = within(secondRow).getByRole('button', { name: '第二所大學' })
+  secondButton.focus()
+  await userEvent.keyboard('{Enter}')
+  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
+  await userEvent.keyboard(' ')
+  expect(onSelect).toHaveBeenCalledTimes(2)
+  const link = within(secondRow).getByRole('link', { name: '來源 [1]' })
+  expect(link.getAttribute('href')).toBe('#school-source-school-2-source-overview')
+  await userEvent.click(link)
+  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
+})
+
+it('shows each missing topic plainly without exposing internal source errors', async () => {
+  mockApi({ 'school-1': detail('school-1', { facts: [], overview: [], courses: [], housing: [], living_cost: [],
+    sources: [], gaps: ['unsupported_content_type'], research_progress: { status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [] } }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  expect(await screen.findByRole('heading', { name: '哥白尼大學', level: 2 })).toBeTruthy()
+  expect(screen.getByRole('region', { name: '課程' }).textContent).toContain('尚無可核對的課程資料')
+  expect(screen.getByRole('region', { name: '住宿' }).textContent).toContain('尚無可核對的住宿資料')
+  expect(document.body.textContent).not.toContain('unsupported_content_type')
 })

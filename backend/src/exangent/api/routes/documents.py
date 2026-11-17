@@ -5,15 +5,19 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from pypdf.errors import PdfReadError
+from pydantic import BaseModel, Field
 
 from exangent import config
 from exangent.adapters.azure import document_intelligence
 from exangent.adapters.azure.document_intelligence import (
+    AnalyzedDocument,
     DocumentIntelligenceError,
     as_analyzed_document,
 )
 from exangent.adapters.store import DocumentQuotaError, Store
 from exangent.api.routes.sessions import get_store
+from exangent.domain.document_classification import classify_document
 from exangent.domain.document_scope import (
     is_candidate_row_requirement,
     is_school_catalog,
@@ -35,11 +39,32 @@ from exangent.services.document_ingestion import (
     requirement_value_is_supported,
     validate_pdf,
 )
+from exangent.services.home_document_rules import draft_home_sections, pdf_page_sections
 
 router = APIRouter(prefix="/api/sessions", tags=["documents"])
 MAX_DOCUMENTS_PER_SESSION = 5
 MAX_PAGES_PER_SESSION = 50
 logger = logging.getLogger(__name__)
+
+
+class SchoolDocumentLink(BaseModel):
+    school_id: str
+    first_page: int = Field(ge=1)
+    last_page: int = Field(ge=1)
+
+
+class SchoolDocumentLinksRequest(BaseModel):
+    expected_review_revision: int = Field(ge=0)
+    links: list[SchoolDocumentLink]
+
+
+class ClassificationRequest(BaseModel):
+    document_type: str
+    expected_review_revision: int = Field(ge=0)
+
+
+class ReprocessRequest(BaseModel):
+    expected_review_revision: int = Field(ge=0)
 
 
 def _raise_validation_error(error: PdfValidationError) -> None:
@@ -51,6 +76,16 @@ def _raise_validation_error(error: PdfValidationError) -> None:
 
 def _upload_response(store: Store, session_id: str, document: dict) -> dict[str, object]:
     candidates = store.get_candidates(session_id, document_id=document["id"])
+    typed_home_rules = [
+        rule for rule in document["home_requirements"]
+        if rule.get("home_rule_classification") == "eligibility"
+        and rule.get("home_rule_classification_confirmed") is True
+    ]
+    home_notice_state = (
+        "missing" if document["document_type"] != "home_rules"
+        else "review_ready" if document["analysis_status"] == "reviewed" and typed_home_rules
+        else "uploaded_insufficient"
+    )
     return {
         "document_id": document["id"],
         "filename": document["filename"],
@@ -61,6 +96,12 @@ def _upload_response(store: Store, session_id: str, document: dict) -> dict[str,
         "home_requirements": document["home_requirements"],
         "rule_drafting_status": document["rule_drafting_status"],
         "review_revision": document["review_revision"],
+        "document_type": document["document_type"],
+        "classification_reason": document["classification_reason"],
+        "table_roles": document["table_roles"],
+        "candidate_count": len(candidates),
+        "home_notice_state": home_notice_state,
+        "school_links": store.get_document_school_links(session_id, document["id"]),
     }
 
 
@@ -99,6 +140,7 @@ def _validate_review_requirement(
     source_text: str,
     candidate_source: str | None = None,
     candidate_source_page: int | None = None,
+    pdf_page_texts: dict[int, str] | None = None,
 ) -> None:
     evidence = requirement.evidence
     if (
@@ -114,7 +156,12 @@ def _validate_review_requirement(
             "Requirements must cite an exact excerpt from this home-university PDF.",
         )
     original_text = candidate_source if candidate_source is not None else source_text
-    if evidence.excerpt not in original_text:
+    exact_pdf_page = (
+        pdf_page_texts.get(evidence.page, "")
+        if candidate_source is None and pdf_page_texts is not None and evidence.page is not None
+        else ""
+    )
+    if evidence.excerpt not in original_text and evidence.excerpt not in exact_pdf_page:
         raise _review_error(
             422,
             "uncited_requirement",
@@ -259,11 +306,19 @@ async def upload_document(
 
         try:
             analysis = as_analyzed_document(analysis_result)
-            candidates = normalize_candidates(analysis, document["id"], document["filename"])
+            classification = classify_document(analysis, document["filename"])
+            allowed_tables = {
+                index for index, role in enumerate(classification.table_roles)
+                if role == "school_catalog"
+            }
+            candidates = normalize_candidates(
+                analysis, document["id"], document["filename"],
+                allowed_table_indexes=allowed_tables,
+            )
             review_issues = []
             if not analysis.tables:
                 review_issues.append("No table was detected; inspect the uploaded PDF manually.")
-            elif not candidates:
+            elif classification.document_type == "school_catalog" and not candidates:
                 review_issues.append(
                     "No table rows could be safely mapped; inspect the source PDF manually."
                 )
@@ -272,10 +327,15 @@ async def upload_document(
                     f"{candidate.id}: {issue}" for issue in candidate.review_issues
                 )
             home_requirements = []
+            if classification.document_type == "home_rules":
+                page_drafts = draft_home_sections(
+                    pdf_page_sections(content), document["filename"]
+                )
+                home_requirements.extend(page_drafts.requirements)
             rule_drafting_status = "disabled"
-            if is_school_catalog(candidates, filename=document["filename"], extracted_text=analysis.markdown_content):
+            if classification.document_type == "school_catalog":
                 rule_drafting_status = "not_applicable"
-            elif settings.azure_enabled:
+            elif classification.document_type == "home_rules" and settings.azure_enabled:
                 capability = readiness(settings).capabilities[
                     "azure_openai_chat_structured_outputs"
                 ]
@@ -295,10 +355,10 @@ async def upload_document(
                             analysis.markdown_content,
                             rule_evidence,
                         )
-                        home_requirements = [
+                        home_requirements.extend(
                             auto_classify_home_requirement(rule)
                             for rule in _attach_requirement_drafts(candidates, proposed_rules)
-                        ]
+                        )
                         rule_drafting_status = "drafted"
                     except RuleDraftingError:
                         logger.warning(
@@ -344,6 +404,10 @@ async def upload_document(
                     for requirement in home_requirements
                 ],
                 rule_drafting_status=rule_drafting_status,
+                document_type=classification.document_type,
+                classification_reason=classification.reason,
+                table_roles=classification.table_roles,
+                layout_snapshot=analysis.model_dump(mode="json"),
             )
         except Exception as exc:
             logger.exception("Could not persist Document Intelligence analysis results.")
@@ -378,6 +442,120 @@ def list_documents(
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=exc.args[0]) from exc
     return [_upload_response(store, session_id, document) for document in documents]
+
+
+@router.put("/{session_id}/documents/{document_id}/school-links")
+def link_school_material(
+    session_id: str,
+    document_id: str,
+    request: SchoolDocumentLinksRequest,
+    store: Annotated[Store, Depends(get_store)],
+) -> dict[str, object]:
+    links = [link.model_dump() for link in request.links]
+    try:
+        revision = store.save_school_document_links(
+            session_id, document_id, request.expected_review_revision, links,
+        )
+    except KeyError as exc:
+        raise _review_error(404, "document_not_found", str(exc)) from exc
+    except ValueError as exc:
+        raise _review_error(422, "invalid_school_link", str(exc)) from exc
+    except RuntimeError as exc:
+        raise _review_error(409, "review_revision_conflict", str(exc)) from exc
+    return {"review_revision": revision, "links": links}
+
+
+@router.put("/{session_id}/documents/{document_id}/classification")
+def classify_uploaded_document(
+    session_id: str, document_id: str, request: ClassificationRequest,
+    store: Annotated[Store, Depends(get_store)],
+) -> dict[str, object]:
+    try:
+        revision = store.update_document_classification(
+            session_id, document_id, request.document_type, request.expected_review_revision,
+        )
+        document = next(item for item in store.get_documents(session_id) if item["id"] == document_id)
+    except (KeyError, StopIteration) as exc:
+        raise _review_error(404, "document_not_found", str(exc)) from exc
+    except ValueError as exc:
+        raise _review_error(422, "invalid_document_type", str(exc)) from exc
+    except RuntimeError as exc:
+        raise _review_error(409, "review_revision_conflict", str(exc)) from exc
+    return {**_upload_response(store, session_id, document), "review_revision": revision}
+
+
+@router.post("/{session_id}/documents/{document_id}/reprocess")
+async def reprocess_uploaded_document(
+    session_id: str, document_id: str, request: ReprocessRequest,
+    store: Annotated[Store, Depends(get_store)],
+) -> dict[str, object]:
+    try:
+        document = next(item for item in store.get_documents(session_id) if item["id"] == document_id)
+    except (KeyError, StopIteration) as exc:
+        raise _review_error(404, "document_not_found", str(exc)) from exc
+    key = hashlib.sha256(
+        f"{document['sha256']}:layout-v2:{document['document_type']}:"
+        f"{request.expected_review_revision}".encode()
+    ).hexdigest()
+    if (document["review_revision"] != request.expected_review_revision
+        and document["last_reprocess_key"] != key):
+        raise _review_error(409, "review_revision_conflict", "文件版本已變更，請重新載入。")
+    snapshot = document["layout_snapshot"]
+    analysis_source = "saved_layout" if snapshot else "azure_reanalysis"
+    if not snapshot:
+        settings = config.get_settings()
+        if not settings.azure_enabled or readiness(settings).capabilities["document_intelligence_layout"].missing:
+            raise _review_error(
+                409, "layout_snapshot_missing",
+                "This older document has no saved layout; Azure Document Intelligence is required to re-analyze it.",
+            )
+        try:
+            analyzed = await run_in_threadpool(
+                document_intelligence.analyze_pdf,
+                store.document_path(session_id, document_id).read_bytes(),
+            )
+            snapshot = as_analyzed_document(analyzed).model_dump(mode="json")
+            store.set_document_analysis(
+                session_id, document_id, document["analysis_status"], document["review_issues"],
+                layout_snapshot=snapshot,
+            )
+        except DocumentIntelligenceError as exc:
+            raise _review_error(exc.status_code, exc.code, str(exc)) from exc
+    analysis = (
+        AnalyzedDocument.model_validate(snapshot) if "markdown_content" in snapshot
+        else as_analyzed_document(snapshot)
+    )
+    classification = classify_document(analysis, document["filename"])
+    table_roles = classification.table_roles
+    allowed = {
+        index for index, role in enumerate(table_roles)
+        if role == "school_catalog"
+    } if document["document_type"] in {"home_rules", "school_catalog"} else set()
+    candidates = normalize_candidates(
+        analysis, document_id, document["filename"], allowed_table_indexes=allowed,
+    )
+    page_sections = (
+        pdf_page_sections(store.document_path(session_id, document_id).read_bytes())
+        if document["document_type"] == "home_rules" else []
+    )
+    home_requirements = (
+        [rule.model_dump(mode="json") for rule in draft_home_sections(page_sections, document["filename"]).requirements]
+        if page_sections else None
+    )
+    coverage = (draft_home_sections(page_sections, document["filename"]).coverage
+                if page_sections else None)
+    try:
+        result = store.reprocess_document_candidates(
+            session_id, document_id, request.expected_review_revision,
+            [candidate.model_dump(mode="json") for candidate in candidates], key, table_roles,
+            home_requirements=home_requirements,
+            extracted_text="\n\n".join(section.exact_text for section in page_sections) if page_sections else None,
+            rule_coverage=coverage, analysis_source=analysis_source,
+        )
+    except RuntimeError as exc:
+        raise _review_error(409, "review_revision_conflict", str(exc)) from exc
+    return {**result, "document_type": document["document_type"], "table_roles": table_roles,
+            }
 
 
 @router.put("/{session_id}/documents/{document_id}/review")
@@ -473,7 +651,20 @@ def review_document(
         confirmed_candidates.append(updated.model_dump(mode="json"))
 
     home_requirements = []
-    if not is_school_catalog(review.candidates, filename=document["filename"], extracted_text=source_text):
+    has_home_rule_scope = document["document_type"] == "home_rules" or (
+        document["document_type"] == "other"
+        and not is_school_catalog(
+            review.candidates, filename=document["filename"], extracted_text=source_text,
+        )
+    )
+    if has_home_rule_scope:
+        try:
+            pdf_page_texts = {
+                section.page: section.exact_text
+                for section in pdf_page_sections(store.document_path(session_id, document_id).read_bytes())
+            }
+        except (PdfReadError, OSError):
+            pdf_page_texts = {}
         for requirement in review.home_requirements:
             if is_candidate_row_requirement(requirement, review.candidates):
                 continue
@@ -481,6 +672,7 @@ def review_document(
                 requirement,
                 document=document,
                 source_text=source_text,
+                pdf_page_texts=pdf_page_texts,
             )
             home_requirements.append(
                 auto_classify_home_requirement(requirement).model_dump(mode="json")

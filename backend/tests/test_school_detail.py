@@ -1,10 +1,15 @@
 from datetime import UTC, date, datetime
 from hashlib import sha256
+from io import BytesIO
 
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from exangent.adapters.school_store import SchoolStore
+from exangent.adapters.official_pdf_reader import OfficialPdfDocument, OfficialPdfPage
+from exangent.adapters.page_reader import PageReadError
+from exangent.adapters.school_store import SchoolSelectionError, SchoolStore
 from exangent.adapters.store import Store
 from exangent.api import main as api_main
 from exangent.domain.exploration_ranking import SchoolRankingFacts, school_identity_key
@@ -16,11 +21,18 @@ from exangent.domain.models import (
     Requirement,
 )
 from exangent.domain.school_identity import make_school_identity
-from exangent.domain.school_information import SchoolFact, SchoolSource
+from exangent.domain.school_information import (
+    SchoolFact,
+    SchoolSource,
+    city_identity_key,
+)
 from exangent.domain.sources import SharedOfficialPage
+from exangent.services.deep_school_research import DeepSchoolResearcher
 from exangent.services.exploration import ExplorationService
+from exangent.services.retrieval import RetrievalService
 from exangent.services.school_answering import SchoolAnsweringService
 from exangent.services.school_detail import SchoolDetailError, SchoolDetailService
+from exangent.services.school_information import SchoolInformationService
 
 
 def _home_rule() -> Requirement:
@@ -134,6 +146,306 @@ class EmptyResearcher:
         return SchoolRankingFacts(gaps=["No additional school facts in this fixed fixture."])
 
 
+def test_selection_and_research_quota_are_session_scoped_and_retries_are_free(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, [f"University {index}" for index in range(6)])
+    keys = [school_identity_key(item) for item in candidates]
+    selected = school_store.save_detail_selection(session_id, "selection-v1", 0, keys[:5])
+    assert selected["school_ids"] == keys[:5]
+    assert school_store.save_detail_selection(session_id, "selection-v1", 0, keys[:5])["revision"] == 1
+    with pytest.raises(SchoolSelectionError):
+        school_store.save_detail_selection(session_id, "selection-v1", 1, keys)
+    jobs = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (key, "version-1", {"status": "queued"}) for key in keys[:5]
+    ])
+    assert len(jobs) == 5 and all(created for _job, created in jobs)
+    retry = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (key, "version-1", {"status": "queued"}) for key in keys[:5]
+    ])
+    assert all(not created for _job, created in retry)
+    with pytest.raises(SchoolSelectionError):
+        school_store.save_detail_selection(session_id, "selection-v1", 1, [*keys[1:5], keys[5]])
+
+
+def test_new_exploration_version_can_replace_old_shortlist_without_resetting_used_quota(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, [f"University {index}" for index in range(6)])
+    keys = [school_identity_key(item) for item in candidates]
+    school_store.save_detail_selection(session_id, "selection-v1", 0, keys[:2])
+    school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (key, "version-1", {"status": "queued"}) for key in keys[:2]
+    ])
+    replaced = school_store.save_detail_selection(session_id, "selection-v2", 0, keys[1:5])
+    assert replaced["selection_version"] == "selection-v2"
+    assert replaced["revision"] == 1
+    assert replaced["school_ids"] == keys[1:5]
+    assert replaced["remaining_slots"] == 3
+    with pytest.raises(SchoolSelectionError):
+        school_store.save_detail_selection(session_id, "selection-v2", 1, keys[2:6])
+
+
+def test_deep_research_uses_separate_topic_queries_and_reuses_same_day_attempts(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["University of Lille"])
+
+    class Search:
+        def __init__(self):
+            self.calls = []
+
+        def search(self, query):
+            self.calls.append(query)
+            return []
+
+    search = Search()
+    researcher = DeepSchoolResearcher(
+        school_store, introduction=lambda _candidate, _school: SchoolRankingFacts(),
+        web_searcher=search, today=date(2026, 11, 17),
+    )
+    school_id = make_school_identity("France", candidates[0].name).identity_key
+    assert school_id
+    researcher(candidates[0], school_id)
+    researcher(candidates[0], school_id)
+    assert len(search.calls) == 6
+    assert any("course catalogue" in query for query in search.calls)
+    assert any("accommodation" in query for query in search.calls)
+    assert any("student support" in query for query in search.calls)
+
+
+def test_deep_topic_does_not_claim_courses_from_an_overview_page(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["University of Lille"])
+    class Search:
+        def search(self, _query):
+            return [{"url": "https://lille.example.edu/about", "title": "University of Lille"}]
+    class Reader:
+        def read(self, url):
+            return {"final_url": url, "title": "University of Lille",
+                    "text": "University of Lille is a research university."}
+    class Extractor:
+        def extract(self, _text, _name, _source):
+            return [{"field": "overview", "value": "research university",
+                     "excerpt": "University of Lille is a research university."}]
+    info = SchoolInformationService(school_store, extractor=Extractor(), page_reader=Reader(),
+                                    today=date(2026, 11, 17))
+    outcomes = []
+    school_id = school_identity_key(candidates[0])
+    DeepSchoolResearcher(school_store, introduction=lambda *_args: SchoolRankingFacts(),
+                         information_service=info, web_searcher=Search(), today=date(2026, 11, 17))(
+        candidates[0], school_id, lambda field, status, data: outcomes.append((field, status, data)))
+    assert any(field == "courses" and status == "missing" and data["usable_fact_ids"] == []
+               for field, status, data in outcomes if data)
+
+
+def test_deep_topic_accepts_official_pdf_with_exact_page_citation(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    class Search:
+        def search(self, query):
+            return [{"url": "https://lille.example.edu/courses.pdf", "title": "University of Lille course guide"}] if "course catalogue" in query else []
+    class Pdf:
+        def read(self, url, *, allowed_hosts):
+            assert allowed_hosts == {"lille.example.edu"}
+            return OfficialPdfDocument(url, "a" * 64, (OfficialPdfPage(1, "University of Lille course guide"),
+                OfficialPdfPage(2, "University of Lille offers exchange courses in English.")))
+    class Extractor:
+        def extract(self, text, _name, _source):
+            return [{"field": "courses", "value": "exchange courses in English",
+                     "excerpt": "University of Lille offers exchange courses in English."}] if "offers exchange courses" in text else []
+    info = SchoolInformationService(school_store, extractor=Extractor(), today=date(2026, 11, 17))
+    outcomes = []
+    DeepSchoolResearcher(school_store, introduction=lambda *_args: SchoolRankingFacts(),
+                         information_service=info, web_searcher=Search(), pdf_reader=Pdf(),
+                         today=date(2026, 11, 17))(
+        candidates[0], school_id, lambda field, status, data: outcomes.append((field, status, data)))
+    facts = [fact for fact in info.get_intro_facts(school_id).facts if fact.field == "courses"]
+    assert len(facts) == 1 and facts[0].source_page == 2, info.get_intro_facts(school_id).gaps
+    assert any(field == "courses" and status == "partial" and data["accepted_source_ids"]
+               for field, status, data in outcomes if data)
+
+
+def test_deep_topic_reports_pdf_read_failure_and_allows_retry(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["University of Lille"])
+    class Search:
+        def __init__(self):
+            self.course_calls = 0
+        def search(self, query):
+            if "course catalogue" in query:
+                self.course_calls += 1
+                return [{"url": "https://lille.example.edu/courses.pdf", "title": "University of Lille course guide"}]
+            return []
+    class Pdf:
+        def read(self, _url, *, allowed_hosts):
+            assert allowed_hosts == {"lille.example.edu"}
+            raise PageReadError("ocr_unavailable", "Scanned PDF could not be analyzed.")
+    search = Search()
+    outcomes = []
+    researcher = DeepSchoolResearcher(school_store, introduction=lambda *_args: SchoolRankingFacts(),
+                                      web_searcher=search, pdf_reader=Pdf(), today=date(2026, 11, 17))
+    school_id = school_identity_key(candidates[0])
+    researcher(candidates[0], school_id, lambda field, status, data: outcomes.append((field, status, data)))
+    researcher(candidates[0], school_id)
+    assert search.course_calls == 2
+    assert any(field == "courses" and status == "failed" and "PDF" in data["gap_reason"]
+               for field, status, data in outcomes if data)
+
+
+def test_school_conversation_keeps_followups_and_school_boundaries(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon"])
+    for candidate in candidates:
+        save_fact(school_store, "France", candidate.name, "Student clubs are available.")
+    detail = SchoolDetailService(store, school_store, researcher=EmptyResearcher())
+    captured = []
+
+    def answer(question, evidence):
+        captured.append(question)
+        return {"claims": [{"text": evidence[0]["excerpt"], "evidence_ids": [evidence[0]["evidence_id"]]}]}
+
+    service = SchoolAnsweringService(store, detail, answer_generator=answer)
+    lille, lyon = (school_identity_key(candidate) for candidate in candidates)
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [lille, lyon])
+    first = service.message(session_id, lille, "學生生活有哪些？")
+    second = service.message(session_id, lille, "還有嗎？")
+    assert len(first["messages"]) == 2
+    assert len(second["messages"]) == 2
+    assert "上一題：學生生活有哪些？" in captured[1]
+    assert len(service.history(session_id, lille)["messages"]) == 4
+    assert service.history(session_id, lyon)["messages"] == []
+    new_source = SchoolSource(
+        source_id="new-lille-source", source_type="general_web",
+        school_id=make_school_identity("France", candidates[0].name).identity_key,
+        school_name=candidates[0].name, country="France",
+        url="https://lille.example.edu/new", title="Updated Lille information",
+        content_hash="c" * 64, observed_at=date(2026, 11, 17),
+    )
+    school_store.save_school_information(new_source, [SchoolFact(
+        id="new-lille-fact", school_id=new_source.school_id, field="housing",
+        value="Student housing is available.", excerpt="Student housing is available.",
+        source_id=new_source.source_id, source_type="general_web", source_title=new_source.title,
+        source_url=new_source.url, content_hash="c" * 64, observed_at=date(2026, 11, 17),
+    )])
+    assert service.history(session_id, lille)["messages"] == []
+
+
+def test_linked_uploaded_school_pdf_is_scoped_to_one_school_and_cited_by_page(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon"])
+    lille, lyon = (school_identity_key(item) for item in candidates)
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=300)
+    font = writer._add_object(DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"), NameObject("/BaseFont"): NameObject("/Helvetica")}))
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 12 Tf 20 210 Td (University of Lille, France. Housing includes dormitories.) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(content)
+    buffer = BytesIO()
+    writer.write(buffer)
+    document = store.add_document(session_id, "Lille factsheet.pdf", buffer.getvalue(), page_count=1)
+    store.set_document_analysis(session_id, document["id"], "reviewed", [],
+        extracted_text="University of Lille, France. Housing includes dormitories.",
+        document_type="school_material")
+    revision = next(item for item in store.get_documents(session_id) if item["id"] == document["id"])["review_revision"]
+    store.save_school_document_links(session_id, document["id"], revision,
+        [{"school_id": candidates[0].id, "first_page": 1, "last_page": 1}])
+    detail = SchoolDetailService(store, school_store, researcher=EmptyResearcher())
+    lille_detail = detail.get_detail(session_id, lille)
+    lyon_detail = detail.get_detail(session_id, lyon)
+    assert lille_detail["linked_materials"][0]["page_number"] == 1
+    assert any(item["source_id"].startswith("uploaded-school:") for item in lille_detail["sources"])
+    assert lyon_detail["linked_materials"] == []
+    scoped = SchoolAnsweringService(store, detail).retrieval_service
+    assert any(item["page"] == 1 and item["kind"] == "school_pdf" for item in scoped.retrieve(session_id, "housing", lille))
+    assert not any(item["kind"] == "school_pdf" for item in scoped.retrieve(session_id, "housing", lyon))
+    class Embeddings:
+        model_version = "fixed-embedding-v1"
+        def __init__(self):
+            self.calls = []
+        def embed(self, texts):
+            self.calls.extend(texts)
+            return [[1.0 if "housing" in text.casefold() else 0.1, 1.0] for text in texts]
+    embeddings = Embeddings()
+    vector_scoped = SchoolAnsweringService(store, detail,
+        section_retrieval=RetrievalService(store, embeddings=embeddings)).retrieval_service
+    assert any(item["kind"] == "school_pdf" for item in vector_scoped.retrieve(session_id, "housing", lille))
+    assert store.get_private_document_sections(session_id, "school_material", candidates[0].id, embeddings.model_version)
+    assert not any(item["kind"] == "school_pdf" for item in vector_scoped.retrieve(session_id, "housing", lyon))
+    assert len(embeddings.calls) >= 2
+    next_revision = next(item for item in store.get_documents(session_id)
+                         if item["id"] == document["id"])["review_revision"]
+    store.save_school_document_links(session_id, document["id"], next_revision, [])
+    assert RetrievalService(store, embeddings=embeddings).retrieve_private_document_sections(
+        session_id, "housing", "school_material", candidates[0].id) == []
+
+
+def test_session_deletion_cascades_shortlist_and_school_messages(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    school_store.append_detail_exchange(session_id, school_id, "facts-v1", "住宿？",
+                                        {"answer": "證據不足", "citations": [], "insufficient_evidence": True})
+    store.delete_session(session_id)
+    assert school_store.get_detail_selection(session_id) is None
+    assert school_store.list_detail_messages(session_id, school_id, "facts-v1") == []
+
+
+def test_shortlist_batch_and_school_messages_api(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon"])
+    exploration = ExplorationService(store, school_store, researcher=EmptyResearcher())
+    exploration.start(session_id)
+    version = school_store.latest_exploration_job(session_id)["selection_version"]
+    lille, lyon = (school_identity_key(candidate) for candidate in candidates)
+    detail_service = SchoolDetailService(store, school_store, researcher=EmptyResearcher())
+    previous = {name: getattr(api_main.app.state, name, None) for name in
+                ("store", "school_store", "exploration_service", "school_detail_service")}
+    api_main.app.state.store = store
+    api_main.app.state.school_store = school_store
+    api_main.app.state.exploration_service = exploration
+    api_main.app.state.school_detail_service = detail_service
+    try:
+        with TestClient(api_main.app) as client:
+            selected = client.put(f"/api/sessions/{session_id}/exploration/selection", json={
+                "selection_version": version, "expected_revision": 0, "school_ids": [lille]
+            })
+            assert selected.status_code == 200
+            assert selected.json()["school_ids"] == [lille]
+            assert client.get(f"/api/sessions/{session_id}/exploration/selection").json()["revision"] == 1
+            batch = client.post(f"/api/sessions/{session_id}/exploration/research-batch", json={
+                "selection_version": version
+            })
+            assert batch.status_code == 202
+            assert batch.json()["max_concurrency"] == 2
+            assert len(batch.json()["jobs"]) == 1
+            message = client.post(f"/api/sessions/{session_id}/exploration/schools/{lille}/messages", json={
+                "question": "住宿有哪些選擇？"
+            })
+            assert message.status_code == 200
+            assert message.json()["messages"][1]["insufficient_evidence"] is True
+            history = client.get(f"/api/sessions/{session_id}/exploration/schools/{lille}/messages")
+            assert len(history.json()["messages"]) == 2
+            assert client.get(f"/api/sessions/{session_id}/exploration/schools/{lyon}/messages").status_code == 404
+    finally:
+        for name, value in previous.items():
+            if value is None and hasattr(api_main.app.state, name):
+                delattr(api_main.app.state, name)
+            elif value is not None:
+                setattr(api_main.app.state, name, value)
+
+
 def test_unselected_school_detail_returns_not_found(tmp_path):
     store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
     school_store = SchoolStore(store.db_path)
@@ -144,6 +456,87 @@ def test_unselected_school_detail_returns_not_found(tmp_path):
         service.get_detail(session_id, school_identity_key(candidates[0]) + "-other")
 
     assert error.value.status_code == 404
+
+
+def test_detail_exposes_missing_home_rules_reason_separately_from_host_status(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    store.save_document_review(
+        session_id, candidates[0].document_id,
+        [candidate.model_dump(mode="json") for candidate in candidates], [], [],
+    )
+
+    detail = SchoolDetailService(store, school_store).get_detail(
+        session_id, school_identity_key(candidates[0])
+    )
+
+    assert "home_rules_missing" in detail["programs"][0]["home_issues"]
+    assert detail["host_status"]["status"] == "not_checked"
+
+
+def test_detail_exposes_verified_city_and_current_city_monthly_range(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_key = make_school_identity("France", candidates[0].name).identity_key
+    city_key = city_identity_key("France", "Lille")
+    school_source = SchoolSource(
+        source_id="school-location", source_type="general_web", school_id=school_key,
+        school_name=candidates[0].name, country="France", url="https://school.example.fr/about",
+        title="Campus", content_hash="a" * 64, document_year="2026",
+    )
+    location = SchoolFact(
+        id="location", school_id=school_key, field="campus_city", value="Lille",
+        excerpt="University of Lille has a campus in Lille.", source_id=school_source.source_id,
+        source_type="general_web", source_title="Campus", source_url=school_source.url,
+        content_hash="a" * 64, document_year="2026",
+    )
+    city_source = SchoolSource(
+        source_id="lille-budget", source_type="city_web", school_id=city_key,
+        school_name="Lille", city_name="Lille", country="France",
+        url="https://students.example.fr/lille", title="Lille student budget",
+        content_hash="b" * 64, document_year="2026",
+    )
+    city_cost = SchoolFact(
+        id="city-cost", school_id=city_key, field="living_cost",
+        value="TWD 25,000–30,000 per month",
+        excerpt="Total student living expenses are TWD 25,000–30,000 per month in Lille.",
+        source_id=city_source.source_id, source_type="city_web", source_title=city_source.title,
+        source_url=city_source.url, content_hash="b" * 64, document_year="2026",
+    )
+    school_store.save_school_information(school_source, [location])
+    school_store.save_school_information(city_source, [city_cost])
+
+    detail = SchoolDetailService(store, school_store).get_detail(session_id, school_identity_key(candidates[0]))
+
+    assert detail["city"] == "Lille"
+    assert detail["living_cost"][0]["monthly_range"]["lower_twd"] == "25000.00"
+    assert detail["living_cost"][0]["monthly_range"]["upper_twd"] == "30000.00"
+    assert detail["living_cost"][0]["source_type"] == "city_web"
+
+
+def test_detail_cost_summary_excludes_undated_total_from_comparison(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["Budget School"])
+    school_key = school_identity_key(candidates[0])
+    fact_key = make_school_identity("France", "Budget School").identity_key
+    excerpt = "Monthly student budget including housing. Housing SEK 6,000; Total: SEK 12,150."
+    source = SchoolSource(
+        source_id="budget", source_type="general_web", school_id=fact_key,
+        school_name="Budget School", country="France", url="https://school.example.edu/budget",
+        title="Student budget", content_hash="a" * 64,
+    )
+    school_store.save_school_information(source, [SchoolFact(
+        id="undated-budget", school_id=fact_key, field="living_cost", value=excerpt,
+        excerpt=excerpt, source_id="budget", source_type="general_web",
+        source_title="Student budget", source_url=source.url, content_hash="a" * 64,
+        status="stale",
+    )])
+    detail = SchoolDetailService(store, school_store).get_detail(session_id, school_key)
+    assert detail["school_cost"]["monthly_budget"]["status"] == "reference"
+    assert "年份" in detail["school_cost"]["comparison_reason"]
 
 
 def test_similar_school_name_details_are_isolated_to_exact_selected_identity(tmp_path):
@@ -273,7 +666,7 @@ def test_verified_host_mismatch_is_a_separate_warning_and_keeps_original_rank(tm
 
     assert detail["host_status"]["status"] == "restriction_mismatch"
     assert detail["host_status"]["sources"]
-    assert after["all"][0]["rank"] == before["all"][0]["rank"] == 1
+    assert after["all"][0]["rank"] == before["all"][0]["rank"] is None
     assert after["all"][0]["host_status"]["status"] == "restriction_mismatch"
     assert detail["host_status"]["label"] != "可申請"
 
@@ -338,10 +731,63 @@ def test_detail_research_is_idempotent_and_exposes_partial_progress(tmp_path):
     assert researcher.calls == 1
 
 
+def test_comparison_uses_only_started_shortlist_and_tracks_evidence_version(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon", "University of Nice"])
+    keys = [school_identity_key(item) for item in candidates]
+    school_store.save_detail_selection(session_id, "selection-v1", 0, keys)
+    for key in keys[:2]:
+        school_store.create_detail_research_job(session_id, key, "version-v1", {"status": "queued"})
+    save_fact(school_store, "France", candidates[0].name, "Student clubs are available.")
+    service = SchoolDetailService(store, school_store, researcher=EmptyResearcher())
+    before = service.get_comparison(session_id)
+    assert before["selection_version"] == "selection-v1"
+    assert [row["school_id"] for row in before["schools"]] == keys[:2]
+    assert before["schools"][0]["topics"]["courses"]["status"] == "missing"
+    assert before["schools"][0]["topics"]["programs"]["source_ids"]
+    assert before["schools"][0]["home_status"] in {"pass", "unknown"}
+    original_version = before["schools"][0]["data_version"]
+    source = SchoolSource(source_id="new-course", source_type="general_web",
+        school_id=make_school_identity("France", candidates[0].name).identity_key,
+        school_name=candidates[0].name, country="France", title="Course guide",
+        url="https://lille.example.edu/courses", content_hash="d" * 64,
+        observed_at=date(2026, 11, 17), document_year="2026")
+    school_store.save_school_information(source, [SchoolFact(
+        id="course-fact", school_id=source.school_id, field="courses", value="English courses",
+        excerpt="English courses", source_id=source.source_id, source_type="general_web",
+        source_title=source.title, source_url=source.url, content_hash="d" * 64,
+        observed_at=date(2026, 11, 17), document_year="2026")])
+    after = service.get_comparison(session_id)
+    assert after["schools"][0]["topics"]["courses"]["status"] == "available"
+    assert after["schools"][0]["topics"]["courses"]["source_ids"] == ["new-course"]
+    assert after["schools"][0]["topics"]["courses"]["summary"] == "已找到可核對的課程資料；中文摘要待補。"
+    assert after["schools"][0]["data_version"] != original_version
+    assert after["schools"][1]["data_version"] == before["schools"][1]["data_version"]
+
+
+def test_detail_research_version_changes_with_search_or_summary_pipeline(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    service = SchoolDetailService(store, school_store)
+    school_id = school_identity_key(candidates[0])
+    original = service._version_key(session_id, school_id, candidates)
+
+    monkeypatch.setattr("exangent.services.school_detail.RESEARCH_PIPELINE_VERSION", 999)
+    assert service._version_key(session_id, school_id, candidates) != original
+    monkeypatch.setattr("exangent.services.school_detail.RESEARCH_PIPELINE_VERSION", 6)
+    monkeypatch.setattr("exangent.services.school_detail.DETAIL_SUMMARY_VERSION", 999)
+    assert service._version_key(session_id, school_id, candidates) != original
+
+
 def test_school_detail_api_enforces_selected_school_scope(tmp_path):
     store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
     school_store = SchoolStore(store.db_path)
     session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    school_store.create_detail_research_job(session_id, school_id, "version-v1", {"status": "queued"})
     sentinel = object()
     previous_store = getattr(api_main.app.state, "store", sentinel)
     previous_school_store = getattr(api_main.app.state, "school_store", sentinel)
@@ -367,10 +813,13 @@ def test_school_detail_api_enforces_selected_school_scope(tmp_path):
                 f"/api/sessions/{session_id}/exploration/schools/{school_identity_key(candidates[0])}/questions",
                 json={"question": "住宿有哪些選擇？"},
             )
+            comparison = client.get(f"/api/sessions/{session_id}/exploration/comparison")
         assert valid.status_code == 200
         assert invalid.status_code == 404
         assert research.status_code == 202
         assert question.status_code == 200
+        assert comparison.status_code == 200
+        assert comparison.json()["schools"][0]["school_id"] == school_id
         assert question.json()["insufficient_evidence"] is True
     finally:
         if previous_store is sentinel:

@@ -113,6 +113,7 @@ export interface AdvisorResponse {
   pending_prompts: unknown[]
   deferred_prompts: unknown[]
   draft: { facts: ProfileFacts; preference_draft: PreferenceDraft }
+  language_references?: LanguageReference[]
   history: AdvisorHistoryEntry[]
   unresolved: string[]
   turn_count: number
@@ -214,6 +215,12 @@ export interface DocumentUploadResponse {
   home_requirements: EligibilityRequirement[]
   rule_drafting_status: string
   review_revision: number
+  document_type?: 'home_rules' | 'school_catalog' | 'school_material' | 'other'
+  classification_reason?: string
+  table_roles?: Array<'school_catalog' | 'non_catalog' | 'uncertain'>
+  candidate_count?: number
+  home_notice_state?: 'missing' | 'uploaded_insufficient' | 'review_ready'
+  school_links?: Array<{ school_id: string; first_page: number; last_page: number }>
 }
 
 export interface CandidateReviewEntry {
@@ -412,7 +419,7 @@ export interface ExplorationSchoolFact {
   value: string
   excerpt: string
   source_id: string
-  source_type: 'school_material' | 'general_web'
+  source_type: 'school_material' | 'general_web' | 'city_web'
   source_title: string
   source_url: string | null
   source_page: number | null
@@ -430,11 +437,34 @@ export interface ExplorationHostStatus {
   sources: Array<{ title?: string; url?: string; observed_at?: string | null }>
 }
 
+export interface SchoolCostSummary {
+  monthly_budget: {
+    status: 'comparable' | 'reference'; lower: string; upper: string; currency: string
+    source_id: string; document_year: string | null; reason: string
+  } | null
+  partial_prices: Array<{ fact_id: string; amount: string; currency: string; item: string; period: string | null; source_id: string }>
+  city_index: {
+    city: string; country: string; metric: string; value: number; baseline: string; includes_rent: boolean
+    period: string; source_url: string; provider: string; observed_at: string; licence_status: string
+  } | null
+  comparison_reason: string
+}
+
 export interface RankedExplorationSchool {
   school_id: string
   school_key: string
   school_name: string
   country: string
+  city?: string | null
+  monthly_cost?: {
+    lower: string
+    upper: string
+    currency: string
+    source_scope: 'school' | 'city_reference'
+    citations: Array<{ title: string; url?: string | null; document_year?: string | null; observed_at?: string | null }>
+  } | null
+  cost_evidence?: { status: 'comparable' | 'partial' | 'missing'; reason: string; partial_facts: ExplorationSchoolFact[] }
+  school_cost?: SchoolCostSummary
   rank: number | null
   home_status: 'met' | 'unmet' | 'unknown'
   score: number | null
@@ -450,9 +480,18 @@ export interface RankedExplorationSchool {
   source_gaps: string[]
   source_warnings: string[]
   host_status: ExplorationHostStatus
+  summary_status?: 'pending' | 'summarizing' | 'ready' | 'insufficient' | 'failed'
+  summary?: {
+    status: 'ready' | 'insufficient' | 'failed'
+    fingerprint: string
+    sentences: Array<{ text: string; fact_ids: string[] }>
+    missing_fields: string[]
+  } | null
 }
 
 export interface ExplorationRankingResponse {
+  ranking_mode: 'preference_exploration' | 'home_screened'
+  selection?: SchoolSelectionResponse | null
   snapshot_id: string
   revision: number
   job_id: string
@@ -489,8 +528,16 @@ export interface ExplorationJobResponse {
   batch_history: unknown[]
   ranking_revision?: number
   lease_until?: string | null
-  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; research_status?: 'pending' | 'searching' | 'researched' | 'no_verified_facts' | 'research_failed' | 'skipped'; fact_count?: number }>
+  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; research_status?: 'pending' | 'searching' | 'researched' | 'no_verified_facts' | 'research_failed' | 'skipped'; summary_status?: 'pending' | 'summarizing' | 'ready' | 'insufficient' | 'failed'; fact_count?: number; public_source_count?: number; activity?: ExplorationActivity[]; current_activity?: ExplorationActivity | null }>
   gaps: Array<string | { school_id?: string; candidate_id?: string; detail: string }>
+  created_at: string
+  updated_at: string
+}
+
+export interface ExplorationActivity {
+  stage: 'material' | 'school_search' | 'source_review' | 'city' | 'city_budget' | 'summary' | 'result'
+  status: 'running' | 'complete' | 'skipped' | 'failed'
+  detail: string
   created_at: string
   updated_at: string
 }
@@ -508,6 +555,7 @@ export interface SchoolDetailProgram {
   language: string
   notes: string
   home_status: 'met' | 'unmet' | 'unknown'
+  home_issues?: string[]
   home_checks: RecommendationCheck[]
   supplemental_prompts: Array<{ question?: string; reason?: string }>
   administrative_todos: Array<{ requirement: EligibilityRequirement; status: 'pending'; citation: EvidenceCitation }>
@@ -528,6 +576,7 @@ export interface SchoolDetailCostEstimate {
 
 export interface SchoolDetailCostFact extends ExplorationSchoolFact {
   estimate: SchoolDetailCostEstimate | null
+  monthly_range?: { lower: string; upper: string; currency: string; lower_twd: string | null; upper_twd: string | null; source_scope: 'school' | 'city_reference' } | null
   unknown_reason: string | null
 }
 
@@ -536,10 +585,35 @@ export interface SchoolDetailResearchProgress {
   school_id?: string | null
   status: 'not_started' | 'queued' | 'running' | 'complete' | 'partial' | 'stale' | 'failed' | string
   phase?: string
+  topic_status?: string
   processed_schools: number
   total_schools: number
   gaps: Array<string | Record<string, unknown>>
   reused?: boolean
+  topic_outcomes?: Record<string, { field: string; status: string; accepted_source_ids: string[]; usable_fact_ids: string[]; gap_reason?: string | null; updated_at: string }>
+}
+
+export interface SchoolComparisonTopic {
+  status: 'available' | 'reference' | 'missing'
+  summary: string | null
+  reason: string | null
+  source_ids: string[]
+  document_year?: string | null
+  observed_at?: string | null
+  monthly_budget?: SchoolCostSummary['monthly_budget']
+  partial_prices?: SchoolCostSummary['partial_prices']
+  city_index?: SchoolCostSummary['city_index']
+}
+
+export interface SchoolComparisonResponse {
+  selection_version: string | null
+  schools: Array<{
+    school_id: string; school_name: string; country: string; city: string | null
+    data_version: string; home_status: string; host_status: string
+    source_index: Record<string, number>
+    topics: Record<string, SchoolComparisonTopic>
+    research_progress: SchoolDetailResearchProgress
+  }>
 }
 
 export interface SchoolDetailResponse {
@@ -547,16 +621,20 @@ export interface SchoolDetailResponse {
   school_name: string
   country: string
   region: string | null
+  city?: string | null
+  detail_summary?: { status: 'ready' | 'insufficient' | 'failed'; fingerprint: string; sections: Record<string, { text: string; fact_ids: string[] }>; missing_fields: string[] } | null
   programs: SchoolDetailProgram[]
   facts: ExplorationSchoolFact[]
   overview: ExplorationSchoolFact[]
   courses: ExplorationSchoolFact[]
   housing: ExplorationSchoolFact[]
   living_cost: SchoolDetailCostFact[]
+  school_cost?: SchoolCostSummary
   transport: ExplorationSchoolFact[]
   student_life: ExplorationSchoolFact[]
   other_facts: Record<string, ExplorationSchoolFact[]>
-  sources: Array<Record<string, unknown> & { title?: string; url?: string | null; page_number?: number | null; document_year?: string | null; observed_at?: string | null; source_type?: string }>
+  linked_materials?: Array<{ source_id: string; title: string; document_id: string; page_number: number; excerpt: string }>
+  sources: Array<Record<string, unknown> & { title?: string; url?: string | null; page_number?: number | null; document_year?: string | null; observed_at?: string | null; source_type?: string; excerpt?: string }>
   gaps: string[]
   warnings: string[]
   research_progress: SchoolDetailResearchProgress
@@ -577,12 +655,37 @@ export interface QuestionRequest {
 export interface QuestionCitation extends EvidenceCitation {
   label: number
   evidence_id: string
+  source_id?: string | null
 }
 
 export interface QuestionResponse {
   answer: string
   citations: QuestionCitation[]
   insufficient_evidence: boolean
+}
+
+export interface SchoolSelectionResponse {
+  selection_version: string | null
+  revision: number
+  school_ids: string[]
+  schools?: Array<{ school_id: string; school_name: string }>
+  researched_school_ids: string[]
+  remaining_slots: number
+}
+
+export interface SchoolConversationMessage {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  created_at: string
+  citations?: QuestionCitation[]
+  insufficient_evidence?: boolean
+}
+
+export interface SchoolConversationResponse {
+  school_id: string
+  data_version: string
+  messages: SchoolConversationMessage[]
 }
 
 export const MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024
@@ -746,6 +849,27 @@ export function listDocuments(sessionId: string) {
   )
 }
 
+export function classifyDocument(sessionId: string, documentId: string, documentType: NonNullable<DocumentUploadResponse['document_type']>, expectedReviewRevision: number) {
+  return jsonRequest<DocumentUploadResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/classification`,
+    'PUT', { document_type: documentType, expected_review_revision: expectedReviewRevision },
+  )
+}
+
+export function reprocessDocument(sessionId: string, documentId: string, expectedReviewRevision: number) {
+  return jsonRequest<{ review_revision: number; candidate_count: number; preserved_selection_count: number; pending_review_count: number }>(
+    `sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/reprocess`,
+    'POST', { expected_review_revision: expectedReviewRevision },
+  )
+}
+
+export function linkSchoolMaterial(sessionId: string, documentId: string, schoolId: string, lastPage: number, expectedReviewRevision: number) {
+  return jsonRequest<{ review_revision: number }>(
+    `sessions/${encodeURIComponent(sessionId)}/documents/${encodeURIComponent(documentId)}/school-links`,
+    'PUT', { expected_review_revision: expectedReviewRevision, links: [{ school_id: schoolId, first_page: 1, last_page: lastPage }] },
+  )
+}
+
 /** Save the edited row set; only entries with confirmed=true become reviewed. */
 export function reviewDocument(
   sessionId: string,
@@ -825,6 +949,45 @@ export function updateExplorationWeights(sessionId: string, request: Exploration
 export function getSchoolDetail(sessionId: string, schoolId: string) {
   return requestJson<SchoolDetailResponse>(
     `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}`,
+  )
+}
+
+export function getSchoolComparison(sessionId: string) {
+  return requestJson<SchoolComparisonResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/comparison`,
+  )
+}
+
+export function getSchoolSelection(sessionId: string) {
+  return requestJson<SchoolSelectionResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/selection`,
+  )
+}
+
+export function saveSchoolSelection(sessionId: string, selectionVersion: string, expectedRevision: number, schoolIds: string[]) {
+  return jsonRequest<SchoolSelectionResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/selection`, 'PUT',
+    { selection_version: selectionVersion, expected_revision: expectedRevision, school_ids: schoolIds },
+  )
+}
+
+export function startSchoolResearchBatch(sessionId: string, selectionVersion: string) {
+  return jsonRequest<{ selection: SchoolSelectionResponse; jobs: SchoolDetailResearchStartResponse[]; max_concurrency: number }>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/research-batch`, 'POST',
+    { selection_version: selectionVersion },
+  )
+}
+
+export function getSchoolConversation(sessionId: string, schoolId: string) {
+  return requestJson<SchoolConversationResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}/messages`,
+  )
+}
+
+export function sendSchoolConversationMessage(sessionId: string, schoolId: string, question: string) {
+  return jsonRequest<SchoolConversationResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}/messages`,
+    'POST', { question },
   )
 }
 

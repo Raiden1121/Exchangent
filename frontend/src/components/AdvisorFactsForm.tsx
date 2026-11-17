@@ -357,7 +357,7 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
         <label>國籍或護照身份（選填）<input value={values.nationality} onChange={(event) => update('nationality', event.target.value)} /></label>
       </div>
       <div className="advisor-facts-list">
-        <h3>語言檢定（選填）</h3>
+        <h3>語言檢定（必填）</h3>
         {values.language_tests.map((row, index) => {
           const sectionNames = SECTION_NAMES[row.choice] ?? []
           const sectionValues = sections(row.sections) ?? {}
@@ -395,7 +395,7 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
           </details>
           {preview && <div className="language-reference" role="status">
             {preview.status === 'mapped' ? <span>CEFR 參考級別：{preview.level}{preview.estimated ? '（估計）' : ''}</span> : <span>{preview.reason}</span>}
-            {Object.keys(preview.section_levels).length > 0 && <span>各科參考：{Object.entries(preview.section_levels).map(([name, level]) => `${name} ${level}`).join('、')}</span>}
+            {Object.keys(preview.section_levels ?? {}).length > 0 && <span>各科參考：{Object.entries(preview.section_levels ?? {}).map(([name, level]) => `${name} ${level}`).join('、')}</span>}
             {preview.source_version && <small>來源：{preview.source_version}</small>}
             {preview.source_url && <a href={preview.source_url} target="_blank" rel="noreferrer">查看對照來源</a>}
           </div>}

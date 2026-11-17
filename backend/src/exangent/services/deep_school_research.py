@@ -1,0 +1,195 @@
+"""Topic-by-topic Step 5 research, separate from the Step 4 introduction pass."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable
+from datetime import date
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field
+
+from exangent.adapters.azure.foundry_web import (
+    FoundryWebSearcher,
+    FoundryWebSearchUnavailable,
+)
+from exangent.adapters.official_pdf_reader import OfficialPdfReader
+from exangent.adapters.page_reader import PageReadError
+from exangent.adapters.school_store import SchoolStore
+from exangent.domain.exploration_ranking import SchoolRankingFacts
+from exangent.domain.models import Candidate
+from exangent.domain.school_information import SchoolSource, year_end
+from exangent.domain.source_trust import host_page_relevant, is_usable_host_url
+from exangent.services.exploration import SelectedSchoolResearcher
+from exangent.services.school_information import SchoolInformationService
+
+DETAIL_RESEARCH_VERSION = 2
+TOPIC_QUERIES = (
+    ("courses", "incoming exchange course catalogue ECTS language"),
+    ("programs", "international exchange application requirements semester"),
+    ("housing", "international student dormitory accommodation rent"),
+    ("living_cost", "student monthly living budget rent food transport"),
+    ("transport", "campus public transport student travel"),
+    ("support_services", "international student support orientation visa"),
+)
+TOPIC_PAGE_HINTS = {
+    "courses": r"(?i)\b(?:courses?|modules?|ects|curriculum)\b|課程|學分",
+    "programs": r"(?i)\b(?:exchange|erasmus|mobility|application)\b|交換|申請",
+    "housing": r"(?i)\b(?:housing|dorm|accommodation|rent)\b|住宿|宿舍|房租",
+    "living_cost": r"(?i)\b(?:budget|living cost|expenses|rent)\b|生活費|預算|房租",
+    "transport": r"(?i)\b(?:transport|transit|bus|train)\b|交通|公車|火車",
+    "support_services": r"(?i)\b(?:support|orientation|visa|counselling)\b|支援|輔導|簽證",
+}
+
+
+class TopicResearchOutcome(BaseModel):
+    field: str
+    status: str
+    accepted_source_ids: list[str] = Field(default_factory=list)
+    usable_fact_ids: list[str] = Field(default_factory=list)
+    gap_reason: str | None = None
+    updated_at: date
+
+
+class DeepSchoolResearcher:
+    def __init__(self, school_store: SchoolStore, *, introduction=None,
+                 information_service: SchoolInformationService | None = None,
+                 web_searcher=None, pdf_reader=None, today: date | None = None):
+        self.school_store = school_store
+        self.information_service = information_service or SchoolInformationService(school_store)
+        self.introduction = introduction or SelectedSchoolResearcher(
+            school_store, information_service=self.information_service
+        )
+        self.web_searcher = web_searcher or FoundryWebSearcher()
+        self.pdf_reader = pdf_reader or OfficialPdfReader()
+        self.today = today or date.today()
+
+    def __call__(self, candidate: Candidate, school_id: str,
+                 progress: Callable[[str, str, dict | None], None] | None = None) -> SchoolRankingFacts:
+        intro = self.introduction(candidate, school_id)
+        aliases = SelectedSchoolResearcher._candidate_aliases(candidate)
+        search_name = aliases[1] if len(aliases) > 1 else candidate.name
+        gaps = list(intro.gaps)
+        verified_hosts = {
+            (urlsplit(source.url).hostname or "").casefold()
+            for source in self.information_service.get_intro_facts(school_id).sources
+            if source.source_type == "general_web" and source.url
+        }
+
+        def emit(outcome: TopicResearchOutcome) -> None:
+            if progress:
+                progress(outcome.field, outcome.status, outcome.model_dump(mode="json"))
+
+        for field, search_terms in TOPIC_QUERIES:
+            if progress:
+                progress(field, "running", None)
+            attempt_key = f"detail:{DETAIL_RESEARCH_VERSION}:{school_id}:{field}"
+            if self.school_store.last_public_search_attempt(attempt_key, pipeline_version=DETAIL_RESEARCH_VERSION) == self.today:
+                existing = self.information_service.get_intro_facts(school_id)
+                usable = [fact for fact in existing.facts if fact.field == field and fact.status == "usable"]
+                emit(TopicResearchOutcome(field=field, status="reused" if usable else "missing",
+                     accepted_source_ids=sorted({fact.source_id for fact in usable}),
+                     usable_fact_ids=[fact.id for fact in usable],
+                     gap_reason=None if usable else "已查找過，仍缺少可核對的本主題資料。", updated_at=self.today))
+                continue
+            query = f'"{search_name}" {candidate.country} official university {search_terms}'
+            try:
+                results = self.web_searcher.search(query)
+            except FoundryWebSearchUnavailable:
+                gaps.append(f"{field}：公開搜尋暫時無法使用。")
+                emit(TopicResearchOutcome(field=field, status="failed",
+                    gap_reason="公開搜尋暫時無法使用。", updated_at=self.today))
+                continue
+            accepted_ids: set[str] = set()
+            usable_ids: set[str] = set()
+            source_errors: list[str] = []
+            for result in (results or [])[:5]:
+                url = str(result.get("url") or "").strip()
+                if not is_usable_host_url(url):
+                    continue
+                is_pdf = urlsplit(url).path.casefold().endswith(".pdf")
+                host = (urlsplit(url).hostname or "").casefold()
+                if is_pdf and host not in verified_hosts and not host_page_relevant(url, candidate.name, candidate.country):
+                    continue
+                source = SchoolSource(
+                    source_id=f"school-web:{hashlib.sha256(url.encode()).hexdigest()[:24]}",
+                    source_type="general_web", school_id=school_id,
+                    school_name=candidate.name, country=candidate.country, aliases=aliases,
+                    url=url, title=str(result.get("title") or field)[:300],
+                    observed_at=self.today,
+                    document_year=str(year_end(str(result.get("title") or "")))
+                    if year_end(str(result.get("title") or "")) else None,
+                )
+                try:
+                    if is_pdf:
+                        pdf = self.pdf_reader.read(url, allowed_hosts={host})
+                        if not SchoolInformationService._mentions_school(source,
+                                f"{source.title} {' '.join(page.text for page in pdf.pages)}"):
+                            raise PageReadError("school_mismatch", "PDF does not identify the selected school.")
+                        candidate_pages = [page for page in pdf.pages if re.search(
+                            TOPIC_PAGE_HINTS[field], page.text)]
+                        for page in candidate_pages[:12]:
+                            page_source = source.model_copy(update={
+                                "source_id": f"{source.source_id}:p{page.page_number}",
+                                "page_number": page.page_number,
+                                "url": pdf.final_url,
+                                "content_hash": pdf.content_hash,
+                            })
+                            new_facts = self.information_service.extract_school_facts(
+                                school_id, page_source, expected_field=field,
+                                verified_text=page.text)
+                            usable = [fact for fact in new_facts if fact.status == "usable"]
+                            if new_facts:
+                                accepted_ids.add(page_source.source_id)
+                            if usable:
+                                usable_ids.update(fact.id for fact in usable)
+                    else:
+                        new_facts = self.information_service.extract_school_facts(
+                            school_id, source, expected_field=field)
+                        usable = [fact for fact in new_facts if fact.status == "usable"]
+                        if new_facts:
+                            accepted_ids.add(source.source_id)
+                        if usable:
+                            usable_ids.update(fact.id for fact in usable)
+                except PageReadError as exc:
+                    source_errors.append({
+                        "ocr_unavailable": "官方 PDF 為掃描檔，文字辨識服務目前無法使用。",
+                        "scanned_pdf": "官方 PDF 沒有可核對的逐頁文字。",
+                        "page_limit": "官方 PDF 超過頁數上限。",
+                        "invalid_pdf": "官方 PDF 無法安全讀取。",
+                        "domain_mismatch": "官方 PDF 轉址後不在已核對的學校網域。",
+                    }.get(exc.code, "官方來源目前無法讀取。"))
+                    continue
+                except (OSError, ValueError):
+                    source_errors.append("官方來源目前無法讀取。")
+                    continue
+                if len(accepted_ids) >= 2:
+                    break
+            if not source_errors and not self.school_store.has_retryable_school_information_gap(school_id):
+                self.school_store.record_public_search_attempt(
+                    attempt_key, self.today, pipeline_version=DETAIL_RESEARCH_VERSION
+                )
+            latest = self.information_service.get_intro_facts(school_id)
+            all_usable = [fact for fact in latest.facts if fact.field == field and fact.status == "usable"]
+            stale = [fact for fact in latest.facts if fact.field == field and fact.status == "stale"]
+            status = "usable" if all_usable else "partial" if stale else "failed" if source_errors else "missing"
+            gap_reason = None if all_usable else "只找到過期資料。" if stale else source_errors[0] if source_errors else "尚無可核對的本主題資料。"
+            if source_errors:
+                gaps.append(f"{field}：{source_errors[0]}")
+            emit(TopicResearchOutcome(field=field, status=status,
+                accepted_source_ids=sorted(accepted_ids or {fact.source_id for fact in all_usable}),
+                usable_fact_ids=sorted(usable_ids or {fact.id for fact in all_usable}),
+                gap_reason=gap_reason,
+                updated_at=self.today))
+        current = self.information_service.get_intro_facts(school_id)
+        fields = {fact.field for fact in current.facts if fact.status == "usable"}
+        for field, _query in TOPIC_QUERIES:
+            if field not in fields:
+                gaps.append(f"{field}：尚無可核對資料。")
+        return SchoolRankingFacts(
+            facts=[*current.facts, *[fact for fact in intro.facts if fact.source_type == "city_web"]],
+            sources=[*current.sources, *[source for source in intro.sources if source.source_type == "city_web"]],
+            exchange_rates=intro.exchange_rates, city=intro.city,
+            gaps=list(dict.fromkeys(gaps)), warnings=list(dict.fromkeys([*intro.warnings, *current.warnings])),
+        )

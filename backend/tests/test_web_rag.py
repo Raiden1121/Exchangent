@@ -21,6 +21,29 @@ from exangent.domain.models import (
 )
 
 
+def test_private_notice_sections_are_retrieved_only_within_their_session(tmp_path):
+    from exangent.services.home_document_rules import PageSection
+    from exangent.services.retrieval import RetrievalService
+
+    class FakeEmbeddings:
+        model_version = "test-v1"
+
+        def embed(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    store = Store(tmp_path / "sections.sqlite", tmp_path / "uploads")
+    first, second = store.create_session(), store.create_session()
+    document = store.add_document(first, "notice.pdf", b"private notice", page_count=1)
+    store.set_document_analysis(first, document["id"], "review_required", [], document_type="home_rules")
+    retrieval = RetrievalService(store, FakeEmbeddings())
+    retrieval.index_private_document_sections(
+        first, document["id"], "home_rules", None,
+        [PageSection(page=1, heading="申請資格", exact_text="僅限本校學生申請")],
+    )
+    assert retrieval.retrieve_private_document_sections(first, "申請資格", "home_rules")[0]["page"] == 1
+    assert retrieval.retrieve_private_document_sections(second, "申請資格", "home_rules") == []
+
+
 @pytest.fixture
 def research_client(tmp_path, monkeypatch):
     store = Store(tmp_path / "research.sqlite", tmp_path / "uploads")

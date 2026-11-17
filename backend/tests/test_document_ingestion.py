@@ -184,6 +184,46 @@ def _normalize(analysis, document_id="doc-1", filename="partners.pdf"):
     return normalizer(analysis, document_id, filename)
 
 
+def test_document_classification_routes_only_school_tables_to_candidates():
+    from exangent.domain.document_classification import classify_document
+
+    analysis = {
+        "content": "交換甄選資格與合作學校名額",
+        "tables": [
+            _table(["項目", "日期"], [{"values": ["申請截止", "10 月 22 日"]}], page=2),
+            _table(
+                ["國家 Country", "學校(中文) Partner University (Chinese)", "名額 Quota"],
+                [{"values": ["波蘭 Poland", "哥白尼大學", "2"]}],
+                page=3,
+            ),
+        ],
+    }
+    classification = classify_document(analysis, "exchange.pdf")
+    assert classification.document_type == "school_catalog"
+    assert classification.table_roles == ["non_catalog", "school_catalog"]
+    candidates = document_ingestion.normalize_candidates(
+        analysis, "doc-1", "exchange.pdf", allowed_table_indexes={1}
+    )
+    assert [(candidate.name, candidate.source_page) for candidate in candidates] == [
+        ("哥白尼大學", 3)
+    ]
+
+
+def test_notice_schedule_tables_never_become_blank_school_candidates():
+    from exangent.domain.document_classification import classify_document
+
+    analysis = {
+        "content": "交換學生甄選簡章 申請資格 線上申請",
+        "tables": [_table(["項目", "辦理時間"], [{"values": ["上傳資料", "10 月 22 日"]}], page=6)],
+    }
+    classification = classify_document(analysis, "116exchangenotice.pdf")
+    assert classification.document_type == "home_rules"
+    assert classification.table_roles == ["non_catalog"]
+    assert document_ingestion.normalize_candidates(
+        analysis, "doc-1", "116exchangenotice.pdf", allowed_table_indexes=set()
+    ) == []
+
+
 def test_normalize_ncu_partner_table_preserves_source_and_columns():
     analysis = {
         "content": "NCU partner list",
@@ -324,7 +364,7 @@ def test_language_subscores_stay_with_their_own_school_row():
     assert candidates[1].notes_text == ""
 
 
-def test_unmapped_or_missing_school_row_retains_raw_cells_as_review_issue():
+def test_unmapped_or_missing_school_row_is_not_a_selectable_candidate():
     analysis = {
         "tables": [
             _table(
@@ -334,15 +374,7 @@ def test_unmapped_or_missing_school_row_retains_raw_cells_as_review_issue():
         ]
     }
 
-    candidate = _normalize(analysis)[0]
-
-    assert candidate.name == ""
-    assert candidate.raw_cells == {
-        "Country": "France",
-        "Quota": "2",
-        "Language": "B2 English",
-    }
-    assert any("school" in issue.lower() for issue in candidate.review_issues)
+    assert _normalize(analysis) == []
 
 
 def test_source_pdf_link_is_attached_only_to_the_overlapping_school_cell():

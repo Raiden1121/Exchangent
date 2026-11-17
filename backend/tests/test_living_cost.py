@@ -17,6 +17,81 @@ from exangent.domain.living_cost import (
     LivingCost,
     estimate_twd,
 )
+from exangent.domain.student_budget import parse_monthly_total
+
+
+def test_monthly_total_parser_selects_explicit_total_from_budget_table():
+    table = """Feasible monthly budget for exchange students:\nHousing: SEK 6,000–10,000\nFood: SEK 3,000\nInsurance: SEK 500\nLocal transportation: SEK 650\nHobbies: SEK 2,000\nTotal: SEK 12,150–16,150"""
+    result = parse_monthly_total(table, table)
+    assert result is not None
+    assert (result.lower, result.upper, result.currency) == (Decimal(12150), Decimal(16150), "SEK")
+
+
+def test_monthly_total_parser_reads_inline_html_budget_table_total():
+    flattened = ("The following is a feasible monthly budget for exchange students: "
+                 "Housing: SEK 6,000–10,000 Food: SEK 3,000 Insurance: SEK 500 "
+                 "Transport: SEK 650 Total: SEK 12,150–16,150 per month.")
+    result = parse_monthly_total(flattened, flattened)
+    assert result is not None
+    assert (result.lower, result.upper, result.currency) == (Decimal(12150), Decimal(16150), "SEK")
+
+
+def test_cost_summary_keeps_undated_total_as_reference_and_ignores_prose():
+    from exangent.domain.school_cost import summarize_school_costs
+    from exangent.domain.school_information import SchoolFact
+
+    table = "Monthly student budget including housing. Housing SEK 6,000; Food SEK 3,000; Total: SEK 12,150."
+    facts = [SchoolFact(
+        id="total", school_id="sse", field="living_cost", value=table, excerpt=table,
+        source_id="official", source_type="general_web", source_title="Living costs",
+        source_url="https://school.example.edu/costs", content_hash="a" * 64,
+        document_year=None, status="stale",
+    ), SchoolFact(
+        id="prose", school_id="sse", field="living_cost",
+        value="Insurance and gym membership may also be needed.",
+        excerpt="Insurance and gym membership may also be needed.",
+        source_id="official", source_type="general_web", source_title="Living costs",
+        source_url="https://school.example.edu/costs", content_hash="a" * 64,
+        document_year=None, status="stale",
+    )]
+    summary = summarize_school_costs(facts, rates(), date(2026, 11, 17))
+    assert summary.monthly_budget is not None
+    assert summary.monthly_budget.status == "reference"
+    assert "年份" in summary.comparison_reason
+    assert all(price.fact_id != "prose" for price in summary.partial_prices)
+
+
+def test_monthly_total_parser_does_not_treat_rent_in_another_sentence_as_total():
+    assert parse_monthly_total(
+        "EUR 850 per month",
+        "Total student living costs vary. Dormitory rent is EUR 850 per month.",
+    ) is None
+
+
+def test_monthly_total_parser_rejects_mixed_currency_table_and_missing_period():
+    mixed = "Student monthly budget including housing. Housing: EUR 700; Food: USD 300; Total: EUR 1000"
+    assert parse_monthly_total(mixed, mixed) is None
+    undated_period = "Housing included. Total: EUR 1000"
+    assert parse_monthly_total(undated_period, undated_period) is None
+
+
+def test_conflicting_total_sources_do_not_produce_comparable_monthly_budget():
+    from exangent.domain.school_cost import summarize_school_costs
+    from exangent.domain.school_information import SchoolFact
+
+    def total(amount: int, identifier: str) -> SchoolFact:
+        text = f"Monthly student budget including housing:\nTotal: EUR {amount} per month."
+        return SchoolFact(
+            id=identifier, school_id="school", field="living_cost", value=text, excerpt=text,
+            source_id=identifier, source_type="general_web", source_title="Living costs",
+            source_url=f"https://school.example.edu/{identifier}", content_hash="a" * 64,
+            document_year="2026", status="usable",
+        )
+
+    summary = summarize_school_costs([total(1000, "first"), total(1500, "second")],
+                                     rates(), date(2026, 11, 17))
+    assert summary.monthly_budget is None
+    assert "矛盾" in summary.comparison_reason
 
 
 def bank_time(day: date, hour: int = 16) -> datetime:

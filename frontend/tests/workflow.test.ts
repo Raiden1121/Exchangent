@@ -35,6 +35,8 @@ describe('guided workflow', () => {
       advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, confirmed_revision: 1, summary_revision: 1, phase: 'review', research_status: 'not_started' },
     }
     expect(deriveWorkflow(confirmed).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'current', 'locked'])
+    expect(deriveWorkflow(confirmed)[3].reason).toMatch(/勾選最多五所學校.*Step 5/)
+    expect(deriveWorkflow(confirmed)[3].reason).not.toMatch(/Step 3/)
     expect(deriveWorkflow({ ...confirmed, advisor: { ...confirmed.advisor, confirmed_revision: null } })[2].state).toBe('current')
     expect(deriveWorkflow({ ...confirmed, advisor: { ...confirmed.advisor, pending_confirmation: true } })[2].state).toBe('current')
     expect(deriveWorkflow({ ...confirmed, advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, phase: 'review', research_status: 'not_started' } })[2].state).toBe('current')

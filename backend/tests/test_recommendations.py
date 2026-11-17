@@ -507,7 +507,7 @@ def test_store_builds_a_versioned_evidence_snapshot_and_records_empty_home_cover
     assert context["candidate"]["id"] == "school-1"
     assert context["home_rules"] == []
     assert context["evidence_state"]["candidate_reviewed"] is True
-    assert context["evidence_state"]["home_sources"][0]["rules_reviewed"] is True
+    assert context["evidence_state"]["home_sources"] == []
     assert context["evidence_state"]["host_sources"][0]["page_id"] == page["id"]
     assert context["evidence_state"]["host_sources"][0]["content_hash"] == page["content_hash"]
     assert context["evidence_state"]["host_sources"][0]["freshness"] == "fresh"
@@ -755,7 +755,8 @@ def test_unreviewed_home_document_keeps_session_home_coverage_incomplete(tmp_pat
         context["evidence_state"],
     )
 
-    assert len(context["evidence_state"]["home_sources"]) == 2
+    assert len(context["evidence_state"]["home_sources"]) == 1
+    assert context["evidence_state"]["home_sources"][0]["filename"] == "home-rules.pdf"
     assert result.status == "unknown"
     assert result.coverage.home_covered is False
 

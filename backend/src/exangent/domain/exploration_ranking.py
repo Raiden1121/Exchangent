@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from exangent.domain import geography
+from exangent.domain.city_cost_index import CityCostIndex
 from exangent.domain.living_cost import (
     CostEstimate,
     ExchangeRateSnapshot,
@@ -30,12 +31,15 @@ from exangent.domain.ranking import (
     normalize_preference_value,
     parse_budget_preference,
 )
+from exangent.domain.school_cost import SchoolCostSummary, summarize_school_costs
 from exangent.domain.school_identity import country_code_for_label, make_school_identity
 from exangent.domain.school_information import (
     SchoolFact,
     SchoolIntroFacts,
     SchoolSource,
+    year_end,
 )
+from exangent.domain.student_budget import parse_monthly_total
 
 PreferenceMatchStatus = Literal["matched", "not_matched", "unknown"]
 HomeStatus = Literal["met", "unmet", "unknown"]
@@ -72,7 +76,7 @@ class RankingCitation(BaseModel):
 
     source_id: str
     source_type: Literal[
-        "home_pdf", "school_material", "general_web", "ecb", "bank_of_taiwan", "geo_reference", "unknown"
+        "home_pdf", "school_material", "general_web", "city_web", "ecb", "bank_of_taiwan", "geo_reference", "unknown"
     ]
     title: str
     excerpt: str
@@ -111,6 +115,8 @@ class SchoolRankingFacts(BaseModel):
     as_of: date = Field(default_factory=date.today)
     gaps: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    city: str | None = None
+    city_index: CityCostIndex | None = None
 
 
 class PreferenceMatch(BaseModel):
@@ -124,12 +130,45 @@ class PreferenceMatch(BaseModel):
     citations: list[RankingCitation] = Field(default_factory=list)
 
 
+class MonthlyCostCard(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lower: str
+    upper: str
+    currency: str
+    source_scope: Literal["school", "city_reference"]
+    citations: list[RankingCitation] = Field(default_factory=list)
+
+
+class CostEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["comparable", "partial", "missing"]
+    reason: str
+    partial_facts: list[SchoolFact] = Field(default_factory=list)
+
+
+def describe_cost_evidence(facts: list[SchoolFact], summary: SchoolCostSummary) -> CostEvidence:
+    budget = summary.monthly_budget
+    if budget and budget.status == "comparable":
+        return CostEvidence(status="comparable", reason=summary.comparison_reason)
+    ids = {price.fact_id for price in summary.partial_prices}
+    partial = [fact for fact in facts if fact.id in ids]
+    return CostEvidence(
+        status="partial" if budget or partial else "missing",
+        reason=summary.comparison_reason,
+        partial_facts=partial,
+    )
+
+
 class ExplorationProgram(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     candidate: Candidate
     home_result: HomeScreeningResult
     school_key: str
+    city: str | None = None
+    city_index: CityCostIndex | None = None
     preference_matches: list[PreferenceMatch] = Field(default_factory=list)
     school_facts: list[SchoolFact] = Field(default_factory=list)
     source_gaps: list[str] = Field(default_factory=list)
@@ -144,6 +183,7 @@ class ExplorationSnapshot(BaseModel):
     source_versions: dict[str, str] = Field(default_factory=dict)
     preferences: list[ExplorationPreference] = Field(default_factory=list)
     programs: list[ExplorationProgram] = Field(default_factory=list)
+    ranking_mode: Literal["preference_exploration", "home_screened"] = "home_screened"
 
 
 class RankedProgram(BaseModel):
@@ -167,6 +207,10 @@ class RankedSchool(BaseModel):
     school_key: str
     school_name: str
     country: str
+    city: str | None = None
+    monthly_cost: MonthlyCostCard | None = None
+    school_cost: SchoolCostSummary = Field(default_factory=lambda: SchoolCostSummary(comparison_reason="尚未找到可核對的生活費數字。"))
+    cost_evidence: CostEvidence = Field(default_factory=lambda: CostEvidence(status="missing", reason="尚未找到可核對的生活費數字。"))
     rank: int | None = Field(default=None, ge=1)
     home_status: HomeStatus
     score: float | None = Field(default=None, ge=0, le=1)
@@ -187,6 +231,7 @@ class ExplorationRanking(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     snapshot_id: str
+    ranking_mode: Literal["preference_exploration", "home_screened"] = "home_screened"
     score_enabled: bool
     weights: dict[str, int]
     top10: list[RankedSchool] = Field(default_factory=list)
@@ -270,6 +315,8 @@ def build_ranking_snapshot(
                 candidate=candidate,
                 home_result=entry.result,
                 school_key=key,
+                city=school_facts.city,
+                city_index=school_facts.city_index,
                 preference_matches=matches,
                 school_facts=school_facts.facts,
                 source_gaps=school_facts.gaps,
@@ -285,6 +332,26 @@ def build_ranking_snapshot(
         "preferences": [item.model_dump(mode="json") for item in preferences],
         "programs": [item.model_dump(mode="json") for item in programs],
     }
+    # An uploaded notice may contain drafted clauses without a single reviewed
+    # eligibility rule. Those clauses cannot screen applicants yet, but they
+    # must not hide the schools from a preference-only exploration list.
+    unscreenable_issues = {
+        "home_rules_missing",
+        "home_rule_classification_unresolved",
+        "home_rule_classification_unconfirmed",
+    }
+    no_reviewed_home_screen = bool(programs) and all(
+        item.home_result.status == "unknown"
+        and bool(unscreenable_issues.intersection(item.home_result.issues))
+        and not any(
+            check.requirement.home_rule_classification == "eligibility"
+            and check.requirement.home_rule_classification_confirmed
+            for check in item.home_result.checks
+        )
+        for item in programs
+    )
+    ranking_mode = "preference_exploration" if no_reviewed_home_screen else "home_screened"
+    fingerprint_data["ranking_mode"] = ranking_mode
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
@@ -296,6 +363,7 @@ def build_ranking_snapshot(
         source_versions=source_versions,
         preferences=preferences,
         programs=programs,
+        ranking_mode=ranking_mode,
     )
 
 
@@ -311,9 +379,7 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
     normalized_weights = {
         item.id: weights.get(item.id, item.default_weight) for item in snapshot.preferences
     }
-    score_enabled = any(value > 0 for value in normalized_weights.values())
-
-    programs = [_rank_program(item, normalized_weights) for item in snapshot.programs]
+    programs = [_rank_program(item, normalized_weights, snapshot.ranking_mode) for item in snapshot.programs]
     grouped: dict[str, list[tuple[ExplorationProgram, RankedProgram]]] = {}
     for source_program, ranked_program in zip(snapshot.programs, programs, strict=True):
         grouped.setdefault(source_program.school_key, []).append((source_program, ranked_program))
@@ -322,8 +388,10 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
     unknown_schools: list[RankedSchool] = []
     ineligible_schools: list[RankedSchool] = []
     for school_key, school_programs in sorted(grouped.items()):
-        ranked_school = _rank_school(school_key, school_programs)
-        if ranked_school.home_status == "met":
+        ranked_school = _rank_school(school_key, school_programs, snapshot.ranking_mode)
+        if ranked_school.home_status == "met" or (
+            snapshot.ranking_mode == "preference_exploration" and ranked_school.home_status == "unknown"
+        ):
             ranked_schools.append(ranked_school)
         elif ranked_school.home_status == "unknown":
             unknown_schools.append(ranked_school)
@@ -331,14 +399,20 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
             ineligible_schools.append(ranked_school)
 
     ranked_schools.sort(key=_school_sort_key)
-    ranked_schools = [
-        school.model_copy(update={"rank": index})
-        for index, school in enumerate(ranked_schools, start=1)
-    ]
+    score_enabled = any(value > 0 for value in normalized_weights.values()) and any(
+        (school.coverage or 0) > 0 for school in ranked_schools
+    )
+    if score_enabled:
+        next_rank = 1
+        for index, school in enumerate(ranked_schools):
+            if (school.coverage or 0) > 0:
+                ranked_schools[index] = school.model_copy(update={"rank": next_rank})
+                next_rank += 1
     unknown_schools.sort(key=_school_sort_key)
     ineligible_schools.sort(key=_school_sort_key)
     return ExplorationRanking(
         snapshot_id=snapshot.snapshot_id,
+        ranking_mode=snapshot.ranking_mode,
         score_enabled=score_enabled,
         weights=normalized_weights,
         top10=ranked_schools[:10],
@@ -348,13 +422,13 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
     )
 
 
-def _rank_program(item: ExplorationProgram, weights: dict[str, int]) -> RankedProgram:
+def _rank_program(item: ExplorationProgram, weights: dict[str, int], ranking_mode: str) -> RankedProgram:
     status = item.home_result.status
     matches = item.preference_matches
     denominator = sum(weights.values())
     score = None
     coverage = None
-    if denominator and status == "met":
+    if denominator and (status == "met" or ranking_mode == "preference_exploration"):
         score = sum(
             weights.get(match.preference_id, 0)
             for match in matches
@@ -369,7 +443,7 @@ def _rank_program(item: ExplorationProgram, weights: dict[str, int]) -> RankedPr
     return RankedProgram(
         candidate=item.candidate,
         home_status=status,
-        score=round(score, 6) if score is not None else None,
+        score=round(score, 6) if score is not None and coverage else None,
         coverage=round(coverage, 6) if coverage is not None else None,
         preference_matches=matches,
         home_checks=item.home_result.checks,
@@ -400,6 +474,7 @@ def _home_issue_text(issue: str) -> str:
 def _rank_school(
     school_key: str,
     programs: list[tuple[ExplorationProgram, RankedProgram]],
+    ranking_mode: str,
 ) -> RankedSchool:
     ordered_programs = sorted(
         (ranked for _source, ranked in programs),
@@ -451,14 +526,22 @@ def _rank_school(
         for _source, ranked in programs
         for todo in ranked.administrative_todos
     }
+    school_cost = summarize_school_costs(
+        list(facts.values()), None, date.today(), source_program.city_index,
+    )
+    monthly_cost = _card_monthly_cost(list(facts.values()), school_cost)
     return RankedSchool(
         school_id=school_key,
         school_key=school_key,
         school_name=winner.candidate.name or winner.candidate.id,
         country=winner.candidate.country,
+        city=source_program.city,
+        monthly_cost=monthly_cost,
+        school_cost=school_cost,
+        cost_evidence=describe_cost_evidence(list(facts.values()), school_cost),
         home_status=status,
-        score=winner.score if status == "met" else None,
-        coverage=winner.coverage if status == "met" else None,
+        score=winner.score if status == "met" or ranking_mode == "preference_exploration" else None,
+        coverage=winner.coverage if status == "met" or ranking_mode == "preference_exploration" else None,
         best_program_id=winner.candidate.id if status == "met" else None,
         preference_matches=winner.preference_matches,
         mismatch_reasons=mismatches,
@@ -474,8 +557,8 @@ def _rank_school(
     )
 
 
-def _school_sort_key(item: RankedSchool) -> tuple[float, str, str]:
-    return (-(item.score or 0), item.school_key.casefold(), item.best_program_id or "")
+def _school_sort_key(item: RankedSchool) -> tuple[float, float, str, str]:
+    return (-(item.score or 0), -(item.coverage or 0), item.school_key.casefold(), item.best_program_id or "")
 
 
 def _lookup_school_facts(
@@ -522,6 +605,7 @@ def _merge_school_facts(*values: SchoolRankingFacts | None) -> SchoolRankingFact
     gaps: set[str] = set()
     warnings: set[str] = set()
     snapshots = {value.exchange_rates.snapshot_id: value.exchange_rates for value in present if value.exchange_rates}
+    cities = {value.city for value in present if value.city}
     for value in present:
         for fact in value.facts:
             facts.setdefault(fact.id, fact)
@@ -542,6 +626,40 @@ def _merge_school_facts(*values: SchoolRankingFacts | None) -> SchoolRankingFact
         as_of=min(value.as_of for value in present),
         gaps=sorted(gaps),
         warnings=sorted(warnings),
+        city=next(iter(cities)) if len(cities) == 1 else None,
+        city_index=next((value.city_index for value in present if value.city_index is not None), None),
+    )
+
+
+def _card_monthly_cost(facts: list[SchoolFact], summary: SchoolCostSummary) -> MonthlyCostCard | None:
+    if summary.monthly_budget is None or summary.monthly_budget.status != "comparable":
+        return None
+    available = []
+    for fact in facts:
+        if fact.field != "living_cost" or fact.status != "usable":
+            continue
+        parsed = parse_monthly_total(fact.value, fact.excerpt)
+        if parsed is not None and fact.source_id == summary.monthly_budget.source_id and (
+            str(parsed.lower), str(parsed.upper), parsed.currency
+        ) == (
+            summary.monthly_budget.lower, summary.monthly_budget.upper,
+            summary.monthly_budget.currency,
+        ):
+            available.append((fact, parsed))
+    school = [item for item in available if item[0].source_type != "city_web"]
+    selected = school or available
+    currencies = {parsed.currency for _fact, parsed in selected}
+    if not selected or len(currencies) != 1:
+        return None
+    return MonthlyCostCard(
+        lower=str(min(parsed.lower for _fact, parsed in selected)),
+        upper=str(max(parsed.upper for _fact, parsed in selected)),
+        currency=next(iter(currencies)),
+        source_scope="school" if school else "city_reference",
+        citations=[_cost_citation(
+            LivingCost(amount=parsed.lower, currency=parsed.currency, period="month",
+                       source_id=fact.source_id, excerpt=fact.excerpt), None, fact
+        ) for fact, parsed in selected],
     )
 
 
@@ -610,7 +728,7 @@ def _match_budget(
         return _unknown_match(preference, f"已確認預算{reason}")
     cost_sources = _living_cost_sources(facts, source_versions)
     if not cost_sources:
-        return _unknown_match(preference, "沒有可核對的生活費資料。")
+        return _unknown_match(preference, "沒有可核對的完整每月生活費資料。")
     rates = facts.exchange_rates
     if rates and source_versions.get("exchange_rate_snapshot") != rates.snapshot_id:
         rates = None
@@ -625,32 +743,40 @@ def _match_budget(
     if budget_estimate.status != "known" or budget_estimate.approximate_twd is None:
         return _unknown_match(preference, budget_estimate.unknown_reason or "預算幣別無法換算。")
 
-    compatible: list[tuple[LivingCost, CostEstimate, SchoolSource | None, SchoolFact | None]] = []
-    for cost, source, source_fact in cost_sources:
-        cost_period = _normalize_period(cost.period)
-        if cost_period != budget.period:
+    compatible: list[tuple[LivingCost, CostEstimate, CostEstimate, SchoolSource | None, SchoolFact | None]] = []
+    for lower_cost, upper_cost, source, source_fact in cost_sources:
+        if _normalize_period(lower_cost.period) != budget.period:
             continue
-        estimate = estimate_twd(cost, rates, facts.as_of)
-        if estimate.status == "known" and estimate.approximate_twd is not None:
-            compatible.append((cost, estimate, source, source_fact))
+        lower = estimate_twd(lower_cost, rates, facts.as_of)
+        upper = estimate_twd(upper_cost, rates, facts.as_of)
+        if lower.status == upper.status == "known" and lower.approximate_twd is not None and upper.approximate_twd is not None:
+            compatible.append((lower_cost, lower, upper, source, source_fact))
     if not compatible:
         return _unknown_match(preference, "費用期間、幣別、匯率或費用資料狀態不足，預算不計分。")
-    amounts = {estimate.approximate_twd for _cost, estimate, _source, _fact in compatible}
-    if len(amounts) != 1:
-        return _unknown_match(preference, "可用生活費來源互相矛盾，預算不計分。")
-    cost, estimate, source, source_fact = compatible[0]
-    citations = [_cost_citation(cost, source, source_fact)]
-    citations.extend(_rate_citation(rate) for rate in estimate.rates_used)
-    matched = estimate.approximate_twd <= budget_estimate.approximate_twd
+    # A school's own complete budget is more specific than a city guide.
+    school_costs = [item for item in compatible if item[3] is None or item[3].source_type != "city_web"]
+    chosen = school_costs or compatible
+    lower_bound = min(item[1].approximate_twd for item in chosen)
+    upper_bound = max(item[2].approximate_twd for item in chosen)
+    citations = [_cost_citation(cost, source, source_fact) for cost, _low, _high, source, source_fact in chosen]
+    citations.extend(_rate_citation(rate) for rate in chosen[0][1].rates_used)
+    within_budget = budget_estimate.approximate_twd >= upper_bound
+    above_budget = budget_estimate.approximate_twd < lower_bound
+    if not within_budget and not above_budget:
+        return PreferenceMatch(
+            preference_id=preference.id, key=preference.key, value=preference.value,
+            status="unknown", explanation="已確認預算落在城市月生活費估計範圍內，暫不計分。",
+            citations=citations,
+        )
+    scope = "城市參考估算" if not school_costs else "學校月生活費估算"
     return PreferenceMatch(
         preference_id=preference.id,
         key=preference.key,
         value=preference.value,
-        status="matched" if matched else "not_matched",
+        status="matched" if within_budget else "not_matched",
         explanation=(
-            f"約新臺幣 {estimate.approximate_twd}／{budget.period}，未超過已確認預算。"
-            if matched
-            else f"約新臺幣 {estimate.approximate_twd}／{budget.period}，高於已確認預算。"
+            f"{scope}約新臺幣 {lower_bound}–{upper_bound}／月，上限未超過已確認預算。"
+            if within_budget else f"{scope}約新臺幣 {lower_bound}–{upper_bound}／月，下限高於已確認預算。"
         ),
         citations=citations,
     )
@@ -771,9 +897,13 @@ def _fact_citation(fact: SchoolFact, sources: list[SchoolSource]) -> RankingCita
 
 def _living_cost_sources(
     facts: SchoolRankingFacts, source_versions: dict[str, str]
-) -> list[tuple[LivingCost, SchoolSource | None, SchoolFact | None]]:
+) -> list[tuple[LivingCost, LivingCost, SchoolSource | None, SchoolFact | None]]:
+    cost_facts = [fact for fact in facts.facts if fact.field == "living_cost"]
+    budget = summarize_school_costs(cost_facts, facts.exchange_rates, facts.as_of).monthly_budget
+    if cost_facts and (budget is None or budget.status != "comparable"):
+        return []
     sources_by_id = {source.source_id: source for source in facts.sources}
-    result: list[tuple[LivingCost, SchoolSource | None, SchoolFact | None]] = []
+    result: list[tuple[LivingCost, LivingCost, SchoolSource | None, SchoolFact | None]] = []
     used_ids: set[tuple[str | None, str, str]] = set()
     for cost in facts.living_costs:
         source = sources_by_id.get(cost.source_id or "")
@@ -782,34 +912,51 @@ def _living_cost_sources(
         if source_versions.get(source.source_id) != source.content_hash:
             continue
         used_ids.add((cost.source_id, str(cost.currency), str(cost.amount)))
-        result.append((cost, source, None))
+        parsed = parse_monthly_total(cost.excerpt or "", cost.excerpt or "")
+        if parsed is None or _normalize_period(cost.period) != "month" or cost.status != "usable":
+            continue
+        if budget and (cost.source_id, str(parsed.lower), str(parsed.upper), parsed.currency) != (
+            budget.source_id, budget.lower, budget.upper, budget.currency,
+        ):
+            continue
+        if year_end(source.document_year) is None or year_end(source.document_year) < facts.as_of.year - 2:
+            continue
+        if not re.search(r"(?i)\b(?:housing|rent|accommodation)\b|房租|住宿", cost.excerpt or ""):
+            continue
+        result.append((cost.model_copy(update={"amount": parsed.lower}),
+                       cost.model_copy(update={"amount": parsed.upper}), source, None))
 
     for fact in facts.facts:
         if fact.field != "living_cost" or fact.status not in {"usable", "stale", "conflict"}:
             continue
         if source_versions.get(fact.source_id) != fact.content_hash:
             continue
-        parsed, _reason = parse_budget_preference(fact.value)
-        if parsed is None:
+        parsed = parse_monthly_total(fact.value, fact.excerpt)
+        if parsed is None or budget is None or (
+            fact.source_id, str(parsed.lower), str(parsed.upper), parsed.currency,
+        ) != (budget.source_id, budget.lower, budget.upper, budget.currency):
             continue
-        key = (fact.source_id, parsed.currency, str(parsed.amount))
+        key = (fact.source_id, parsed.currency, str(parsed.lower))
         if key in used_ids:
             continue
         source = sources_by_id.get(fact.source_id)
         result.append(
             (
                 LivingCost(
-                    amount=parsed.amount,
+                    amount=parsed.lower,
                     currency=parsed.currency,
-                    period=parsed.period,
+                    period="month",
                     status=fact.status,
                     data_date=fact.observed_at,
                     valid_period=fact.valid_period,
                     source_id=fact.source_id,
                     excerpt=fact.excerpt,
                 ),
-                source,
-                fact,
+                LivingCost(
+                    amount=parsed.upper, currency=parsed.currency, period="month",
+                    status=fact.status, data_date=fact.observed_at,
+                    valid_period=fact.valid_period, source_id=fact.source_id, excerpt=fact.excerpt,
+                ), source, fact,
             )
         )
     return result

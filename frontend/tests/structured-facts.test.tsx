@@ -28,6 +28,14 @@ function state(overrides: Partial<AdvisorResponse> = {}): AdvisorResponse {
 }
 
 describe('structured Step 3', () => {
+  it('keeps an unclear preference visible while the agent asks for clarification', () => {
+    const current = state({ draft: { facts, preference_draft: {
+      source_texts: [], redacted_texts: ['排名可以好一點'], factors: [], entities: [],
+      unresolved: ['排名可以好一點'],
+    } } })
+    render(<AdvisorInterview state={current} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} />)
+    expect(screen.getByText(/待釐清的偏好：排名可以好一點/)).toBeTruthy()
+  })
   it('saves multiple tests and leaves an empty GPA unknown', async () => {
     const onSave = vi.fn(async (_request: AdvisorFactsPatchRequest) => true)
     render(<AdvisorFactsForm state={state()} busy={false} onSave={onSave} onDirtyChange={vi.fn()} />)
@@ -269,7 +277,9 @@ describe('structured Step 3', () => {
   it('confirms with turn count and blocks while the form is dirty', async () => {
     const onConfirm = vi.fn(async () => true)
     const user = userEvent.setup()
-    const current = state({ turn_count: 2, summary_revision: 3 })
+    const current = state({ turn_count: 2, summary_revision: 3, draft: { ...state().draft,
+      facts: { ...facts, language_tests: [{ exam: 'TOEIC', score: 855, sections: {}, taken_at: null }] },
+    } })
     const { rerender } = render(<AdvisorInterview state={current} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} onConfirm={onConfirm} factsDirty />)
     await user.click(screen.getByRole('button', { name: '確認目前資料，前往 Step 4' }))
     expect(onConfirm).not.toHaveBeenCalled()
@@ -277,6 +287,15 @@ describe('structured Step 3', () => {
     rerender(<AdvisorInterview state={current} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} onConfirm={onConfirm} factsDirty={false} />)
     await user.click(screen.getByRole('button', { name: '確認目前資料，前往 Step 4' }))
     expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ expected_revision: 3, expected_turn_count: 2 }))
+  })
+
+  it('requires a saved language exam before confirming Step 3', async () => {
+    const onConfirm = vi.fn(async () => true)
+    render(<AdvisorInterview state={state()} loading={false} busy={false} error={null}
+      onTurn={vi.fn(async () => true)} onConfirm={onConfirm} />)
+    await userEvent.click(screen.getByRole('button', { name: '確認目前資料，前往 Step 4' }))
+    expect(onConfirm).not.toHaveBeenCalled()
+    expect(screen.getByText(/語言檢定為必填/)).toBeTruthy()
   })
 
   it('lets the applicant revise or remove one preference category', async () => {

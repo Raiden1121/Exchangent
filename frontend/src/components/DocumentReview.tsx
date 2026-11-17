@@ -2,10 +2,13 @@ import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { ThinkingOrb } from 'thinking-orbs'
 
 import {
+  classifyDocument,
+  linkSchoolMaterial,
   listDocuments,
   MAX_DOCUMENTS_PER_SESSION,
   MAX_PAGES_PER_SESSION,
   MAX_PDF_SIZE_BYTES,
+  reprocessDocument,
   reviewDocument,
   uploadDocument,
   type ApiFailure,
@@ -18,6 +21,15 @@ import { SchoolPicker, type ReviewDocument } from './SchoolPicker'
 
 type QueueItem = { id: number; file: File; status: 'queued' | 'running' | 'success' | 'error'; error?: string }
 type BatchProgress = { total: number; completed: number; succeeded: number; failed: number; startedAt: number; activeStartedAt: number; successfulDurations: number[] }
+
+const documentRoles = {
+  home_rules: '甄選規則',
+  school_catalog: '學校清單',
+  school_material: '學校資料',
+  other: '其他',
+} as const
+
+type DocumentRole = keyof typeof documentRoles
 
 function toReviewDocument(
   response: DocumentUploadResponse,
@@ -48,7 +60,7 @@ function readableDocumentError(error: ApiFailure): string {
     return '工作階段或 PDF 已不存在，請重新載入頁面後再上傳。'
   }
   if (error.status === 409) {
-    return '文件分析尚未完成，請稍後再儲存核對結果。'
+    return '文件版本已更新，或舊文件缺少版面快照，需要可用的 Azure 文件解析服務；請重新載入後再試。'
   }
   if (error.status === 413) {
     return `PDF 超過上傳限制：每份最多 10 MiB、每個工作階段最多 ${MAX_DOCUMENTS_PER_SESSION} 份及 ${MAX_PAGES_PER_SESSION} 頁。`
@@ -325,6 +337,51 @@ export function DocumentReview({
     setBusy(false)
   }
 
+  async function changeDocumentRole(document: ReviewDocument, role: DocumentRole) {
+    if (!sessionId) return
+    setBusy(true)
+    setError(null)
+    const result = await classifyDocument(sessionId, document.document_id, role, document.review_revision)
+    if (result.ok) {
+      setDocuments((current) => current.map((item) => item.document_id === document.document_id
+        ? toReviewDocument(result.data) : item))
+    } else {
+      setError(`${document.filename}：${readableDocumentError(result.error)}`)
+    }
+    setBusy(false)
+  }
+
+  async function reparseDocument(document: ReviewDocument) {
+    if (!sessionId) return
+    setBusy(true)
+    setError(null)
+    const result = await reprocessDocument(sessionId, document.document_id, document.review_revision)
+    if (!result.ok) {
+      setError(`${document.filename}：${readableDocumentError(result.error)}`)
+    } else {
+      const refreshed = await listDocuments(sessionId)
+      if (refreshed.ok) setDocuments(refreshed.data.map((item) => toReviewDocument(item)))
+      else setError(readableDocumentError(refreshed.error))
+    }
+    setBusy(false)
+  }
+
+  async function bindSchoolMaterial(document: ReviewDocument, schoolId: string) {
+    if (!sessionId || !schoolId) return
+    setBusy(true)
+    setError(null)
+    const result = await linkSchoolMaterial(
+      sessionId, document.document_id, schoolId, document.page_count, document.review_revision,
+    )
+    if (!result.ok) {
+      setError(`${document.filename}：${readableDocumentError(result.error)}`)
+    } else {
+      const refreshed = await listDocuments(sessionId)
+      if (refreshed.ok) setDocuments(refreshed.data.map((item) => toReviewDocument(item)))
+    }
+    setBusy(false)
+  }
+
   const progressPercent = batch ? Math.round(batch.completed / batch.total * 100) : 0
   const averageMs = batch?.successfulDurations.length
     ? batch.successfulDurations.reduce((sum, value) => sum + value, 0) / batch.successfulDurations.length
@@ -336,15 +393,15 @@ export function DocumentReview({
 
   return (
     <section className="document-review">
-      <h2>{mode === 'upload' ? '上傳交換校清單' : mode === 'review' ? '選擇交換學校' : '交換文件'}</h2>
+      <h2>{mode === 'upload' ? '上傳交換文件' : mode === 'review' ? '選擇交換學校' : '交換文件'}</h2>
       <p>{mode === 'upload'
-        ? '先加入母校提供的交換校或名額清單 PDF，確認檔案後再一起開始分析。'
+        ? '可同時加入本校甄選簡章、交換校名額表及學校資料 PDF；系統會逐份建議用途，您可修正。'
         : '依洲別與國家篩選，直接從學校資訊表選擇有興趣的交換學校。'}</p>
 
       {(mode === 'upload' || mode === 'all') && <>
         <div className="document-upload">
-          <label>加入學校清單 PDF
-            <input ref={inputRef} aria-label="加入學校清單 PDF" type="file" multiple accept=".pdf,application/pdf"
+          <label>加入交換文件 PDF
+            <input ref={inputRef} aria-label="加入交換文件 PDF" type="file" multiple accept=".pdf,application/pdf"
               disabled={!sessionId || busy || loadingDocuments} onChange={onFileChange} />
           </label>
           <p className="upload-limits">每個工作階段最多 {MAX_DOCUMENTS_PER_SESSION} 份 PDF，每份不超過 10 MiB，總頁數上限為 {MAX_PAGES_PER_SESSION} 頁。</p>
@@ -376,7 +433,31 @@ export function DocumentReview({
         </div>}
         {documents.length > 0 && <div className="uploaded-documents" aria-label="已上傳文件"><h3>已上傳文件</h3>
           {documents.map((document) => <article key={document.document_id} className="uploaded-document">
-            <strong>{document.filename}</strong><span>{document.page_count} 頁 · {statusLabel(document.status)} · {document.candidates.length} 列學校資料</span>
+            <strong>{document.filename}</strong>
+            <span>{document.page_count} 頁 · {statusLabel(document.status)} · {document.candidates.length} 列學校資料</span>
+            <label>文件用途
+              <select aria-label={`${document.filename} 文件用途`} value={document.document_type ?? 'school_catalog'}
+                disabled={busy} onChange={(event) => void changeDocumentRole(document, event.currentTarget.value as DocumentRole)}>
+                {Object.entries(documentRoles).map(([role, label]) => <option key={role} value={role}>{label}</option>)}
+              </select>
+            </label>
+            {document.classification_reason && <small>{document.classification_reason}</small>}
+            {document.document_type === 'home_rules' && <p>{document.home_notice_state === 'review_ready'
+              ? '資格規則已核對' : '已上傳，資格條款待核對'} · {document.home_requirements.length} 條條款
+              {document.home_requirements.some((rule) => rule.evidence?.page) &&
+                `（含第 ${[...new Set(document.home_requirements.map((rule) => rule.evidence?.page).filter(Boolean))].join('、')} 頁）`}
+            </p>}
+            {document.document_type === 'school_material' && <label>對應已確認學校
+              <select aria-label={`${document.filename} 對應學校`} disabled={busy}
+                onChange={(event) => void bindSchoolMaterial(document, event.currentTarget.value)}
+                value={document.school_links?.[0]?.school_id ?? ''}>
+                <option value="">請選擇</option>
+                {documents.flatMap((item) => item.candidates.filter((candidate) => candidate.home_reviewed))
+                  .map((candidate) => <option value={candidate.id} key={candidate.id}>{candidate.name}</option>)}
+              </select>
+            </label>}
+            <button type="button" className="secondary-button" disabled={busy}
+              onClick={() => void reparseDocument(document)}>重新解析</button>
             {document.status === 'analysis_failed' && <p>解析未完成。請重新選取同一份 PDF，再按「開始分析」。</p>}
           </article>)}
         </div>}

@@ -123,9 +123,129 @@ def test_missing_home_rules_explain_the_gap_without_internal_issue_codes():
 
     result = rerank(snapshot, {})
 
+    assert result.ranking_mode == "preference_exploration"
+    assert len(result.all) == 1
+    assert result.all[0].home_status == "unknown"
+    assert result.all[0].score is None
+    assert result.all[0].rank is None
+    assert any("本校公告" in reason for reason in result.all[0].unknown_reasons)
+    assert all("home_rules_missing" not in reason for reason in result.all[0].unknown_reasons)
+
+
+def test_missing_home_rules_ranks_confirmed_preferences_without_claiming_eligibility():
+    france = candidate("fr", "France University", "France")
+    japan = candidate("jp", "Japan University", "Japan")
+    entries = [CandidateHomeResult(candidate=item, result=HomeScreeningResult(
+        status="unknown", issues=["home_rules_missing"]
+    )) for item in [japan, france]]
+    result = rerank(build(entries, [PreferenceFactor(
+        key="destination", value="France", confirmed=True
+    )]), {})
+
+    assert result.ranking_mode == "preference_exploration"
+    assert [item.school_name for item in result.all] == ["France University", "Japan University"]
+    assert [item.rank for item in result.all] == [1, 2]
+    assert [item.score for item in result.all] == [1, 0]
+    assert all(item.home_status == "unknown" for item in result.all)
+
+
+def test_unreviewed_notice_rules_still_allow_preference_exploration():
+    france = candidate("fr-unreviewed", "France University", "France")
+    japan = candidate("jp-unreviewed", "Japan University", "Japan")
+    entries = [CandidateHomeResult(candidate=item, result=HomeScreeningResult(
+        status="unknown", issues=["home_rule_classification_unresolved"]
+    )) for item in [japan, france]]
+
+    result = rerank(build(entries, [PreferenceFactor(
+        key="destination", value="France", confirmed=True
+    )]), {})
+
+    assert result.ranking_mode == "preference_exploration"
+    assert [item.school_name for item in result.all] == ["France University", "Japan University"]
+    assert [item.rank for item in result.all] == [1, 2]
+    assert all(item.home_status == "unknown" for item in result.all)
+
+
+def test_unknown_individual_fit_does_not_switch_to_preference_exploration():
+    item = candidate("fr-unknown-fit", "France University", "France")
+    result = rerank(build([CandidateHomeResult(candidate=item, result=HomeScreeningResult(
+        status="unknown", issues=["gpa_missing"]
+    ))], [PreferenceFactor(key="destination", value="France", confirmed=True)]), {})
+
+    assert result.ranking_mode == "home_screened"
+    assert result.all == []
     assert len(result.unknown) == 1
-    assert any("本校公告" in reason for reason in result.unknown[0].unknown_reasons)
-    assert all("home_rules_missing" not in reason for reason in result.unknown[0].unknown_reasons)
+
+
+def test_preferences_without_comparable_evidence_remain_an_unranked_list():
+    entries = [CandidateHomeResult(candidate=item, result=HomeScreeningResult(
+        status="unknown", issues=["home_rule_classification_unresolved"]
+    )) for item in [candidate("jp-unknown", "Japan University", "Japan"),
+                   candidate("fr-unknown", "France University", "France")]]
+    result = rerank(build(entries, [PreferenceFactor(
+        key="budget", value="物價不要太高", confirmed=True
+    )]), {})
+
+    assert result.ranking_mode == "preference_exploration"
+    assert result.score_enabled is False
+    assert all(item.rank is None and item.score is None for item in result.all)
+    assert len(result.all) == 2
+
+
+def test_verified_home_rules_restore_home_screened_ranking():
+    item = candidate("fr", "France University", "France")
+    result = rerank(build([home_result(item)], [PreferenceFactor(
+        key="destination", value="France", confirmed=True
+    )]), {})
+    assert result.ranking_mode == "home_screened"
+    assert result.all[0].home_status == "met"
+
+
+def test_home_screened_without_preferences_is_an_unscored_stable_list():
+    entries = [home_result(candidate("fr", "France University", "France")),
+               home_result(candidate("jp", "Japan University", "Japan"))]
+    result = rerank(build(entries), {})
+    assert result.ranking_mode == "home_screened"
+    assert result.score_enabled is False
+    assert all(item.score is None and item.rank is None for item in result.all)
+
+
+def test_partial_city_price_is_visible_but_not_a_comparable_monthly_total():
+    item = candidate("torun", "Nicolaus Copernicus University", "Poland")
+    partial = fact(item, "living_cost", "A single person's monthly costs average around zł1,931.52 without rent")
+    partial.source_type = "city_web"
+    result = rerank(build([home_result(item)], facts={school_identity_key(item): [partial]}), {})
+    school = result.all[0]
+    assert school.monthly_cost is None
+    assert school.cost_evidence.status == "partial"
+    assert "不含房租" in school.cost_evidence.reason
+    assert school.cost_evidence.partial_facts[0].id == partial.id
+
+
+def test_undated_total_is_reference_and_cannot_match_budget_preference():
+    item = candidate("undated", "Budget Example", "Sweden")
+    total = fact(item, "living_cost", "Monthly budget including housing: Total: SEK 12,150")
+    total.document_year = None
+    total.status = "stale"
+    snapshot = build(
+        [home_result(item)],
+        [PreferenceFactor(key="budget", value="SEK 15,000 per month", confirmed=True)],
+        {school_identity_key(item): SchoolRankingFacts(facts=[total])},
+    )
+    ranked = rerank(snapshot, {}).all[0]
+    assert ranked.school_cost.monthly_budget.status == "reference"
+    assert ranked.monthly_cost is None
+    assert ranked.preference_matches[0].status == "unknown"
+
+
+def test_stale_partial_city_price_remains_visible_with_date_caveat():
+    item = candidate("torun-stale", "Nicolaus Copernicus University", "Poland")
+    partial = fact(item, "living_cost", "zł1,931.52 per month without rent", status="stale")
+    partial.source_type = "city_web"
+    result = rerank(build([home_result(item)], facts={school_identity_key(item): [partial]}), {})
+    assert result.all[0].monthly_cost is None
+    assert result.all[0].cost_evidence.status == "partial"
+    assert "資料年度未明" in result.all[0].cost_evidence.reason
 
 
 def test_same_school_programs_form_one_card_ranked_by_best_home_met_program():
@@ -290,14 +410,14 @@ def test_unknown_or_stale_living_cost_does_not_receive_budget_points():
     result = rerank(build([home_result(item)], [budget], {key: facts}), {})
 
     assert result.all[0].preference_matches[0].status == "unknown"
-    assert result.all[0].score == 0
+    assert result.all[0].score is None
     assert result.all[0].coverage == 0
 
 
 def test_sourced_twd_living_cost_can_match_budget_and_keeps_its_citation():
     item = candidate("cost-twd", "Taipei Budget University", "France")
     budget = PreferenceFactor(key="budget", value="TWD 20,000 per month", confirmed=True)
-    source_fact = fact(item, "living_cost", "TWD 15,000 per month")
+    source_fact = fact(item, "living_cost", "Total student living costs including housing are TWD 15,000 per month")
     key = school_identity_key(item)
     snapshot = build(
         [home_result(item)],
@@ -314,6 +434,21 @@ def test_sourced_twd_living_cost_can_match_budget_and_keeps_its_citation():
     assert match.citations[0].content_hash == source_fact.content_hash
 
 
+def test_conflicting_complete_cost_sources_do_not_score_budget():
+    item = candidate("cost-conflict", "Budget University", "France")
+    first = fact(item, "living_cost", "Monthly student budget including housing:\nTotal: TWD 15,000 per month")
+    second = first.model_copy(update={"id": "second-total", "source_id": "second-source",
+        "value": "Monthly student budget including housing:\nTotal: TWD 25,000 per month",
+        "excerpt": "Monthly student budget including housing:\nTotal: TWD 25,000 per month"})
+    result = rerank(build([home_result(item)],
+        [PreferenceFactor(key="budget", value="TWD 30,000 per month", confirmed=True)],
+        {school_identity_key(item): SchoolRankingFacts(facts=[first, second])}), {})
+    school = result.all[0]
+    assert school.school_cost.monthly_budget is None
+    assert school.monthly_cost is None
+    assert school.preference_matches[0].status == "unknown"
+
+
 def test_budget_ranking_uses_dated_ecb_and_bank_cross_rate_evidence():
     item = candidate("cost-jpy", "Tokyo Budget University", "Japan")
     budget = PreferenceFactor(key="budget", value="USD 1,000 per month", confirmed=True)
@@ -327,6 +462,7 @@ def test_budget_ranking_uses_dated_ecb_and_bank_cross_rate_evidence():
         url="https://cost-jpy.example.edu/living",
         title="Estimated monthly costs",
         observed_at=date(2026, 11, 16),
+        document_year="2026",
     )
     rates = ExchangeRateSnapshot(
         snapshot_id="rates-2026-11-17",
@@ -345,7 +481,7 @@ def test_budget_ranking_uses_dated_ecb_and_bank_cross_rate_evidence():
                 period="每月",
                 source_id=source.source_id,
                 data_date=date(2026, 11, 16),
-                excerpt="Monthly costs are JPY 90,000.",
+                excerpt="Total monthly costs including housing are JPY 90,000.",
             )
         ],
         exchange_rates=rates,
@@ -377,6 +513,64 @@ def test_stale_living_cost_fact_does_not_receive_budget_points():
 
     assert result.all[0].preference_matches[0].status == "unknown"
     assert result.all[0].coverage == 0
+
+
+def test_budget_does_not_treat_rent_as_total_monthly_living_cost():
+    item = candidate("rent-only", "Rent Example", "France")
+    rent = fact(item, "living_cost", "Dormitory rent is TWD 15,000 per month.")
+    snapshot = build(
+        [home_result(item)],
+        [PreferenceFactor(key="budget", value="TWD 20,000 per month", confirmed=True)],
+        {school_identity_key(item): SchoolRankingFacts(facts=[rent])},
+    )
+
+    match = rerank(snapshot, {}).all[0].preference_matches[0]
+
+    assert match.status == "unknown"
+    assert "完整" in match.explanation
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected"),
+    [("TWD 40,000 per month", "matched"), ("TWD 28,000 per month", "not_matched"),
+     ("TWD 32,000 per month", "unknown")],
+)
+def test_budget_compares_total_monthly_range_conservatively(budget, expected):
+    item = candidate("city-range", "City Example", "France")
+    cost = fact(item, "living_cost", "Total student living expenses including housing are EUR 850–1000 per month.")
+    rates = ExchangeRateSnapshot(
+        snapshot_id="rates-range", ecb_observed_at=date(2026, 11, 17),
+        bank_observed_at=datetime(2026, 11, 17, 16, 1, tzinfo=ZoneInfo("Asia/Taipei")),
+        bank_spot_sell_twd_per_unit={"EUR": "35"},
+    )
+    snapshot = build(
+        [home_result(item)], [PreferenceFactor(key="budget", value=budget, confirmed=True)],
+        {school_identity_key(item): SchoolRankingFacts(facts=[cost], exchange_rates=rates,
+                                                      as_of=date(2026, 11, 17))},
+    )
+
+    assert rerank(snapshot, {}).all[0].preference_matches[0].status == expected
+
+
+def test_school_card_exposes_verified_city_monthly_budget_with_city_source_label():
+    item = candidate("city-card", "City Example", "Germany")
+    city_cost = SchoolFact(
+        id="city-card-cost", school_id="city:DEU:munich", field="living_cost",
+        value="EUR 1100 per month",
+        excerpt="Total student living expenses including housing are EUR 1100 per month.",
+        source_id="city-budget", source_type="city_web", source_title="Munich student budget",
+        source_url="https://students.example.de/munich", content_hash="c" * 64,
+        document_year="2026", status="usable",
+    )
+    snapshot = build([home_result(item)], facts={school_identity_key(item): SchoolRankingFacts(
+        facts=[city_cost], city="Munich"
+    )})
+
+    school = rerank(snapshot, {}).all[0]
+
+    assert school.city == "Munich"
+    assert school.monthly_cost.source_scope == "city_reference"
+    assert school.monthly_cost.upper == "1100"
 
 
 def test_outdated_source_version_cannot_match_descriptive_preference():

@@ -9,7 +9,7 @@ it('renders the guided workflow and the Azure data notice', () => {
 
   expect(markup).toContain('Azure Language')
   expect(markup).not.toContain('目前僅建立檔案架構')
-  for (const heading of ['上傳資料', '選擇學校', '申請訪談', '適配排名', '學校詳情']) {
+  for (const heading of ['上傳資料', '選擇學校', '申請訪談', '學校比較', '深入探索']) {
     expect(markup).toContain(heading)
   }
 })

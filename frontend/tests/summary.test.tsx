@@ -9,7 +9,7 @@ import { AdvisorSummaryMessage } from '../src/components/AdvisorSummaryMessage'
 
 const facts = {
   home_institution: '', degree: 'Bachelor', year: null, departure_year: 2027,
-  major: '資訊工程', grade: null, grade_scale: '', language_tests: [],
+  major: '資訊工程', grade: null, grade_scale: '', language_tests: [{ exam: 'TOEIC', score: 855, sections: {}, taken_at: null }],
   language_levels: [], nationality: '', term: '',
 }
 
@@ -79,6 +79,18 @@ it('shows confirmed facts and preferences as separate parts of the draft', () =>
   expect(screen.getByText(/申請事實可在上方表格補充/)).toBeTruthy()
 })
 
+it('shows a derived language reference from a saved TOEIC score without claiming an independent certificate', () => {
+  const current = advisor({ draft: { ...advisor().draft, facts: { ...facts,
+    language_tests: [{ exam: 'TOEIC', score: 855, sections: {}, taken_at: null }],
+  } }, language_references: [{ status: 'mapped', language: 'English', level: 'B2', basis: 'total_estimate',
+    source_url: 'https://www.ets.org/toeic', source_version: 'ETS 2025', estimated: true, reason: null,
+    section_levels: {} }] })
+  render(<AdvisorSummaryMessage state={current} />)
+  expect(screen.getByText(/TOEIC：855/)).toBeTruthy()
+  expect(screen.getByText(/英文 CEFR 參考級別：B2（估計）/)).toBeTruthy()
+  expect(screen.getByText(/^還沒提供：/).textContent).not.toContain('語言級別')
+})
+
 it('saves the form first, then confirms the current revision and turn count', async () => {
   const initial = advisor()
   const patched = advisor({ summary_revision: 5, draft: { ...initial.draft,
@@ -136,10 +148,10 @@ it('does not leave Step 3 with unsaved form edits after an earlier confirmation'
     confirmed_facts: facts, confirmed_preferences: { factors: [] } })
   stubApi(confirmed)
   render(<App />)
-  await screen.findByRole('heading', { name: '適配排名', level: 1 })
+  await screen.findByRole('heading', { name: '學校比較', level: 1 })
   await userEvent.click(screen.getByRole('button', { name: /03 · 申請訪談/ }))
   await userEvent.type(await screen.findByRole('textbox', { name: '主修科系' }), '修訂')
-  await userEvent.click(screen.getByRole('button', { name: /04 · 適配排名/ }))
+  await userEvent.click(screen.getByRole('button', { name: /04 · 學校比較/ }))
   expect(screen.getByRole('heading', { name: '申請訪談', level: 1 })).toBeTruthy()
   expect(screen.getByText('申請事實尚未儲存，請先儲存或還原。')).toBeTruthy()
 })

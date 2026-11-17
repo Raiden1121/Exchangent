@@ -79,7 +79,7 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
     '請完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false
       ? '學校或已確認資料已變更，排名正在重新整理。'
-      : '請先完成 Step 3 確認，再查看自動探索結果。',
+      : '請勾選最多五所學校，確認後進入 Step 5 深入探索。',
     null,
   ]
 

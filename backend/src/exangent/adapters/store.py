@@ -1,11 +1,15 @@
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
+
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from exangent.domain.document_scope import (
     is_candidate_row_requirement,
@@ -64,6 +68,12 @@ class Store:
                     home_requirements TEXT NOT NULL DEFAULT '[]',
                     rule_drafting_status TEXT NOT NULL DEFAULT 'not_configured',
                     review_revision INTEGER NOT NULL DEFAULT 0,
+                    document_type TEXT NOT NULL DEFAULT 'other',
+                    classification_reason TEXT NOT NULL DEFAULT '',
+                    table_roles TEXT NOT NULL DEFAULT '[]',
+                    layout_snapshot TEXT NOT NULL DEFAULT '{}',
+                    last_reprocess_key TEXT NOT NULL DEFAULT '',
+                    last_reprocess_result TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE(session_id, sha256),
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -75,6 +85,32 @@ class Store:
                 CREATE TABLE IF NOT EXISTS candidates (
                     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, document_id TEXT NOT NULL,
                     data TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS document_school_links (
+                    session_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    school_id TEXT NOT NULL,
+                    first_page INTEGER NOT NULL,
+                    last_page INTEGER NOT NULL,
+                    PRIMARY KEY(session_id, document_id, school_id, first_page, last_page),
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                    FOREIGN KEY(school_id) REFERENCES candidates(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS private_document_sections (
+                    session_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK(scope IN ('home_rules','school_material')),
+                    school_id TEXT NOT NULL DEFAULT '',
+                    page INTEGER NOT NULL,
+                    heading TEXT NOT NULL,
+                    excerpt TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    embedding_version TEXT NOT NULL,
+                    vector TEXT NOT NULL,
+                    PRIMARY KEY(session_id,document_id,scope,school_id,page,embedding_version),
                     FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
                     FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
@@ -227,6 +263,36 @@ class Store:
                 db.execute(
                     "ALTER TABLE documents ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0"
                 )
+            for column, definition in (
+                ("document_type", "TEXT NOT NULL DEFAULT 'other'"),
+                ("classification_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("table_roles", "TEXT NOT NULL DEFAULT '[]'"),
+                ("layout_snapshot", "TEXT NOT NULL DEFAULT '{}'"),
+                ("last_reprocess_key", "TEXT NOT NULL DEFAULT ''"),
+                ("last_reprocess_result", "TEXT NOT NULL DEFAULT '{}'"),
+            ):
+                if column not in document_columns:
+                    db.execute(f"ALTER TABLE documents ADD COLUMN {column} {definition}")
+            # Restore roles for documents created before role metadata existed.
+            # Ambiguous documents stay in manual review rather than becoming a catalog.
+            legacy_documents = db.execute(
+                "SELECT id,filename,extracted_text,home_requirements FROM documents "
+                "WHERE document_type='other' AND classification_reason=''"
+            ).fetchall()
+            for document in legacy_documents:
+                rows = [json.loads(row[0]) for row in db.execute(
+                    "SELECT data FROM candidates WHERE document_id=?", (document["id"],)
+                ).fetchall()]
+                role = None
+                if is_school_catalog(rows, filename=document["filename"],
+                                     extracted_text=document["extracted_text"]):
+                    role = "school_catalog"
+                elif (json.loads(document["home_requirements"] or "[]")
+                      or re.search(r"notice|簡章|甄選", document["filename"], re.IGNORECASE)):
+                    role = "home_rules"
+                if role:
+                    db.execute("UPDATE documents SET document_type=?,classification_reason=? WHERE id=?",
+                               (role, "由既有文件資料推定；可手動修正", document["id"]))
             source_columns = {
                 row["name"]
                 for row in db.execute(
@@ -364,7 +430,9 @@ class Store:
         with self._db() as db:
             rows = db.execute(
                 "SELECT id, filename, sha256, page_count, analysis_status, review_issues, "
-                "extracted_text, home_requirements, rule_drafting_status, review_revision, created_at "
+                "extracted_text, home_requirements, rule_drafting_status, review_revision, "
+                "document_type, classification_reason, table_roles, layout_snapshot, "
+                "last_reprocess_key, last_reprocess_result, created_at "
                 "FROM documents "
                 "WHERE session_id=? ORDER BY created_at, id",
                 (session_id,),
@@ -373,6 +441,9 @@ class Store:
         for document in documents:
             document["review_issues"] = json.loads(document["review_issues"])
             document["home_requirements"] = json.loads(document["home_requirements"])
+            document["table_roles"] = json.loads(document["table_roles"])
+            document["layout_snapshot"] = json.loads(document["layout_snapshot"])
+            document["last_reprocess_result"] = json.loads(document["last_reprocess_result"])
         return documents
 
     def get_document_text(self, session_id: str, document_id: str) -> str:
@@ -385,6 +456,260 @@ class Store:
         if row is None:
             raise KeyError("document not found")
         return row["extracted_text"]
+
+    def save_school_document_links(
+        self, session_id: str, document_id: str, expected_review_revision: int,
+        links: list[dict],
+    ) -> int:
+        """Bind a private factsheet only to an exact, reviewed school in this session."""
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            document = db.execute(
+                "SELECT document_type, extracted_text, page_count, review_revision,layout_snapshot,path "
+                "FROM documents WHERE session_id=? AND id=?",
+                (session_id, document_id),
+            ).fetchone()
+            if document is None:
+                raise KeyError("document not found")
+            if document["document_type"] != "school_material":
+                raise ValueError("Only school material can be linked to a school.")
+            if document["review_revision"] != expected_review_revision:
+                raise RuntimeError("review_revision_conflict")
+            snapshot = json.loads(document["layout_snapshot"] or "{}")
+            page_texts = {
+                int(page.get("page_number", 0)): str(page.get("text") or "")
+                for page in snapshot.get("pages", []) if isinstance(page, dict)
+            }
+            if len(page_texts) < document["page_count"]:
+                try:
+                    reader = PdfReader(document["path"], strict=False)
+                    for index, page in enumerate(reader.pages, start=1):
+                        if not page_texts.get(index):
+                            page_texts[index] = page.extract_text() or ""
+                except (PdfReadError, OSError, ValueError):
+                    pass
+            if document["page_count"] == 1 and not page_texts.get(1):
+                page_texts[1] = document["extracted_text"]
+            for link in links:
+                first, last = int(link["first_page"]), int(link["last_page"])
+                if not 1 <= first <= last <= document["page_count"]:
+                    raise ValueError("Linked pages are outside this document.")
+                candidate = db.execute(
+                    "SELECT candidates.data, documents.analysis_status FROM candidates "
+                    "JOIN documents ON documents.id=candidates.document_id "
+                    "WHERE candidates.session_id=? AND candidates.id=?",
+                    (session_id, link["school_id"]),
+                ).fetchone()
+                if candidate is None:
+                    raise ValueError("School is not a candidate in this session.")
+                school = json.loads(candidate["data"])
+                if candidate["analysis_status"] != "reviewed" or not school.get("home_reviewed"):
+                    raise ValueError("School selection must be reviewed before linking material.")
+                content = "\n".join(page_texts.get(page, "")
+                                    for page in range(first, last + 1)).casefold()
+                if not school.get("name") or school["name"].casefold() not in content:
+                    raise ValueError("The linked pages do not name this school.")
+                if not school.get("country") or school["country"].casefold() not in content:
+                    raise ValueError("The linked pages do not identify this school's country.")
+            db.execute(
+                "DELETE FROM document_school_links WHERE session_id=? AND document_id=?",
+                (session_id, document_id),
+            )
+            for link in links:
+                db.execute(
+                    "INSERT INTO document_school_links(session_id,document_id,school_id,first_page,last_page) "
+                    "VALUES (?,?,?,?,?)",
+                    (session_id, document_id, link["school_id"], link["first_page"], link["last_page"]),
+                )
+            revision = expected_review_revision + 1
+            db.execute(
+                "UPDATE documents SET review_revision=? WHERE session_id=? AND id=?",
+                (revision, session_id, document_id),
+            )
+            return revision
+
+    def get_school_document_links(self, session_id: str, school_id: str) -> list[dict]:
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT links.document_id, links.school_id, links.first_page, links.last_page, "
+                "documents.filename, documents.extracted_text FROM document_school_links AS links "
+                "JOIN documents ON documents.id=links.document_id "
+                "WHERE links.session_id=? AND links.school_id=? ORDER BY links.document_id, links.first_page",
+                (session_id, school_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_document_school_links(self, session_id: str, document_id: str) -> list[dict]:
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT school_id,first_page,last_page FROM document_school_links "
+                "WHERE session_id=? AND document_id=? ORDER BY school_id,first_page",
+                (session_id, document_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_private_document_section(self, record: dict) -> None:
+        self._require_session(record["session_id"])
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO private_document_sections(" 
+                "session_id,document_id,scope,school_id,page,heading,excerpt,content_hash,embedding_version,vector) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,document_id,scope,school_id,page,embedding_version) "
+                "DO UPDATE SET heading=excluded.heading,excerpt=excluded.excerpt,"
+                "content_hash=excluded.content_hash,vector=excluded.vector",
+                (
+                    record["session_id"], record["document_id"], record["scope"],
+                    record.get("school_id") or "", record["page"], record["heading"],
+                    record["excerpt"], record["content_hash"], record["embedding_version"],
+                    json.dumps(record["vector"]),
+                ),
+            )
+
+    def get_private_document_sections(
+        self, session_id: str, scope: str, school_id: str | None, embedding_version: str,
+    ) -> list[dict]:
+        self._require_session(session_id)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT sections.* FROM private_document_sections AS sections "
+                "JOIN documents AS documents ON documents.id=sections.document_id "
+                "WHERE sections.session_id=? AND sections.scope=? AND sections.school_id=? "
+                "AND sections.embedding_version=? AND documents.document_type=? "
+                "AND (sections.scope='home_rules' OR EXISTS ("
+                "SELECT 1 FROM document_school_links AS links "
+                "WHERE links.session_id=sections.session_id AND links.document_id=sections.document_id "
+                "AND links.school_id=sections.school_id "
+                "AND sections.page BETWEEN links.first_page AND links.last_page)) "
+                "ORDER BY sections.document_id,sections.page",
+                (session_id, scope, school_id or "", embedding_version, scope),
+            ).fetchall()
+        return [{**dict(row), "vector": json.loads(row["vector"])} for row in rows]
+
+    def update_document_classification(
+        self, session_id: str, document_id: str, document_type: str,
+        expected_review_revision: int,
+    ) -> int:
+        if document_type not in {"home_rules", "school_catalog", "school_material", "other"}:
+            raise ValueError("Unknown document type.")
+        self._require_session(session_id)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT review_revision FROM documents WHERE session_id=? AND id=?",
+                (session_id, document_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("document not found")
+            if row["review_revision"] != expected_review_revision:
+                raise RuntimeError("review_revision_conflict")
+            revision = expected_review_revision + 1
+            db.execute(
+                "UPDATE documents SET document_type=?,classification_reason=?,review_revision=?,"
+                "last_reprocess_key='',last_reprocess_result='{}' WHERE session_id=? AND id=?",
+                (document_type, "使用者手動指定文件類別", revision, session_id, document_id),
+            )
+            return revision
+
+    def reprocess_document_candidates(
+        self, session_id: str, document_id: str, expected_review_revision: int,
+        candidates: list[dict], reprocess_key: str, table_roles: list[str],
+        home_requirements: list[dict] | None = None,
+        extracted_text: str | None = None,
+        rule_coverage: dict | None = None,
+        analysis_source: str = "saved_layout",
+    ) -> dict:
+        """Replace one document's parsed rows without transferring ambiguous reviews."""
+        self._require_session(session_id)
+
+        def identity(candidate: dict) -> tuple[str, str, str, int | None]:
+            def normal(value: object) -> str:
+                return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+            return (
+                normal(candidate.get("country")), normal(candidate.get("name")),
+                normal(candidate.get("program")), candidate.get("source_page"),
+            )
+
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            document = db.execute(
+                "SELECT review_revision,last_reprocess_key,last_reprocess_result,analysis_status "
+                "FROM documents WHERE session_id=? AND id=?",
+                (session_id, document_id),
+            ).fetchone()
+            if document is None:
+                raise KeyError("document not found")
+            if document["last_reprocess_key"] == reprocess_key:
+                return json.loads(document["last_reprocess_result"])
+            if document["review_revision"] != expected_review_revision:
+                raise RuntimeError("review_revision_conflict")
+            old_rows = [
+                json.loads(row["data"]) for row in db.execute(
+                    "SELECT data FROM candidates WHERE session_id=? AND document_id=?",
+                    (session_id, document_id),
+                ).fetchall()
+            ]
+            old_by_key: dict[tuple, list[dict]] = {}
+            new_by_key: dict[tuple, list[dict]] = {}
+            for row in old_rows:
+                old_by_key.setdefault(identity(row), []).append(row)
+            for row in candidates:
+                new_by_key.setdefault(identity(row), []).append(row)
+            retained_ids = set()
+            preserved = 0
+            result_rows = []
+            for row in candidates:
+                row = dict(row)
+                key = identity(row)
+                old_matches = old_by_key.get(key, [])
+                if len(old_matches) == 1 and len(new_by_key[key]) == 1:
+                    prior = old_matches[0]
+                    row["id"] = prior["id"]
+                    row["home_reviewed"] = prior.get("home_reviewed", False)
+                    retained_ids.add(prior["id"])
+                    if row["home_reviewed"]:
+                        preserved += 1
+                result_rows.append(row)
+            for old in old_rows:
+                if old["id"] not in retained_ids:
+                    db.execute("DELETE FROM candidates WHERE session_id=? AND id=?", (session_id, old["id"]))
+            for row in result_rows:
+                db.execute(
+                    "INSERT INTO candidates(id,session_id,document_id,data) VALUES (?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+                    (row["id"], session_id, document_id, json.dumps(row, ensure_ascii=False)),
+                )
+            pending = sum(not row.get("home_reviewed") for row in result_rows)
+            unmatched_reviewed = sum(bool(row.get("home_reviewed")) and row["id"] not in retained_ids
+                                     for row in old_rows)
+            revision = expected_review_revision + 1
+            result = {
+                "review_revision": revision, "candidates": result_rows,
+                "candidate_count": len(result_rows),
+                "preserved_selection_count": preserved,
+                "pending_review_count": pending,
+                "unmatched_reviewed_count": unmatched_reviewed,
+                "rule_coverage": rule_coverage,
+                "analysis_source": analysis_source,
+            }
+            db.execute(
+                "UPDATE documents SET review_revision=?,analysis_status=?,table_roles=?,"
+                "home_requirements=COALESCE(?,home_requirements),"
+                "extracted_text=COALESCE(?,extracted_text),"
+                "rule_drafting_status=CASE WHEN ? IS NOT NULL THEN 'drafted' ELSE rule_drafting_status END,"
+                "last_reprocess_key=?,last_reprocess_result=? WHERE session_id=? AND id=?",
+                (
+                    revision, "reviewed" if pending == 0 and home_requirements is None and document["analysis_status"] == "reviewed"
+                    else "review_required", json.dumps(table_roles),
+                    json.dumps(home_requirements, ensure_ascii=False) if home_requirements is not None else None,
+                    extracted_text,
+                    json.dumps(home_requirements) if home_requirements is not None else None,
+                    reprocess_key, json.dumps(result, ensure_ascii=False), session_id, document_id,
+                ),
+            )
+            return result
 
     def document_path(self, session_id: str, document_id: str) -> Path:
         self._require_session(session_id)
@@ -698,6 +1023,10 @@ class Store:
         extracted_text: str | None = None,
         home_requirements: list[dict] | None = None,
         rule_drafting_status: str | None = None,
+        document_type: str | None = None,
+        classification_reason: str | None = None,
+        table_roles: list[str] | None = None,
+        layout_snapshot: dict | None = None,
     ) -> None:
         self._require_session(session_id)
         with self._db() as db:
@@ -705,7 +1034,11 @@ class Store:
                 "UPDATE documents SET analysis_status=?, review_issues=?, "
                 "extracted_text=COALESCE(?, extracted_text), "
                 "home_requirements=COALESCE(?, home_requirements), "
-                "rule_drafting_status=COALESCE(?, rule_drafting_status) "
+                "rule_drafting_status=COALESCE(?, rule_drafting_status), "
+                "document_type=COALESCE(?, document_type), "
+                "classification_reason=COALESCE(?, classification_reason), "
+                "table_roles=COALESCE(?, table_roles), "
+                "layout_snapshot=COALESCE(?, layout_snapshot) "
                 "WHERE session_id=? AND id=?",
                 (
                     status,
@@ -715,6 +1048,10 @@ class Store:
                     if home_requirements is not None
                     else None,
                     rule_drafting_status,
+                    document_type,
+                    classification_reason,
+                    json.dumps(table_roles) if table_roles is not None else None,
+                    json.dumps(layout_snapshot, ensure_ascii=False) if layout_snapshot is not None else None,
                     session_id,
                     document_id,
                 ),
@@ -865,7 +1202,7 @@ class Store:
             )
             home_document_rows = db.execute(
                 "SELECT id, filename, sha256, analysis_status, rule_drafting_status, "
-                "review_revision, home_requirements, extracted_text FROM documents "
+                "review_revision, home_requirements, extracted_text, document_type FROM documents "
                 "WHERE session_id=? ORDER BY created_at, id",
                 (session_id,),
             ).fetchall()
@@ -881,10 +1218,12 @@ class Store:
             catalog_document_ids = {
                 document["id"]
                 for document in home_document_rows
-                if is_school_catalog(
+                if document["document_type"] == "school_catalog" or (
+                    document["document_type"] == "other" and is_school_catalog(
                     candidates_by_document.get(document["id"], []),
                     filename=document["filename"],
                     extracted_text=document["extracted_text"],
+                    )
                 )
             }
             linked_sources = db.execute(
@@ -940,6 +1279,14 @@ class Store:
         for document in home_document_rows:
             if document["id"] in catalog_document_ids:
                 continue
+            if document["document_type"] not in {"home_rules", "other"}:
+                continue
+            if document["document_type"] == "other" and not (
+                document["home_requirements"] != "[]"
+                or "notice" in document["filename"].casefold()
+                or "簡章" in document["filename"]
+            ):
+                continue
             home_sources.append(
                 {
                     "document_id": document["id"],
@@ -983,10 +1330,21 @@ class Store:
         host_rules = [
             rule for rule in candidate_rules if isinstance(rule, dict) and rule.get("side") == "host"
         ]
+        home_notice_state = (
+            "missing" if not home_sources
+            else "review_ready" if any(source["rules_reviewed"] for source in home_sources)
+            and any(
+                rule.get("home_rule_classification") == "eligibility"
+                and rule.get("home_rule_classification_confirmed") is True
+                for rule in home_rules
+            )
+            else "uploaded_insufficient"
+        )
         return {
             "candidate": candidate,
             "home_rules": home_rules,
             "host_rules": host_rules,
+            "home_notice_state": home_notice_state,
             "evidence_state": {
                 "candidate_reviewed": candidate_reviewed,
                 "home_sources": home_sources,

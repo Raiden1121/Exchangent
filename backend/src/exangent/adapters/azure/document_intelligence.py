@@ -33,6 +33,7 @@ class DocumentPage(BaseModel):
     width: float | None = None
     height: float | None = None
     unit: str | None = None
+    text: str = ""
 
 
 class PdfLink(BaseModel):
@@ -230,6 +231,8 @@ def as_analyzed_document(result: Any) -> AnalyzedDocument:
                 width=_field(page, "width"),
                 height=_field(page, "height"),
                 unit=_field(page, "unit"),
+                text="\n".join(str(_field(line, "content", "") or "")
+                               for line in (_field(page, "lines", ()) or ())).strip(),
             )
             for index, page in enumerate(pages, start=1)
         ],

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   getExplorationJob,
   getExplorationRanking,
+  saveSchoolSelection,
   startExploration,
   updateExplorationWeights,
   type ExplorationJobResponse,
@@ -41,6 +42,20 @@ const factLabels: Record<string, string> = {
   support_services: '學生支援',
 }
 
+const activityLabels: Record<string, string> = {
+  material: '已保存資料', school_search: '搜尋學校頁面', source_review: '核對來源',
+  city: '確認校區城市', city_budget: '查找城市生活費', summary: '中文摘要', result: '探索結果',
+}
+
+function activityStatusLabel(status: string, detail: string): string {
+  if (status === 'running') return '處理中'
+  if (status === 'failed') return '失敗'
+  if (status === 'partial') return '部分資料'
+  if (status === 'missing') return '未找到'
+  if (status === 'skipped') return /重用|快取|已保存/.test(detail) ? '重用結果' : '已略過'
+  return '已完成'
+}
+
 const activeJobStatuses = new Set(['queued', 'running'])
 const POLL_INTERVAL_MS = 3000
 const pendingStarts = new Map<string, ReturnType<typeof startExploration>>()
@@ -73,10 +88,6 @@ function responseError(status: number | null): string {
   return '目前無法讀取探索結果，請稍後重試。'
 }
 
-function percent(value: number | null): string {
-  return value === null ? '未知' : `${Math.round(value * 100)}%`
-}
-
 function factSource(fact: ExplorationSchoolFact): string {
   const parts = [fact.source_title]
   if (fact.document_year) parts.push(`資料年份：${fact.document_year}`)
@@ -85,24 +96,26 @@ function factSource(fact: ExplorationSchoolFact): string {
   return parts.join(' · ')
 }
 
-function hostWarning(school: RankedExplorationSchool): string[] {
-  if (school.host_status.status !== 'restriction_mismatch') return []
-  return school.host_status.reasons.map((item) =>
-    typeof item === 'string' ? item : item.reason ?? school.host_status.label,
-  )
-}
-
 function displayPreferenceKey(key: string): string {
   return preferenceLabels[key] ?? key
 }
 
-function ProgressSummary({ job }: { job: ExplorationJobResponse | null }) {
+function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJobResponse | null; homeRulesMissing?: boolean }) {
   if (!job) return <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>
   const total = job.total_schools
   const processed = Math.min(job.processed_schools, total)
   const active = activeJobStatuses.has(job.status)
-  const hasGaps = job.gaps.length > 0 || job.status === 'partial' || job.status === 'failed'
+  const hasGaps = job.status === 'partial' || job.status === 'failed' || job.outcomes.some(
+    (outcome) => outcome.research_status === 'no_verified_facts' || outcome.research_status === 'research_failed',
+  )
   const outcomeCounts = { researched: 0, no_verified_facts: 0, research_failed: 0 }
+  const searching = job.outcomes.filter((outcome) => outcome.research_status === 'searching')
+  const publicPagesRead = job.outcomes.reduce((sum, outcome) => sum + (outcome.public_source_count ?? 0), 0)
+  const current = searching[0]
+    ?? job.outcomes.find((outcome) => outcome.current_activity?.status === 'running')
+    ?? job.outcomes.find((outcome) => outcome.current_activity?.status === 'failed')
+    ?? job.outcomes.find((outcome) => outcome.current_activity)
+  const currentStage = current?.current_activity
   job.outcomes.forEach(({ research_status }) => {
     if (research_status === 'researched') outcomeCounts.researched += 1
     if (research_status === 'no_verified_facts') outcomeCounts.no_verified_facts += 1
@@ -114,12 +127,34 @@ function ProgressSummary({ job }: { job: ExplorationJobResponse | null }) {
     outcomeCounts.research_failed > 0 ? `${outcomeCounts.research_failed} 所搜尋失敗` : null,
   ].filter(Boolean).join('、')
   return (
-    <div className="exploration-progress" aria-label="探索進度">
+    <div className="exploration-progress exploration-live-panel" aria-label="Agent 探索進度" aria-live="polite">
       <div className="exploration-progress-heading">
-        <strong>{active ? '正在自動整理已選學校' : hasGaps ? '探索完成，部分資料仍有缺口' : '已完成已選學校探索'}</strong>
+        <strong>{active ? 'Agent 正在整理學校資訊' : hasGaps ? '學校資訊已整理，部分資料仍有缺口' : homeRulesMissing ? '偏好探索排序已就緒；本校資格待核對' : '已完成已選學校探索'}</strong>
         <span>{processed} / {total} 所學校</span>
       </div>
       <progress aria-label="學校探索進度" value={processed} max={Math.max(total, 1)} />
+      <p className="exploration-live-current"><strong>{active ? '目前處理' : '最後處理'}：</strong>{current?.school_name ?? (active ? '正在準備下一所學校' : '全部已處理')}
+        {currentStage && <> · <strong>{activityLabels[currentStage.stage] ?? currentStage.stage}</strong> · {activityStatusLabel(currentStage.status, currentStage.detail)}：{currentStage.detail}</>}
+      </p>
+      <p>已核對 {publicPagesRead} 個公開頁面 · 已處理 {processed} / {total} 所</p>
+      {active && searching.length > 0 && <p role="status">
+        {searching.length} 所學校正在搜尋；已讀取 {publicPagesRead} 個公開學校頁面。上方進度只計算已完成的學校。
+      </p>}
+      {active && searching.length > 0 && <ul className="exploration-active-schools" aria-live="polite">
+        {searching.map((outcome) => <li key={outcome.school_id}>
+          <details open>
+            <summary><strong>{outcome.school_name} 的即時階段</strong>：{outcome.current_activity?.detail ?? '正在準備這所學校的資料。'}</summary>
+            <ol className="exploration-stage-track">
+              {(outcome.activity ?? []).filter((item) => item.stage !== 'result').slice(-5).map((item) => (
+                <li key={item.stage} className={item.status === 'running' ? 'exploration-stage-running' : ''}>
+                  <span>{activityLabels[item.stage] ?? item.stage} · {activityStatusLabel(item.status, item.detail)}</span>
+                  <small>{item.detail}</small>
+                </li>
+              ))}
+            </ol>
+          </details>
+        </li>)}
+      </ul>}
       <p>每批最多 {job.batch_size} 所；Step 2 的完整選校清單會自動處理。</p>
       {hasGaps && <p className="exploration-research-summary" role="status">
         {outcomeSummary || '部分學校的介紹資料尚未取得；已找到的內容仍可查看。'}
@@ -144,119 +179,51 @@ function SchoolFactView({ fact }: { fact: ExplorationSchoolFact }) {
   )
 }
 
-function RankedSchoolCard({
-  school,
-  onSelectSchool,
-  researchStatus,
-  homeRulesMissing = false,
-}: {
+function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggle }: {
   school: RankedExplorationSchool
-  onSelectSchool: ExplorationRankingProps['onSelectSchool']
-  researchStatus?: ExplorationJobResponse['outcomes'][number]['research_status']
-  homeRulesMissing?: boolean
+  researchOutcome?: ExplorationJobResponse['outcomes'][number]
+  selected: boolean
+  disabled: boolean
+  onToggle: (schoolId: string) => void
 }) {
-  const [introOpen, setIntroOpen] = useState(false)
-  const warnings = hostWarning(school)
-  const matches = school.preference_matches
-  const facts = school.facts
-  const usableFacts = facts.filter((fact) => fact.status === 'usable')
-  const summaryFacts = [
-    ...['overview', 'living_cost', 'student_life']
-      .map((field) => usableFacts.find((fact) => fact.field === field) ?? facts.find((fact) => fact.field === field))
-      .filter((fact): fact is ExplorationSchoolFact => Boolean(fact)),
-    ...facts.filter((fact) => !['overview', 'living_cost', 'student_life'].includes(fact.field)),
-  ].slice(0, 3)
-  const allReasons = [...school.mismatch_reasons, ...school.unknown_reasons]
-  const homeUnknown = school.home_status === 'unknown'
-  const sourceWarnings = school.source_warnings.filter((warning) => !warning.includes('資料年份不明或已過期'))
-  return (
-    <article
-      className={`exploration-card${warnings.length ? ' exploration-card-host-warning' : ''}`}
-      aria-label={`${school.school_name}，${school.country}${school.rank ? `，第 ${school.rank} 名` : ''}`}
-    >
-      <div className="exploration-card-heading">
-        <div>
-          <p className="exploration-area">地區：{school.country || '尚無資料'}</p>
-          <h3>{school.school_name}</h3>
-        </div>
-        {school.rank !== null && <span className="exploration-rank">第 {school.rank} 名</span>}
-      </div>
-      {researchStatus === 'pending' && <p className="exploration-research-status">學校介紹：待搜尋</p>}
-      {researchStatus === 'searching' && <p className="exploration-research-status" role="status">學校介紹：搜尋中</p>}
-      {researchStatus === 'researched' && <p className="exploration-research-status">學校介紹：已有可核對資料</p>}
-      {researchStatus === 'no_verified_facts' && <p className="exploration-research-status">學校介紹：沒有可核對資料</p>}
-      {researchStatus === 'research_failed' && <p className="exploration-research-status">學校介紹：搜尋失敗</p>}
-
-      {homeUnknown && !homeRulesMissing && <div className="exploration-home-unknown" role="status">
-        <strong>本校資格尚待核對，暫不列入排名</strong>
-        <p>{school.supplemental_prompts[0] ?? school.unknown_reasons.find((reason) => reason.includes('本校')) ?? '缺少可核對的本校資格資料。'}</p>
-      </div>}
-
-      {warnings.length > 0 && (
-        <div className="host-restriction-warning" role="alert" aria-label="交換校限制不符">
-          <strong>交換校官方限制不符；此警示不改變本校初排名次</strong>
-          <ul>{warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul>
-        </div>
-      )}
-
-      {!homeUnknown && <div className="exploration-card-metrics">
-        <span>資料覆蓋度：{percent(school.coverage)}</span>
-        <span>{school.score === null ? '適配分數：未知' : `適配分數：約 ${Math.round(school.score * 100)} / 100`}</span>
-      </div>}
-      {school.programs.length > 0 && (
-        <p className="exploration-programs"><strong>{homeUnknown ? '已選方案：' : '符合方案：'}</strong>{school.programs.map((program) => program.candidate.program || '方案資料待補').join('、')}</p>
-      )}
-
-      {!homeUnknown && <div className="exploration-reasons">
-        <strong>適配原因與資料狀態</strong>
-        {matches.length > 0 ? (
-          <ul>
-            {matches.map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`} className={`preference-${match.status}`}>
-              <span>{match.status === 'matched' ? '符合' : match.status === 'not_matched' ? '明確不吻合' : '尚無資料'}：</span> {match.explanation || `${displayPreferenceKey(match.key)} · ${match.value}`}
-            </li>)}
-          </ul>
-        ) : <p>目前沒有已確認偏好可供比較。</p>}
-        {allReasons.length > 0 && <ul>{allReasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul>}
-      </div>}
-
-      {school.administrative_todos.length > 0 && <div className="administrative-todos">
-        <strong>行政待辦（不阻擋初排）</strong>
-        <ul>{school.administrative_todos.map((todo, index) => <li key={`${todo.requirement.field ?? 'todo'}-${index}`}>
-          {todo.citation.excerpt || todo.requirement.field || '待辦事項'}
-        </li>)}</ul>
-      </div>}
-
-      {summaryFacts.length > 0 && <ul className="exploration-intro-facts">
-        {summaryFacts.map((fact) => <li key={fact.id}>
-          <strong>{factLabels[fact.field] ?? fact.field}</strong>
-          {fact.status === 'conflict' && <span className="fact-warning">資料互相衝突</span>}
-          <p>{fact.value}</p>
-          <small>{fact.source_url
-            ? <a href={fact.source_url} target="_blank" rel="noreferrer">{factSource(fact)}</a>
-            : factSource(fact)}</small>
-        </li>)}
-      </ul>}
-      {!usableFacts.some((fact) => fact.field === 'living_cost') && <p className="exploration-cost-unknown">生活費概況：目前沒有可確認的費用資料。</p>}
-      {facts.length === 0 && (researchStatus === 'no_verified_facts' || !researchStatus) && <p className="exploration-no-facts">目前沒有可引用的學校介紹資料；系統不會用推測補內容。</p>}
-      {sourceWarnings.map((warning, index) => <p className="exploration-warning" key={`${index}-${warning}`}>{warning}</p>)}
-
-      <div className="exploration-card-actions">
-        <button className="secondary-button" type="button" aria-expanded={introOpen} onClick={() => setIntroOpen((value) => !value)}>
-          {introOpen ? '收合學校介紹' : '查看學校介紹'}
-        </button>
-        <button type="button" onClick={() => onSelectSchool({ schoolId: school.school_id, schoolName: school.school_name })}>
-          查看學校詳情
-        </button>
-      </div>
-      {introOpen && <section className="exploration-full-intro" aria-label={`${school.school_name}完整介紹`}>
-        <h4>學校介紹與來源</h4>
-        {facts.length > 0
-          ? <ul>{facts.map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>
-          : <p>目前沒有可引用的學校介紹資料；請稍後補查公開資料。</p>}
-        {sourceWarnings.length > 0 && <div><strong>資料提醒</strong><ul>{sourceWarnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></div>}
-      </section>}
-    </article>
-  )
+  const intro = school.summary?.sentences.slice(0, 3).map((sentence) => sentence.text.trim()).join('')
+    || school.facts.find((fact) => fact.field === 'overview' && fact.status === 'usable')?.value
+    || '目前尚無可核對的中文學校簡介。'
+  const reasons = school.preference_matches.filter((match) => match.status === 'matched').slice(0, 2)
+  const cost = school.cost_evidence
+  const monthlyBudget = school.school_cost?.monthly_budget
+  const firstPrice = school.school_cost?.partial_prices[0]
+  const cityIndex = school.school_cost?.city_index
+  return <article className="exploration-card exploration-compare-card" aria-label={`${school.school_name}，${school.country}${school.rank ? `，第 ${school.rank} 名` : ''}`}>
+    <div className="exploration-card-heading">
+      <div><p className="exploration-area">{school.city ? `${school.city} · ` : ''}{school.country}</p><h3>{school.school_name}</h3></div>
+      {school.rank !== null && <span className="exploration-rank">第 {school.rank} 名</span>}
+    </div>
+    <div className="exploration-compare-meta">
+      <span>{school.home_status === 'met' ? '本校條件初步符合' : school.home_status === 'unknown' ? '本校資格待核對' : '本校條件不符'}</span>
+      {school.score !== null && <span>偏好適配約 {Math.round(school.score * 100)} / 100</span>}
+    </div>
+    <p className="exploration-card-intro">{intro.slice(0, 210)}{intro.length > 210 ? '…' : ''}</p>
+    <p><strong>主要適配原因：</strong>{reasons.length ? reasons.map((reason) => reason.explanation).join('；') : '目前沒有可核對的適配原因。'}</p>
+    <p className="exploration-card-cost"><strong>生活費資料：</strong>{school.monthly_cost
+      ? `${school.monthly_cost.currency} ${school.monthly_cost.lower}–${school.monthly_cost.upper}／月（${school.monthly_cost.source_scope === 'city_reference' ? '城市參考' : '學校資料'}）`
+      : monthlyBudget ? `${monthlyBudget.currency} ${monthlyBudget.lower}–${monthlyBudget.upper}／月（${monthlyBudget.document_year ? '資料較舊，僅供參考' : '年份未明，僅供參考'}）`
+      : cost?.reason ?? '尚無可比較的完整月生活費。'}</p>
+    {firstPrice ? <p className="exploration-partial-cost">部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}</p>
+      : cost?.status === 'partial' && cost.partial_facts.length > 0 && <p className="exploration-partial-cost">參考價格：{cost.partial_facts[0].value.slice(0, 100)}{cost.partial_facts[0].value.length > 100 ? '…' : ''}</p>}
+    {cityIndex && <p className="exploration-city-index">相對消費指標 {cityIndex.value}（{cityIndex.baseline}，{cityIndex.includes_rent ? '含房租' : '不含房租'}；{cityIndex.period}）。此指標不是月花費。</p>}
+    <details className="exploration-activity" tabIndex={0}><summary>查看資料與探索紀錄</summary>
+      {intro.length > 210 && <p>{intro}</p>}
+      {school.facts.length > 0 && <ul>{school.facts.filter((fact) => fact.status !== 'stale').map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>}
+      {researchOutcome?.activity?.length ? <ol>{researchOutcome.activity.map((item) => <li key={item.stage}>
+        <strong>{activityLabels[item.stage] ?? item.stage}</strong> · {activityStatusLabel(item.status, item.detail)}：{item.detail}
+      </li>)}</ol> : <p>尚無探索紀錄。</p>}
+    </details>
+    <label className="exploration-select-label">
+      <input type="checkbox" checked={selected} disabled={disabled && !selected} onChange={() => onToggle(school.school_id)} />
+      {selected ? '已選擇深入研究' : '選入 Step 5 深入研究'}
+    </label>
+  </article>
 }
 
 export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHomeFacts, onSupplementHomeRules, onExplorationStart }: ExplorationRankingProps) {
@@ -266,6 +233,10 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
   const [weights, setWeights] = useState<Record<string, number>>({})
   const [showAll, setShowAll] = useState(false)
   const [showAllUnknown, setShowAllUnknown] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [selectionRevision, setSelectionRevision] = useState(0)
+  const [researchedIds, setResearchedIds] = useState<string[]>([])
+  const [savingSelection, setSavingSelection] = useState(false)
   const [starting, setStarting] = useState(false)
   const [savingWeights, setSavingWeights] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -370,6 +341,15 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         if (result.ok) {
           setRanking(result.data)
           rankingRef.current = result.data
+          if (result.data.selection?.selection_version === result.data.selection_version) {
+            setSelectedIds(result.data.selection.school_ids)
+            setSelectionRevision(result.data.selection.revision)
+            setResearchedIds(result.data.selection.researched_school_ids)
+          } else {
+            setSelectedIds([])
+            setSelectionRevision(0)
+            setResearchedIds(result.data.selection?.researched_school_ids ?? [])
+          }
           setWeights(result.data.weights)
           pendingWeightsRef.current = result.data.weights
           setError(null)
@@ -435,24 +415,55 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
     }, 150)
   }
 
+  function toggleSchool(schoolId: string) {
+    setSelectedIds((current) => current.includes(schoolId)
+      ? current.filter((id) => id !== schoolId)
+      : current.length < 5 && new Set([...researchedIds, ...current, schoolId]).size <= 5
+        ? [...current, schoolId] : current)
+  }
+
+  async function confirmSelection() {
+    if (!sessionId || !ranking || !selectedIds.length || savingSelection) return
+    setSavingSelection(true)
+    const result = await saveSchoolSelection(sessionId, ranking.selection_version, selectionRevision, selectedIds)
+    setSavingSelection(false)
+    if (!result.ok) {
+      setError('選校版本或五校名額已更新，請重新載入 Step 4 後再試。')
+      return
+    }
+    setSelectionRevision(result.data.revision)
+    setResearchedIds(result.data.researched_school_ids)
+    const first = ranking.all.find((school) => school.school_id === selectedIds[0])
+      ?? ranking.unknown.find((school) => school.school_id === selectedIds[0])
+    if (first) onSelectSchool({ schoolId: first.school_id, schoolName: first.school_name })
+  }
+
   const rankedSchools = ranking ? (showAll ? ranking.all : ranking.top10) : []
   const unknownSchools = ranking ? (showAllUnknown ? ranking.unknown : ranking.unknown.slice(0, 10)) : []
   const hasAdditionalSchools = Boolean(ranking && ranking.all.length > ranking.top10.length)
   const isProvisional = Boolean(ranking?.provisional || (job && activeJobStatuses.has(job.status)))
-  const homeRulesMissing = Boolean(ranking?.home_rules_missing)
-  const outcomesBySchool = new Map(job?.outcomes.map((outcome) => [outcome.school_id, outcome.research_status]) ?? [])
+  const homeRulesMissing = ranking?.ranking_mode === 'preference_exploration' || Boolean(ranking?.home_rules_missing)
+  const outcomesBySchool = new Map(job?.outcomes.map((outcome) => [outcome.school_id, outcome]) ?? [])
 
   return (
     <section className="exploration-ranking-panel" aria-labelledby="exploration-ranking-heading">
-      <h2 id="exploration-ranking-heading">初步符合本校條件的適配排名</h2>
-      <p className="exploration-disclaimer">此排名依已核對的本校條件與已確認偏好初步整理，尚不代表交換校已核准或正式可申請。</p>
-      {isProvisional && !homeRulesMissing && <p className="provisional-ranking" role="status">暫時排名：研究仍在進行，未知資料暫以 0 分計；完成後會更新。</p>}
+      <h2 id="exploration-ranking-heading">學校簡介與選校比較</h2>
+      <p className="exploration-disclaimer">{homeRulesMissing
+        ? ranking?.score_enabled
+          ? '依 Step 3 已確認偏好整理探索順序；每所學校的本校申請資格仍待公告核對。'
+          : ranking?.preferences.length
+            ? '已記錄偏好，但目前沒有足夠資料可比較；先依穩定順序列出學校，本校申請資格仍待核對。'
+            : '目前沒有已確認偏好，先依穩定順序列出學校；本校申請資格仍待公告核對。'
+        : '先依本校條件初篩，再依已確認偏好比較；仍須核對交換校限制。'}</p>
+      {isProvisional && <p className="provisional-ranking" role="status">探索正在進行，資料與排序會逐校更新。</p>}
       {homeRulesMissing && <div className="exploration-home-rules-callout" role="status">
-        <strong>尚缺本校資格公告，暫不產生排名</strong>
-        <p>學校介紹會隨搜尋結果逐校出現。提供本校資格公告後，系統才能依可核對的規則產生前 10 名。</p>
+        <strong>{ranking?.score_enabled ? '偏好探索排序' : '學校清單'} · 本校資格待核對</strong>
+        <p>{ranking?.home_rules_missing
+          ? '缺少申請者所屬大學的交換甄選公告。此順序只比較偏好，不能視為符合申請資格；補充公告後會改為本校條件初排。'
+          : '本校交換甄選公告已上傳，但資格條款尚未完成核對。此順序只比較偏好，不能視為符合申請資格；確認條款後會改為本校條件初排。'}</p>
         <button type="button" onClick={onSupplementHomeRules ?? onSupplementHomeFacts}>補充本校資格公告</button>
       </div>}
-      {job && <ProgressSummary job={job} />}
+      {job && <ProgressSummary job={job} homeRulesMissing={homeRulesMissing} />}
       {starting && <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>}
       {error && <p className="exploration-error" role="alert">{error}</p>}
       {error && <button type="button" onClick={() => {
@@ -473,7 +484,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         })
       }}>{startConflict ? '重新載入排名' : '重新嘗試探索'}</button>}
 
-      {ranking && !homeRulesMissing && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
+      {ranking && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
         <legend>調整已確認偏好的重要程度</legend>
         <p>使用鍵盤方向鍵或滑桿設定 0–5；調整只重算此排名，不會重新搜尋資料。</p>
         {ranking.preferences.map((preference) => <label key={preference.id}>
@@ -494,20 +505,20 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
       </fieldset>}
 
       {ranking && <div className="exploration-results">
-        {!homeRulesMissing && <div className="exploration-list-heading">
-          <h3>{showAll ? `完整排名（${ranking.all.length} 所）` : `前 10 名（${ranking.top10.length} 所）`}</h3>
+        <div className="exploration-list-heading">
+          <h3>{showAll ? `完整清單（${ranking.all.length} 所）` : ranking.score_enabled ? `前 10 名（${ranking.top10.length} 所）` : `學校清單（${ranking.top10.length} 所）`}</h3>
           {hasAdditionalSchools && <button className="secondary-button" type="button" aria-expanded={showAll} onClick={() => setShowAll((value) => !value)}>
-            {showAll ? '收合完整排名' : `查看完整排名（${ranking.all.length}）`}
+            {showAll ? `收合完整${ranking.score_enabled ? '排名' : '清單'}` : `查看完整${ranking.score_enabled ? '排名' : '清單'}（${ranking.all.length}）`}
           </button>}
-        </div>}
-        {!homeRulesMissing && (rankedSchools.length > 0
-          ? <div className="exploration-school-list">{rankedSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchStatus={outcomesBySchool.get(school.school_id)} onSelectSchool={onSelectSchool} />)}</div>
-          : <p>目前沒有初步符合本校條件的學校。</p>)}
+        </div>
+        {rankedSchools.length > 0
+          ? <div className="exploration-school-list">{rankedSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchOutcome={outcomesBySchool.get(school.school_id)} selected={selectedIds.includes(school.school_id)} disabled={selectedIds.length >= 5 || new Set([...researchedIds, ...selectedIds, school.school_id]).size > 5} onToggle={toggleSchool} />)}</div>
+          : <p>目前沒有可列出的學校。</p>}
 
         {ranking.unknown.length > 0 && <section className="exploration-unknown" aria-labelledby="exploration-unknown-heading">
-          <h3 id="exploration-unknown-heading">{homeRulesMissing ? `已選學校介紹（共 ${ranking.unknown.length} 所）` : `已選學校介紹（本校資格待核對，共 ${ranking.unknown.length} 所）`}</h3>
-          <p>仍可先查看已找到的學校資訊；本校資格尚未核對完成，這些學校不列入適配排名。</p>
-          <div className="exploration-school-list">{unknownSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchStatus={outcomesBySchool.get(school.school_id)} homeRulesMissing={homeRulesMissing} onSelectSchool={onSelectSchool} />)}</div>
+          <h3 id="exploration-unknown-heading">本校資格待核對（共 {ranking.unknown.length} 所）</h3>
+          <p>這些學校目前沒有足夠本校資格證據，可先閱讀學校簡介。</p>
+          <div className="exploration-school-list">{unknownSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchOutcome={outcomesBySchool.get(school.school_id)} selected={selectedIds.includes(school.school_id)} disabled={selectedIds.length >= 5 || new Set([...researchedIds, ...selectedIds, school.school_id]).size > 5} onToggle={toggleSchool} />)}</div>
           {ranking.unknown.length > 10 && <button type="button" className="secondary-button" aria-expanded={showAllUnknown} onClick={() => setShowAllUnknown((value) => !value)}>
             {showAllUnknown ? '收合學校介紹' : `查看全部待核對學校（${ranking.unknown.length}）`}
           </button>}
@@ -523,6 +534,14 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
           </li>)}</ul>
         </section>}
       </div>}
+      {ranking && <aside className="exploration-selection-tray" aria-label="已選學校">
+        <strong>已選 {selectedIds.length}／5</strong>
+        <div className="exploration-selected-pills">{selectedIds.map((id) => {
+          const school = [...ranking.all, ...ranking.unknown].find((item) => item.school_id === id)
+          return <button key={id} type="button" onClick={() => toggleSchool(id)} aria-label={`移除 ${school?.school_name ?? id}`}>{school?.school_name ?? id} ×</button>
+        })}</div>
+        <button type="button" disabled={!selectedIds.length || savingSelection} onClick={() => void confirmSelection()}>{savingSelection ? '正在保存選校…' : '確認選校，進入 Step 5'}</button>
+      </aside>}
     </section>
   )
 }

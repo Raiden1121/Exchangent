@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 from collections.abc import Callable
@@ -115,22 +116,73 @@ class OfficialPageReader:
             if content_type == "text/plain":
                 title = parsed.hostname or "Official page"
                 text = " ".join(html_or_text.split())
+                document_year = None
             else:
                 soup = BeautifulSoup(html_or_text, "html.parser")
+                document_year = None
+                for key in ("article:modified_time", "dateModified", "datePublished", "article:published_time"):
+                    metadata = soup.find("meta", attrs={"property": key}) or soup.find("meta", attrs={"name": key})
+                    if metadata:
+                        match = re.match(r"^(20\d{2})[-/]\d{2}[-/]\d{2}", str(metadata.get("content") or ""))
+                        if match:
+                            document_year = match.group(1)
+                            break
                 for element in soup(["script", "style", "noscript", "svg", "iframe", "form"]):
                     element.decompose()
                 title = " ".join(soup.title.get_text(" ", strip=True).split()) if soup.title else "Official page"
                 text = " ".join(soup.get_text(" ", strip=True).split())
             if not text:
                 raise PageReadError("empty_page", "Official page contained no readable text.", retry_search=True)
-            return {
+            result = {
                 "canonical_url": current,
                 "final_url": current,
                 "title": title[:300],
                 "text": text[:2_000_000],
                 "content_type": content_type,
             }
+            if document_year:
+                result["document_year"] = document_year
+            return result
         raise PageReadError("redirect_limit", "Page exceeded the redirect limit.", retry_search=True)
+
+    def read_binary(self, url: str, *, content_type: str = "application/pdf") -> dict:
+        """Use the same pinned DNS, TLS, redirect and byte limits for a binary source."""
+        try:
+            current = canonicalize_https_url(url)
+        except ValueError as exc:
+            raise PageReadError("unsafe_url", str(exc)) from exc
+        original = urlsplit(current)
+        for redirect_count in range(self.max_redirects + 1):
+            parsed = urlsplit(current)
+            if parsed.hostname != original.hostname or parsed.port != original.port:
+                raise PageReadError("domain_mismatch", "Source redirected to a different host.")
+            addresses = self._public_addresses(parsed.hostname, parsed.port or 443)
+            try:
+                status, headers, body = self.fetcher(current, addresses[0], self.timeout_seconds, self.max_bytes)
+            except PageReadError:
+                raise
+            except TimeoutError as exc:
+                raise PageReadError("timeout", "The official source timed out.", retry_search=True) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                raise PageReadError("network_error", "The official source could not be read.", retry_search=True) from exc
+            if status in {301, 302, 303, 307, 308}:
+                location = _header(headers, "location")
+                if not location or redirect_count >= self.max_redirects:
+                    raise PageReadError("redirect_limit", "Source exceeded the redirect limit.", retry_search=True)
+                try:
+                    current = canonicalize_https_url(urljoin(current, location))
+                except ValueError as exc:
+                    raise PageReadError("unsafe_redirect", "Source redirected away from HTTPS.") from exc
+                continue
+            if status < 200 or status >= 300:
+                raise PageReadError("http_error", f"Official source returned HTTP {status}.", retry_search=True)
+            if len(body) > self.max_bytes:
+                raise PageReadError("page_too_large", "Official source exceeded the configured size limit.", retry_search=True)
+            actual_type = _header(headers, "content-type").split(";", 1)[0].strip().lower()
+            if actual_type != content_type:
+                raise PageReadError("unsupported_content_type", "Official source is not the expected file type.")
+            return {"final_url": current, "body": body, "content_type": actual_type}
+        raise PageReadError("redirect_limit", "Source exceeded the redirect limit.", retry_search=True)
 
     def _public_addresses(self, hostname: str | None, port: int) -> list[str]:
         if not hostname:

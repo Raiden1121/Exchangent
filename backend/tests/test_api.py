@@ -581,7 +581,7 @@ def test_enabled_upload_returns_review_drafts_and_deduplicates_analysis(
 
     assert first.status_code == duplicate.status_code == 201
     assert first.json()["status"] == duplicate.json()["status"] == "review_required"
-    assert first.json()["rule_drafting_status"] == "unavailable"
+    assert first.json()["rule_drafting_status"] == "not_applicable"
     assert first.json()["home_requirements"] == []
     assert first.json()["candidates"][0]["name"] == "National Taiwan University"
     assert duplicate.json()["candidates"] == first.json()["candidates"]
@@ -610,6 +610,205 @@ def test_enabled_upload_without_a_table_returns_manual_review_state(
     assert response.json()["status"] == "needs_manual_review"
     assert response.json()["candidates"] == []
     assert response.json()["review_issues"]
+
+
+def test_notice_with_schedule_table_is_classified_without_candidates(
+    session_client, make_pdf, monkeypatch
+):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    monkeypatch.setattr(
+        document_intelligence,
+        "analyze_pdf",
+        lambda _: {
+            "content": "交換學生甄選簡章 申請資格",
+            "tables": [{
+                "row_count": 2,
+                "column_count": 2,
+                "cells": [
+                    {"row_index": 0, "column_index": 0, "content": "項目", "kind": "columnHeader"},
+                    {"row_index": 0, "column_index": 1, "content": "時間", "kind": "columnHeader"},
+                    {"row_index": 1, "column_index": 0, "content": "繳交文件", "bounding_regions": [{"page_number": 1}]},
+                    {"row_index": 1, "column_index": 1, "content": "10 月 22 日", "bounding_regions": [{"page_number": 1}]},
+                ],
+                "bounding_regions": [{"page_number": 1}],
+            }],
+        },
+    )
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("116exchangenotice.pdf", make_pdf(), "application/pdf")},
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["document_type"] == "home_rules"
+    assert body["candidate_count"] == 0
+    assert body["candidates"] == []
+    assert store.get_documents(session_id)[0]["layout_snapshot"]["tables"]
+
+
+def test_real_notice_upload_keeps_page_six_rules_pending_review(session_client, monkeypatch):
+    from pathlib import Path
+
+    client, _ = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    monkeypatch.setattr(config, "get_settings", _enabled_test_settings)
+    monkeypatch.setattr(
+        document_intelligence, "analyze_pdf",
+        lambda _: {"content": "交換學生甄選簡章", "tables": []},
+    )
+    content = (Path(__file__).resolve().parents[2] / "docs/116exchangenotice.pdf").read_bytes()
+    response = client.post(
+        f"/api/sessions/{session_id}/documents",
+        files={"file": ("116exchangenotice.pdf", content, "application/pdf")},
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["document_type"] == "home_rules"
+    assert body["home_notice_state"] == "uploaded_insufficient"
+    assert any(rule["evidence"]["page"] == 6 for rule in body["home_requirements"])
+    assert all(rule["home_rule_classification"] != "eligibility" for rule in body["home_requirements"])
+
+
+def test_real_notice_review_accepts_exact_pdf_page_quotes_when_layout_is_markdown(session_client):
+    from pathlib import Path
+    from exangent.services.home_document_rules import draft_home_sections, pdf_page_sections
+
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    content = (Path(__file__).resolve().parents[2] / "docs/116exchangenotice.pdf").read_bytes()
+    notice = store.add_document(session_id, "116exchangenotice.pdf", content, page_count=9)
+    rules = draft_home_sections(pdf_page_sections(content), "116exchangenotice.pdf").requirements
+    store.set_document_analysis(
+        session_id, notice["id"], "review_required", [], document_type="home_rules",
+        extracted_text="<table><tr><td>申請表</td></tr></table>",
+        home_requirements=[rule.model_dump(mode="json") for rule in rules],
+    )
+    response = client.put(
+        f"/api/sessions/{session_id}/documents/{notice['id']}/review",
+        json={"candidates": [], "home_requirements": [rule.model_dump(mode="json") for rule in rules]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "reviewed"
+
+
+def test_school_material_requires_matching_reviewed_school_link(session_client, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    catalog = store.add_document(session_id, "catalog.pdf", make_pdf(), page_count=1)
+    store.set_document_analysis(session_id, catalog["id"], "reviewed", [], document_type="school_catalog")
+    store.save_candidates(session_id, catalog["id"], [{
+        "id": "copernicus", "name": "Nicolaus Copernicus University", "country": "Poland",
+        "home_reviewed": True, "document_id": catalog["id"], "source_page": 1,
+    }])
+    material = store.add_document(session_id, "factsheet.pdf", make_pdf(2) + b"different", page_count=2)
+    store.set_document_analysis(
+        session_id, material["id"], "review_required", [],
+        document_type="school_material", extracted_text="Nicolaus Copernicus University Poland housing",
+        layout_snapshot={"pages": [
+            {"page_number": 1, "text": "Nicolaus Copernicus University Poland housing"},
+            {"page_number": 2, "text": "University of Lyon France housing"},
+        ]},
+    )
+    endpoint = f"/api/sessions/{session_id}/documents/{material['id']}/school-links"
+    response = client.put(endpoint, json={
+        "expected_review_revision": 0,
+        "links": [{"school_id": "copernicus", "first_page": 1, "last_page": 1}],
+    })
+    assert response.status_code == 200
+    assert response.json()["links"][0]["school_id"] == "copernicus"
+    assert store.get_school_document_links(session_id, "copernicus")
+    wrong_page = client.put(endpoint, json={
+        "expected_review_revision": 1,
+        "links": [{"school_id": "copernicus", "first_page": 2, "last_page": 2}],
+    })
+    assert wrong_page.status_code == 422
+    listed = client.get(f"/api/sessions/{session_id}/documents").json()
+    assert next(item for item in listed if item["document_id"] == material["id"])["school_links"][0]["school_id"] == "copernicus"
+    stale = client.put(endpoint, json={"expected_review_revision": 0, "links": []})
+    assert stale.status_code == 409
+
+
+def test_candidate_context_distinguishes_uploaded_unresolved_notice_from_missing(session_client, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    catalog = store.add_document(session_id, "schools.pdf", make_pdf(), page_count=1)
+    store.set_document_analysis(session_id, catalog["id"], "reviewed", [], document_type="school_catalog")
+    store.save_candidates(session_id, catalog["id"], [{
+        "id": "school", "name": "Example University", "country": "France",
+        "home_reviewed": True, "document_id": catalog["id"], "source_page": 1,
+    }])
+    assert store.get_candidate_eligibility_context(session_id, "school")["home_notice_state"] == "missing"
+    notice = store.add_document(session_id, "notice.pdf", make_pdf(2) + b"notice", page_count=2)
+    store.set_document_analysis(
+        session_id, notice["id"], "review_required", [], document_type="home_rules",
+        home_requirements=[{
+            "side": "home", "field": "unparsed", "operator": "unparsed", "value": "60 分",
+            "evidence": {"kind": "home_pdf", "title": "notice.pdf", "page": 2, "excerpt": "60 分"},
+            "home_rule_classification": "unresolved", "home_rule_classification_confirmed": False,
+        }],
+    )
+    assert store.get_candidate_eligibility_context(session_id, "school")["home_notice_state"] == "uploaded_insufficient"
+
+
+def test_reprocess_catalog_reuses_layout_and_preserves_unique_reviewed_school(session_client, make_pdf):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document = store.add_document(session_id, "schools.pdf", make_pdf(), page_count=1)
+    layout = {
+        "content": "Partner University",
+        "tables": [{
+            "row_count": 2, "column_count": 3,
+            "cells": [
+                {"row_index": 0, "column_index": 0, "content": "Country", "kind": "columnHeader"},
+                {"row_index": 0, "column_index": 1, "content": "Partner University", "kind": "columnHeader"},
+                {"row_index": 0, "column_index": 2, "content": "Program", "kind": "columnHeader"},
+                {"row_index": 1, "column_index": 0, "content": "France", "bounding_regions": [{"page_number": 1}]},
+                {"row_index": 1, "column_index": 1, "content": "University A", "bounding_regions": [{"page_number": 1}]},
+                {"row_index": 1, "column_index": 2, "content": "Business", "bounding_regions": [{"page_number": 1}]},
+            ],
+            "bounding_regions": [{"page_number": 1}],
+        }],
+    }
+    store.set_document_analysis(
+        session_id, document["id"], "reviewed", [], document_type="school_catalog",
+        layout_snapshot=layout,
+    )
+    store.save_candidates(session_id, document["id"], [{
+        "id": "old-school", "name": "University A", "country": "France", "program": "Business",
+        "source_page": 1, "home_reviewed": True, "document_id": document["id"],
+    }])
+    endpoint = f"/api/sessions/{session_id}/documents/{document['id']}/reprocess"
+    first = client.post(endpoint, json={"expected_review_revision": 0})
+    assert first.status_code == 200, first.text
+    assert first.json()["preserved_selection_count"] == 1
+    assert first.json()["candidates"][0]["id"] == "old-school"
+    assert first.json()["candidates"][0]["home_reviewed"] is True
+    repeat = client.post(endpoint, json={"expected_review_revision": 0})
+    assert repeat.status_code == 200
+    assert repeat.json() == first.json()
+
+
+def test_reprocess_notice_refreshes_page_grounded_rules_without_new_upload(session_client):
+    from pathlib import Path
+
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    content = (Path(__file__).resolve().parents[2] / "docs/116exchangenotice.pdf").read_bytes()
+    notice = store.add_document(session_id, "116exchangenotice.pdf", content, page_count=9)
+    store.set_document_analysis(
+        session_id, notice["id"], "review_required", [], document_type="home_rules",
+        layout_snapshot={"content": "甄選簡章", "tables": []},
+    )
+    result = client.post(
+        f"/api/sessions/{session_id}/documents/{notice['id']}/reprocess",
+        json={"expected_review_revision": 0},
+    )
+    assert result.status_code == 200, result.text
+    stored = store.get_documents(session_id)[0]
+    assert any(rule["evidence"]["page"] == 6 for rule in stored["home_requirements"])
+    assert len(store.get_documents(session_id)) == 1
 
 
 def test_invalid_analysis_result_sets_failed_state_and_retry_recovers(
@@ -1301,6 +1500,18 @@ def _seed_recommendation_candidates(store, session_id, rows):
             }
         )
     store.save_document_review(session_id, document["id"], candidates, [], [])
+    notice = store.add_document(session_id, "home-notice.pdf", b"Applicants must be in year one or above.", page_count=1)
+    store.set_document_analysis(
+        session_id, notice["id"], "reviewed", [], document_type="home_rules",
+        rule_drafting_status="reviewed",
+        home_requirements=[{
+            "side": "home", "field": "year", "operator": "gte", "value": 1,
+            "mandatory": True, "home_rule_classification": "eligibility",
+            "home_rule_classification_confirmed": True,
+            "evidence": {"kind": "home_pdf", "title": "home-notice.pdf", "page": 1,
+                         "excerpt": "Applicants must be in year one or above."},
+        }],
+    )
 
     for row in rows:
         if row.get("with_host_source", True) is False:

@@ -95,6 +95,10 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
       setConfirmNotice('申請事實尚未儲存，請先儲存或還原。')
       return
     }
+    if (structured && state.draft.facts.language_tests.length === 0) {
+      setConfirmNotice('語言檢定為必填，請先在上方表格新增並儲存至少一筆檢定。')
+      return
+    }
     if (answer.trim()) {
       setConfirmNotice('輸入框還有未送出的文字，請先送出或清空，再確認目前資料。')
       return
@@ -171,6 +175,13 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
               {onRemovePreference && <button type="button" className="text-button" disabled={busy} onClick={() => void onRemovePreference(key)}>移除{preferenceLabels[key]}</button>}</div>
           </div>)}
         </div>}
+        {structured && state.draft.preference_draft.unresolved.length > 0 && (
+          <div className="advisor-preference-summary" role="status">
+            {state.draft.preference_draft.unresolved.map((item, index) => (
+              <p key={`${item}-${index}`}>待釐清的偏好：{item}。Agent 會接著詢問衡量方式；目前未納入 Step 4 計分。</p>
+            ))}
+          </div>
+        )}
 
         {state.service_error && <div className="advisor-retry-notice" role="alert">
           <p>{state.service_error.message} 訪談仍停在原題，回答尚未算入完成回合。</p>

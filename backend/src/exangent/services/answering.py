@@ -107,6 +107,7 @@ class AnsweringService:
         citation = {
             "label": label,
             "evidence_id": evidence_id,
+            "source_id": evidence.get("source_id"),
             "kind": evidence["kind"],
             "title": evidence["title"],
             "excerpt": evidence["excerpt"],

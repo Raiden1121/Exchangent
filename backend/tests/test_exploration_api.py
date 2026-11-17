@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from threading import Event, Lock
@@ -28,9 +29,11 @@ from exangent.services.advisor import AdvisorService
 from exangent.services.exploration import (
     ExplorationError,
     ExplorationService,
+    RESEARCH_PIPELINE_VERSION,
     SelectedSchoolResearcher,
 )
 from exangent.services.school_information import SchoolInformationService
+from exangent.services.school_summary import SchoolSummaryService
 
 
 def _home_requirement():
@@ -137,6 +140,78 @@ def services(tmp_path):
                 delattr(api_main.app.state, "exploration_service")
         else:
             api_main.app.state.exploration_service = previous_exploration
+
+
+def test_exploration_activity_is_independent_per_school_and_visible_in_progress(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 2)
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    started = service.start(session_id)
+    job_id = started["job_id"]
+    school_ids = [item["school_id"] for item in school_store.get_exploration_job(session_id, job_id)["outcomes"]]
+
+    school_store.upsert_exploration_activity(job_id, school_ids[0], "school_search", "running", "正在搜尋學校公開頁面。")
+    school_store.upsert_exploration_activity(job_id, school_ids[1], "material", "complete", "已讀取保存的學校資料。")
+    school_store.upsert_exploration_activity(job_id, school_ids[0], "school_search", "complete", "已找到相關公開頁面。")
+    progress = service.get_job(session_id, job_id)
+    by_school = {item["school_id"]: item for item in progress["outcomes"]}
+
+    assert len(by_school[school_ids[0]]["activity"]) == 1
+    assert by_school[school_ids[0]]["activity"][0]["status"] == "complete"
+    assert by_school[school_ids[0]]["activity"][0]["created_at"]
+    assert by_school[school_ids[1]]["activity"][0]["stage"] == "material"
+    assert by_school[school_ids[0]]["current_activity"]["detail"] == "已找到相關公開頁面。"
+
+
+def test_running_research_activity_is_visible_before_school_finishes(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    entered = Event()
+    release = Event()
+
+    class ReportingResearcher(SelectedSchoolResearcher):
+        def __call__(self, candidate, school_id, progress=None):
+            progress("school_search", "running", "正在搜尋學校公開頁面。")
+            entered.set()
+            assert release.wait(timeout=5)
+            return Researcher()(candidate, school_id)
+
+    service = ExplorationService(store, school_store, researcher=ReportingResearcher(school_store))
+    job_id = service.start(session_id)["job_id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service.run_job, session_id, job_id)
+        try:
+            assert entered.wait(timeout=5)
+            progress = service.get_job(session_id, job_id)
+            assert progress["processed_schools"] == 0
+            assert progress["outcomes"][0]["current_activity"]["detail"] == "正在搜尋學校公開頁面。"
+        finally:
+            release.set()
+        future.result(timeout=10)
+
+    finished = service.get_job(session_id, job_id)["outcomes"][0]
+    assert finished["current_activity"]["stage"] == "result"
+    assert finished["current_activity"]["status"] == "complete"
+
+
+def test_failed_research_closes_running_activity_without_raw_error(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class FailingResearcher(SelectedSchoolResearcher):
+        def __call__(self, candidate, school_id, progress=None):
+            progress("source_review", "running", "正在讀取並核對學校相關頁面。")
+            raise RuntimeError("private upstream diagnostic")
+
+    service = ExplorationService(store, school_store, researcher=FailingResearcher(school_store))
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    outcome = service.get_job(session_id, job_id)["outcomes"][0]
+
+    assert outcome["research_status"] == "research_failed"
+    assert outcome["activity"][0]["status"] == "failed"
+    assert outcome["current_activity"]["status"] == "failed"
+    assert "private upstream diagnostic" not in str(outcome["activity"])
 
 
 def test_start_uses_every_reviewed_candidate_and_batches_more_than_twenty(services):
@@ -285,8 +360,9 @@ def test_ninety_three_schools_use_two_workers_and_publish_each_school(services):
     assert progress["batch_history"] == [20, 20, 20, 20, 13]
     ranking = service.get_ranking(session_id)
     assert len(ranking["all"]) + len(ranking["unknown"]) == 93
-    assert sum(bool(school["facts"]) for school in ranking["unknown"]) == 93
+    assert sum(bool(school["facts"]) for school in ranking["all"]) == 93
     assert ranking["home_rules_missing"] is True
+    assert ranking["ranking_mode"] == "preference_exploration"
 
 
 def test_completed_school_becomes_visible_while_its_batch_is_still_running(services):
@@ -325,6 +401,35 @@ def test_completed_school_becomes_visible_while_its_batch_is_still_running(servi
             future.result(timeout=5)
     finally:
         hold.set()
+
+
+def test_searching_school_progress_shows_public_pages_before_school_finishes(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    started = service.start(session_id)
+    job_id = started["job_id"]
+    school_store.claim_exploration_job(session_id, job_id)
+    job = school_store.get_exploration_job(session_id, job_id)
+    outcome = {**job["outcomes"][0], "research_status": "searching"}
+    school_store.update_exploration_job(
+        session_id, job_id, {"outcomes": [outcome]}, lease_token=job["lease_token"]
+    )
+    school_id = make_school_identity("France", "University 000").identity_key
+    assert school_id is not None
+    school_store.save_school_information(
+        SchoolSource(
+            source_id="public-page-1", source_type="general_web", school_id=school_id,
+            school_name="University 000", country="France",
+            url="https://university.example.edu/exchange", title="Exchange students",
+            content_hash="a" * 64, observed_at=date(2026, 11, 17),
+        ),
+        [],
+    )
+
+    progress = service.get_job(session_id, job_id)
+    assert progress["processed_schools"] == 0
+    assert progress["outcomes"][0]["public_source_count"] == 1
 
 
 def test_expired_worker_resumes_without_researching_completed_schools(services):
@@ -374,6 +479,11 @@ def test_reclaimed_worker_lease_rejects_late_snapshot_from_old_worker(services):
             session_id, job_id, snapshot["snapshot_id"], snapshot,
             expected_revision=snapshot["revision"], lease_token=old_token,
         )
+    with pytest.raises(ExplorationConcurrencyError):
+        school_store.upsert_exploration_activity(
+            job_id, "school-1", "school_search", "running", "舊工作仍在搜尋。",
+            lease_token=old_token,
+        )
 
 
 def test_pipeline_version_change_creates_new_job_without_snapshot_collision(services, monkeypatch):
@@ -390,6 +500,23 @@ def test_pipeline_version_change_creates_new_job_without_snapshot_collision(serv
 
     assert new["job_id"] != old["job_id"]
     assert service.get_job(session_id, old["job_id"])["status"] == "stale"
+    assert school_store.get_exploration_snapshot(session_id, new["job_id"])
+
+
+def test_summary_version_change_creates_new_job_without_research_pipeline_change(services, monkeypatch):
+    import exangent.services.exploration as exploration_module
+
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    old_version = exploration_module.SUMMARY_VERSION
+    monkeypatch.setattr(exploration_module, "SUMMARY_VERSION", old_version - 1)
+    old = service.start(session_id)
+    monkeypatch.setattr(exploration_module, "SUMMARY_VERSION", old_version)
+
+    new = service.start(session_id)
+
+    assert new["job_id"] != old["job_id"]
     assert school_store.get_exploration_snapshot(session_id, new["job_id"])
 
 
@@ -609,9 +736,9 @@ def test_unknown_home_rules_still_research_selected_school_introductions(service
     progress = service.get_job(session_id, started["job_id"])
 
     assert researcher.calls == candidate_ids
-    assert ranking["top10"] == []
-    assert len(ranking["unknown"]) == 2
-    assert all(school["facts"] for school in ranking["unknown"])
+    assert len(ranking["top10"]) == 2
+    assert len(ranking["unknown"]) == 0
+    assert all(school["home_status"] == "unknown" and school["facts"] for school in ranking["all"])
     assert all(outcome["status"] == "researched" for outcome in progress["outcomes"])
 
 
@@ -663,12 +790,44 @@ def test_unknown_home_school_searches_public_page_without_imported_materials(ser
     service.run_job(session_id, started["job_id"])
     ranking = service.get_ranking(session_id)
 
-    assert len(search.calls) == 1
-    assert "Cergy Paris Université" in search.calls[0]
-    assert ranking["top10"] == []
-    assert ranking["unknown"][0]["facts"][0]["value"] == "Student life includes local clubs."
-    assert ranking["unknown"][0]["facts"][0]["source_url"] == "https://cergy.example.edu/life"
-    assert all("匯入資料" not in gap for gap in ranking["unknown"][0]["source_gaps"])
+    assert len(search.calls) == 3
+    assert all("Cergy Paris Université" in query for query in search.calls)
+    assert any("living costs" in query for query in search.calls)
+    assert len(ranking["top10"]) == 1
+    assert ranking["all"][0]["facts"][0]["value"] == "Student life includes local clubs."
+    assert ranking["all"][0]["facts"][0]["source_url"] == "https://cergy.example.edu/life"
+    assert all("匯入資料" not in gap for gap in ranking["all"][0]["source_gaps"])
+
+
+def test_exchange_rates_are_fetched_only_for_a_comparable_monthly_total(services):
+    store, school_store = services
+
+    class Rates:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_snapshot(self):
+            self.calls += 1
+            from exangent.domain.living_cost import ExchangeRateSnapshot
+
+            return ExchangeRateSnapshot(ecb_observed_at=date(2026, 11, 17), bank_observed_at=None)
+
+    provider = Rates()
+    service = ExplorationService(store, school_store, rate_provider=provider)
+    job = {"confirmed_preferences": {"factors": [{"key": "budget", "value": "TWD 50000 per month"}]}}
+
+    def school_cost(value: str) -> SchoolRankingFacts:
+        return SchoolRankingFacts(facts=[SchoolFact(
+            id="cost", school_id="school", field="living_cost", value=value, excerpt=value,
+            source_id="source", source_type="general_web", source_title="Student guide",
+            content_hash="a" * 64, status="usable",
+        )])
+
+    service._attach_rates_if_needed(school_cost("Dormitory rent is EUR 850 per month."), job)
+    assert provider.calls == 0
+
+    service._attach_rates_if_needed(school_cost("Total student living costs are EUR 950 per month."), job)
+    assert provider.calls == 1
 
 
 def test_empty_public_search_reports_that_search_was_attempted(services):
@@ -687,10 +846,67 @@ def test_empty_public_search_reports_that_search_was_attempted(services):
     )
     started = service.start(session_id)
     service.run_job(session_id, started["job_id"])
-    school = service.get_ranking(session_id)["unknown"][0]
+    school = service.get_ranking(session_id)["all"][0]
 
     assert school["facts"] == []
     assert any("已搜尋公開網頁" in gap for gap in school["source_gaps"])
+
+
+def test_public_search_uses_later_relevant_page_after_pdf_and_wrong_school(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
+
+    class Search:
+        def search(self, _query):
+            return [
+                {"url": "https://example.edu/facts.pdf", "title": "Factsheet"},
+                {"url": "https://other.example.edu/about", "title": "Other university"},
+                {"url": "https://example.edu/search", "title": "Search"},
+                {"url": "https://example.edu/life", "title": "University 000 life"},
+            ]
+
+    class Reader:
+        def read(self, url):
+            if url.endswith(".pdf"):
+                from exangent.adapters.page_reader import PageReadError
+                raise PageReadError("unsupported_content_type", "not HTML")
+            if url.endswith("/about"):
+                return {"final_url": url, "title": "Other university", "text": "Other university has a campus."}
+            if url.endswith("/search"):
+                return {"final_url": url, "title": "University 000 search", "text": "University 000 Search here: https://example.edu/search"}
+            return {"final_url": url, "title": "University 000 life", "text": "University 000 provides student clubs."}
+
+    class Extractor:
+        def extract(self, text, _name, _source):
+            if "student clubs" in text:
+                return [{"field": "student_life", "value": "student clubs", "excerpt": "provides student clubs."}]
+            return []
+
+    information = SchoolInformationService(
+        school_store, page_reader=Reader(), extractor=Extractor(), today=date(2026, 11, 17)
+    )
+    researcher = SelectedSchoolResearcher(
+        school_store, information_service=information, web_searcher=Search(), today=date(2026, 11, 17)
+    )
+
+    facts = researcher(candidate, "group").facts
+
+    assert [fact.value for fact in facts] == ["student clubs"]
+    assert all("Other university" not in fact.excerpt for fact in facts)
+
+
+def test_reviewed_original_school_name_is_used_as_a_search_and_page_identity_alias():
+    candidate = Candidate(
+        id="candidate-1", name="布拉格捷克理工大學", country="Czech",
+        document_id="document-1", source_page=1,
+        notes_text="原名：České vysoké učení technické v Praze 限申請秋季交換",
+        home_reviewed=True,
+    )
+
+    aliases = SelectedSchoolResearcher._candidate_aliases(candidate)
+
+    assert aliases == ["布拉格捷克理工大學", "České vysoké učení technické v Praze"]
 
 
 def test_same_day_empty_public_search_reuses_attempt_instead_of_searching_again(services):
@@ -717,6 +933,50 @@ def test_same_day_empty_public_search_reuses_attempt_instead_of_searching_again(
     assert search.calls == 1
     assert first.gaps == second.gaps
     assert any("已搜尋公開網頁" in gap for gap in second.gaps)
+
+
+def test_new_research_pipeline_retries_an_old_same_day_search_attempt(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
+    school_id = make_school_identity(candidate.country, candidate.name).identity_key
+    assert school_id is not None
+    school_store.record_public_search_attempt(school_id, date(2026, 11, 17), pipeline_version=3)
+
+    class Search:
+        def __init__(self):
+            self.calls = 0
+
+        def search(self, _query):
+            self.calls += 1
+            return []
+
+    search = Search()
+    researcher = SelectedSchoolResearcher(
+        school_store, web_searcher=search, today=date(2026, 11, 17)
+    )
+    researcher(candidate, school_id)
+    researcher(candidate, school_id)
+
+    assert search.calls == 1
+
+
+def test_old_search_attempt_table_migrates_without_reusing_old_pipeline_result(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE school_public_search_attempts "
+            "(school_id TEXT PRIMARY KEY, searched_on TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO school_public_search_attempts VALUES (?,?)",
+            ("FRA:university 000", "2026-11-17"),
+        )
+
+    store = SchoolStore(path)
+
+    assert store.last_public_search_attempt("FRA:university 000") == date(2026, 11, 17)
+    assert store.last_public_search_attempt("FRA:university 000", pipeline_version=4) is None
 
 
 def test_cached_overview_and_student_life_do_not_hide_missing_course_and_housing_search(services):
@@ -754,6 +1014,38 @@ def test_cached_overview_and_student_life_do_not_hide_missing_course_and_housing
     researcher(candidate, school_id)
 
     assert search.calls == 1
+
+
+def test_city_cost_failure_keeps_cached_school_facts(services, monkeypatch):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
+    school_id = make_school_identity(candidate.country, candidate.name).identity_key
+    assert school_id is not None
+    source = SchoolSource(
+        source_id="cached-city-intro", source_type="general_web", school_id=school_id,
+        school_name=candidate.name, country=candidate.country,
+        url="https://example.edu/about", title="University introduction",
+        content_hash="a" * 64, observed_at=date(2026, 11, 17),
+    )
+    school_store.save_school_information(source, [
+        SchoolFact(
+            school_id=school_id, field=field, value=value, excerpt=value,
+            source_id=source.source_id, source_type="general_web",
+            source_title=source.title, source_url=source.url,
+            content_hash=source.content_hash or "", observed_at=date(2026, 11, 17),
+        )
+        for field, value in (("overview", "University introduction."), ("campus_city", "Paris"))
+    ])
+    school_store.record_public_search_attempt(school_id, date(2026, 11, 17), pipeline_version=RESEARCH_PIPELINE_VERSION)
+    researcher = SelectedSchoolResearcher(school_store, today=date(2026, 11, 17))
+    def fail_city_search(*_args):
+        raise RuntimeError("temporary city cost provider failure")
+    monkeypatch.setattr(researcher, "_search_city_budget", fail_city_search)
+    events = []
+    result = researcher(candidate, school_id, progress=lambda stage, status, detail: events.append((stage, status, detail)))
+    assert any(fact.field == "overview" for fact in result.facts)
+    assert any(stage == "city_budget" and status == "failed" for stage, status, _ in events)
 
 
 def test_public_search_retries_transient_failure_once_but_not_permanent_failure(services):
@@ -820,6 +1112,110 @@ def test_unavailable_public_search_is_a_per_school_failure_not_no_verified_data(
 
     assert progress["status"] == "partial"
     assert progress["outcomes"][0]["research_status"] == "research_failed"
+
+
+def test_summary_arrives_after_researched_facts_without_changing_rank(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    calls = []
+    started_job = []
+
+    class Generator:
+        def summarize(self, _school_name, facts):
+            calls.append(facts[0].id)
+            progress = school_store.get_exploration_job(session_id, started_job[0])
+            assert progress["processed_schools"] == 1
+            assert progress["facts_by_school"]
+            assert school_store.get_exploration_snapshot(session_id, started_job[0])["revision"] >= 1
+            return {"sentences": [{"text": "該校提供社團活動。", "fact_ids": [facts[0].id]}]}
+
+    summaries = SchoolSummaryService(school_store, generator=Generator())
+    service = ExplorationService(
+        store, school_store, researcher=Researcher(),
+        summary_service=summaries,
+    )
+    started = service.start(session_id)
+    started_job.append(started["job_id"])
+    service.run_job(session_id, started["job_id"])
+    ranking = service.get_ranking(session_id)
+
+    assert len(calls) == 1
+    assert ranking["top10"][0]["rank"] == 1
+    assert ranking["top10"][0]["summary_status"] == "ready"
+    assert ranking["top10"][0]["summary"]["sentences"][0]["text"] == "該校提供社團活動。"
+    assert ranking["top10"][0]["summary"]["sentences"][0]["fact_ids"] == calls
+    assert service.get_job(session_id, started["job_id"])["outcomes"][0]["summary_status"] == "ready"
+    canonical_school_id = make_school_identity("France", "University 000").identity_key
+    assert canonical_school_id is not None
+    assert summaries.lookup(
+        canonical_school_id,
+        [SchoolFact.model_validate(item) for item in ranking["top10"][0]["facts"]],
+    ) is not None
+
+    service.update_weights(
+        session_id, snapshot_id=ranking["snapshot_id"], expected_revision=ranking["revision"],
+        weights={key: 4 for key in ranking["weights"]},
+    )
+    assert len(calls) == 1
+
+
+def test_summary_failure_keeps_researched_facts_and_marks_only_summary_failed(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class FailingGenerator:
+        def summarize(self, _name, _facts):
+            raise RuntimeError("summary outage")
+
+    service = ExplorationService(
+        store, school_store, researcher=Researcher(),
+        summary_service=SchoolSummaryService(school_store, generator=FailingGenerator()),
+    )
+    started = service.start(session_id)
+    service.run_job(session_id, started["job_id"])
+    ranking = service.get_ranking(session_id)
+
+    assert ranking["status"] == "complete"
+    assert len(ranking["top10"][0]["facts"]) == 1
+    assert ranking["top10"][0]["summary_status"] == "failed"
+    assert ranking["top10"][0]["summary"] is None
+
+
+def test_interrupted_summary_resumes_from_saved_school_facts_without_new_search(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    researcher = Researcher()
+
+    class FailingGenerator:
+        def summarize(self, _name, _facts):
+            raise RuntimeError("temporary outage")
+
+    initial = ExplorationService(
+        store, school_store, researcher=researcher,
+        summary_service=SchoolSummaryService(school_store, generator=FailingGenerator()),
+    )
+    started = initial.start(session_id)
+    initial.run_job(session_id, started["job_id"])
+    job = school_store.get_exploration_job(session_id, started["job_id"])
+    outcomes = [{key: value for key, value in item.items() if key != "summary_status"}
+                for item in job["outcomes"]]
+    school_store.update_exploration_job(
+        session_id, started["job_id"],
+        {"status": "running", "lease_until": "2020-01-01T00:00:00+00:00", "outcomes": outcomes},
+    )
+
+    class Generator:
+        def summarize(self, _name, facts):
+            return {"sentences": [{"text": "該校提供社團活動。", "fact_ids": [facts[0].id]}]}
+
+    resumed = ExplorationService(
+        store, school_store, researcher=researcher,
+        summary_service=SchoolSummaryService(school_store, generator=Generator()),
+    )
+    resumed.run_job(session_id, started["job_id"])
+
+    assert len(researcher.calls) == 1
+    assert resumed.get_ranking(session_id)["top10"][0]["summary_status"] == "ready"
 
 
 def test_extraction_outage_does_not_cache_a_failed_school_search(services):

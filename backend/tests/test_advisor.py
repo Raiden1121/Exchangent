@@ -1034,6 +1034,36 @@ def test_intake_can_confirm_unknown_facts_and_clears_pending_question(advisor_cl
     assert body["confirmed_facts"]["grade"] is None
 
 
+def test_saved_toeic_score_has_derived_language_reference_in_advisor_response(advisor_client):
+    client, _, session_id, _, _ = advisor_client
+    started = _start(client, session_id)
+    patched = client.patch(f"/api/sessions/{session_id}/advisor/facts", json={
+        "expected_revision": started["summary_revision"],
+        "expected_turn_count": started["turn_count"],
+        "changes": {"language_tests": [{"exam": "TOEIC", "score": 855}]},
+    })
+    assert patched.status_code == 200, patched.text
+    reference = patched.json()["language_references"][0]
+    assert reference["language"] == "English"
+    assert reference["level"] == "B2"
+    assert reference["estimated"] is True
+    assert patched.json()["draft"]["facts"]["language_levels"] == []
+
+
+def test_structured_summary_requires_a_language_exam(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="你選校時在意哪些條件？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    started = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    response = client.put(
+        f"/api/sessions/{session_id}/advisor/summary", json=_summary_payload(started)
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "language_test_required"
+
+
 def test_ready_session_can_reopen_and_reconfirm_without_research_change(advisor_client):
     client, store, session_id, _, _ = advisor_client
     facts = ProfileFacts(home_institution="國立中央大學")
@@ -3166,6 +3196,26 @@ def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     assert factor["confirmed"] is False
     assert body["draft"]["facts"]["grade"] is None
     assert body["phase"] == "intake"
+
+
+def test_unclassified_preference_is_kept_and_agent_asks_what_user_means(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="還有其他選校偏好嗎？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "排名可以好一點"}
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["draft"]["preference_draft"]["unresolved"] == ["排名可以好一點"]
+    assert body["question_field"] == "preferences"
+    assert "排名可以好一點" in body["question"]
 
 
 def test_preference_draft_preserves_the_original_phrase_for_review(advisor_client):

@@ -1,386 +1,179 @@
 // @vitest-environment jsdom
-import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-
 import { ExplorationRanking } from '../src/components/ExplorationRanking'
 
-function rankedSchool(index: number, overrides: Record<string, unknown> = {}) {
+function school(index: number, overrides: Record<string, unknown> = {}) {
   return {
-    school_id: `school-${index}`,
-    school_key: `school-key-${index}`,
-    school_name: `University ${index}`,
-    country: 'France',
-    rank: index,
-    home_status: 'met',
-    score: 0.7,
-    coverage: 0.5,
-    best_program_id: `candidate-${index}`,
-    preference_matches: [{
-      preference_id: 'pref-destination', key: 'destination', value: 'France', status: 'matched',
-      explanation: '位於已確認的目的地。', citations: [],
-    }],
-    mismatch_reasons: [],
-    unknown_reasons: [],
-    supplemental_prompts: [],
-    administrative_todos: [{ requirement: { field: 'advisor_approval', value: true }, status: 'pending', citation: { excerpt: '須取得導師同意。' } }],
-    programs: [{
-      candidate: { id: `candidate-${index}`, name: `University ${index}`, country: 'France', program: 'Exchange' },
-      home_status: 'met', score: 0.7, coverage: 0.5, preference_matches: [], home_checks: [], home_issues: [], supplemental_prompts: [], administrative_todos: [],
-    }],
-    facts: [{
-      id: `fact-${index}`, school_id: `school-key-${index}`, field: 'overview', value: `University ${index} 位於法國。`,
-      excerpt: `University ${index} 位於法國巴黎。`, source_id: `source-${index}`, source_type: 'school_material',
-      source_title: '法國交換學校資料 2026', source_url: null, source_page: 12, content_hash: 'a'.repeat(64),
-      observed_at: null, document_year: '2026-2027', valid_period: null, status: 'usable',
-    }],
-    source_gaps: [],
-    source_warnings: [],
+    school_id: `school-${index}`, school_key: `school-${index}`, school_name: `University ${index}`,
+    country: 'France', city: 'Paris', rank: index, home_status: 'unknown', score: .8,
+    coverage: .5, best_program_id: null, monthly_cost: null,
+    cost_evidence: { status: 'missing', reason: '尚未找到可核對的生活費數字。', partial_facts: [] },
+    preference_matches: [{ preference_id: 'destination', key: 'destination', value: 'France', status: 'matched', explanation: '位於已確認的目的地。', citations: [] }],
+    mismatch_reasons: [], unknown_reasons: ['缺少可核對的本校公告資格規則。'],
+    supplemental_prompts: [], administrative_todos: [], programs: [], facts: [], source_gaps: [], source_warnings: [],
     host_status: { status: 'not_checked', label: '交換校限制尚未核對', reasons: [], sources: [] },
+    summary_status: 'ready', summary: { status: 'ready', fingerprint: 'one', sentences: [{ text: `University ${index} 的可核對學校簡介。`, fact_ids: [] }], missing_fields: [] },
     ...overrides,
   }
 }
-
-function rankingResponse(overrides: Record<string, unknown> = {}) {
-  const all = Array.from({ length: 12 }, (_, index) => rankedSchool(index + 1))
+function ranking(overrides: Record<string, unknown> = {}) {
+  const all = Array.from({ length: 12 }, (_, index) => school(index + 1))
   return {
-    snapshot_id: 'snapshot-1', revision: 1, job_id: 'job-1', status: 'running', provisional: true,
-    selection_version: 'selection-1', score_enabled: true, weights: { 'pref-destination': 3 },
-    preferences: [{ id: 'pref-destination', key: 'destination', value: 'France', default_weight: 3 }],
-    top10: all.slice(0, 10), all, unknown: [], ineligible: [],
-    ...overrides,
+    snapshot_id: 'snapshot-1', revision: 1, job_id: 'job-1', status: 'complete', provisional: false,
+    selection_version: 'selection-1', ranking_mode: 'preference_exploration', home_rules_missing: true,
+    score_enabled: true, weights: { destination: 3 },
+    preferences: [{ id: 'destination', key: 'destination', value: 'France', default_weight: 3 }],
+    top10: all.slice(0, 10), all, unknown: [], ineligible: [], selection: null, ...overrides,
   }
 }
-
-function jobResponse(overrides: Record<string, unknown> = {}) {
-  return {
-    job_id: 'job-1', status: 'running', phase: 'research', processed_schools: 8, total_schools: 25,
-    batch_size: 20, batch_history: [], ranking_revision: 1, outcomes: [], gaps: ['University 9: 公開資料搜尋暫時失敗。'],
-    created_at: '2026-11-17T00:00:00Z', updated_at: '2026-11-17T00:01:00Z',
-    ...overrides,
-  }
+function job(overrides: Record<string, unknown> = {}) {
+  return { job_id: 'job-1', status: 'complete', phase: 'complete', processed_schools: 12, total_schools: 12,
+    batch_size: 20, batch_history: [12], ranking_revision: 1, outcomes: [], gaps: [],
+    created_at: '2026-11-17T00:00:00Z', updated_at: '2026-11-17T00:01:00Z', ...overrides }
 }
-
-function jsonResponse(body: unknown, status = 200) {
+function response(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
-
-afterEach(() => {
-  cleanup()
-  window.sessionStorage.clear()
-  vi.unstubAllGlobals()
-  vi.useRealTimers()
-})
-
-it('shares one exploration start request across React development effect replays', async () => {
-  let resolveStart!: (response: Response) => void
-  const startPending = new Promise<Response>((resolve) => { resolveStart = resolve })
-  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') return startPending
-    if (url.endsWith('/ranking')) return Promise.resolve(jsonResponse(rankingResponse()))
-    return Promise.resolve(jsonResponse(jobResponse()))
+function mockApi(rankingData = ranking(), jobData = job()) {
+  const calls: Array<{ url: string; method: string; body: unknown }> = []
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input); const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) : null
+    calls.push({ url, method, body })
+    if (method === 'POST' && url.endsWith('/exploration')) return response({ job_id: 'job-1', status: 'complete', total_schools: 12, processed_schools: 12, batch_size: 20 }, 202)
+    if (method === 'PUT' && url.endsWith('/selection')) return response({ selection_version: 'selection-1', revision: 1, school_ids: body.school_ids, researched_school_ids: [], remaining_slots: 5 })
+    if (method === 'PUT' && url.endsWith('/weights')) return response({ ...rankingData, revision: 2, weights: body.weights })
+    if (url.endsWith('/ranking')) return response(rankingData)
+    if (url.endsWith('/job-1')) return response(jobData)
+    throw new Error(`Unexpected ${method} ${url}`)
   })
   vi.stubGlobal('fetch', fetchMock)
+  return calls
+}
+afterEach(() => { cleanup(); window.sessionStorage.clear(); vi.unstubAllGlobals() })
 
-  render(<StrictMode><ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} /></StrictMode>)
-
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
-  resolveStart(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 25, processed_schools: 0, batch_size: 20 }, 202))
-  expect(await screen.findByText('8 / 25 所學校')).toBeTruthy()
-  expect(fetchMock).toHaveBeenCalledTimes(3)
-})
-
-it('does not blame Step 3 when the ranking service rejects an already confirmed session', async () => {
-  const fetchMock = vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ detail: '請先確認目前版本的 Step 3 摘要。' }, 409))
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [rankedSchool(1)], top10: [rankedSchool(1)] })))
-  vi.stubGlobal('fetch', fetchMock)
-  const onSupplementHomeFacts = vi.fn()
-
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={onSupplementHomeFacts} />)
-
-  expect((await screen.findByRole('alert')).textContent).toContain('排名服務')
-  expect(screen.queryByRole('button', { name: '返回 Step 3' })).toBeNull()
-  await userEvent.click(screen.getByRole('button', { name: '重新載入排名' }))
-  expect(await screen.findByRole('article', { name: /University 1/ })).toBeTruthy()
-  expect(onSupplementHomeFacts).not.toHaveBeenCalled()
-})
-
-it('starts exploration automatically, shows provisional progress, source year and page, and all ranked schools', async () => {
-  const fetchMock = vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 25, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse()))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse()))
-  vi.stubGlobal('fetch', fetchMock)
+it('shows preference exploration rank while keeping home eligibility unknown', async () => {
+  mockApi(ranking({ all: [school(1)], top10: [school(1)] }), job({ processed_schools: 1, total_schools: 1 }))
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(screen.getByText(/偏好探索排序 · 本校資格待核對/)).toBeTruthy()
+  expect(card.textContent).toContain('第 1 名')
+  expect(card.textContent).toContain('本校資格待核對')
+  expect(card.textContent).toContain('偏好適配約 80 / 100')
+  expect(screen.getByRole('button', { name: /補充本校資格公告/ })).toBeTruthy()
+})
 
-  expect(await screen.findByText('初步符合本校條件的適配排名')).toBeTruthy()
-  expect(await screen.findByText(/暫時排名/)).toBeTruthy()
-  expect(await screen.findByText('8 / 25 所學校')).toBeTruthy()
-  expect(screen.queryByText(/公開資料搜尋暫時失敗/)).toBeNull()
-  expect(screen.getAllByText(/資料年份：2026-2027/)).toHaveLength(10)
-  expect(screen.getAllByText(/第 12 頁/)).toHaveLength(10)
+it('shows partial Toruń costs without treating them as a full monthly budget', async () => {
+  const torun = school(1, { city: 'Toruń', country: 'Poland', cost_evidence: {
+    status: 'partial', reason: '已找到部分價格，但不含房租，不能作為完整月生活費或參與預算排名。',
+    partial_facts: [{ id: 'price-1', value: 'zł1,931.52 without rent' }],
+  } })
+  mockApi(ranking({ all: [torun], top10: [torun] }), job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.textContent).toContain('不含房租')
+  expect(card.textContent).toContain('zł1,931.52 without rent')
+  expect(card.textContent).not.toContain('可比較月費')
+})
+
+it('separates an undated student total from a relative city index', async () => {
+  const indexed = school(1, { monthly_cost: null, school_cost: {
+    monthly_budget: { status: 'reference', lower: '12150', upper: '16150', currency: 'SEK', source_id: 'budget', document_year: null, reason: '找到完整總額，但年份未明，僅供參考。' },
+    partial_prices: [], comparison_reason: '找到完整總額，但年份未明，僅供參考。',
+    city_index: { city: 'Stockholm', country: 'Sweden', metric: 'cost_of_living_index', value: 62.1,
+      baseline: 'New York City = 100', includes_rent: false, period: '2026-11',
+      source_url: 'https://licensed.example.org/stockholm', observed_at: '2026-11-17', provider: 'fixture', licence_status: 'authorized_api' },
+  } })
+  mockApi(ranking({ all: [indexed], top10: [indexed] }), job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.textContent).toContain('SEK 12150–16150／月（年份未明，僅供參考）')
+  expect(card.textContent).toContain('相對消費指標 62.1')
+  expect(card.textContent).toContain('New York City = 100')
+})
+
+it('shows the active school, stage, checked sources and expandable activity', async () => {
+  const current = { stage: 'school_search', status: 'running', detail: '正在搜尋學校公開頁面。', created_at: '2026-11-17T00:00:00Z', updated_at: '2026-11-17T00:00:00Z' }
+  mockApi(ranking({ all: [school(1)], top10: [school(1)] }), job({ status: 'running', processed_schools: 0, total_schools: 1,
+    outcomes: [{ school_id: 'school-1', school_name: 'University 1', research_status: 'searching', public_source_count: 2, current_activity: current, activity: [current] }] }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const panel = await screen.findByLabelText('Agent 探索進度')
+  expect(panel.textContent).toContain('目前處理：University 1')
+  expect(panel.textContent).toContain('已核對 2 個公開頁面')
+  expect(within(panel).getByText(/搜尋學校頁面 · 處理中/)).toBeTruthy()
+  expect(within(panel).getByText('University 1 的即時階段')).toBeTruthy()
+  const card = screen.getByRole('article', { name: /University 1，/ })
+  await userEvent.click(within(card).getByText('查看資料與探索紀錄'))
+  expect(card.textContent).toContain('正在搜尋學校公開頁面。')
+})
+
+it('keeps long summaries and activity details behind card disclosure while showing real stages', async () => {
+  const longText = '可核對的學校介紹。'.repeat(80)
+  const failed = { stage: 'source_review', status: 'failed', detail: '官方頁面讀取逾時', created_at: '2026-11-17T00:00:00Z', updated_at: '2026-11-17T00:00:00Z' }
+  const reused = { stage: 'material', status: 'skipped', detail: '重用已保存資料', created_at: '2026-11-17T00:00:00Z', updated_at: '2026-11-17T00:00:00Z' }
+  mockApi(ranking({ all: [school(1, { summary: { sentences: [{ text: longText }] } })], top10: [school(1, { summary: { sentences: [{ text: longText }] } })] }),
+    job({ processed_schools: 1, total_schools: 1, status: 'partial', outcomes: [{ school_id: 'school-1', school_name: 'University 1', research_status: 'research_failed', public_source_count: 0, current_activity: failed, activity: [reused, failed] }] }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.querySelector('.exploration-card-intro')!.textContent!.length).toBeLessThan(260)
+  expect(screen.getByLabelText('Agent 探索進度').textContent).toContain('核對來源')
+  await userEvent.click(within(card).getByText('查看資料與探索紀錄'))
+  expect(card.textContent).toContain('重用結果')
+  expect(card.textContent).toContain('失敗：官方頁面讀取逾時')
+})
+
+it('limits selection to five schools and saves the shortlist before Step 5', async () => {
+  const calls = mockApi()
+  const onSelect = vi.fn()
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={onSelect} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByRole('article', { name: /University 1，/ })
+  for (let index = 1; index <= 5; index++) await userEvent.click(within(screen.getByRole('article', { name: new RegExp(`University ${index}，`) })).getByRole('checkbox'))
+  expect(screen.getByText('已選 5／5')).toBeTruthy()
+  expect(within(screen.getByRole('article', { name: /University 6，/ })).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
+  await userEvent.click(screen.getByRole('button', { name: '確認選校，進入 Step 5' }))
+  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-1', schoolName: 'University 1' })
+  expect(calls.find((call) => call.method === 'PUT' && call.url.endsWith('/selection'))?.body).toMatchObject({ school_ids: ['school-1', 'school-2', 'school-3', 'school-4', 'school-5'] })
+})
+
+it('keeps started research slots occupied after a school is removed', async () => {
+  const selected = ['school-1', 'school-2', 'school-3', 'school-4']
+  mockApi(ranking({ selection: { selection_version: 'selection-1', revision: 2, school_ids: selected,
+    researched_school_ids: ['school-1', 'school-2', 'school-3', 'school-4', 'school-5'], remaining_slots: 0 } }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByRole('article', { name: /University 6，/ })
+  expect(within(screen.getByRole('article', { name: /University 6，/ })).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
+  expect(within(screen.getByRole('article', { name: /University 5，/ })).getByRole('checkbox').hasAttribute('disabled')).toBe(false)
+})
+
+it('shows a stable unscored list when there are no confirmed preferences', async () => {
+  mockApi(ranking({ score_enabled: false, preferences: [], weights: {},
+    all: [school(1, { rank: null, score: null })], top10: [school(1, { rank: null, score: null })] }), job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.textContent).not.toContain('偏好適配')
+  expect(card.textContent).not.toContain('第 1 名')
+  expect(screen.getByText(/目前沒有已確認偏好/)).toBeTruthy()
+})
+
+it('explains an uploaded but unreviewed notice and avoids ranking without preference evidence', async () => {
+  const unscored = school(1, { rank: null, score: null, coverage: 0 })
+  mockApi(ranking({ home_rules_missing: false, score_enabled: false,
+    all: [unscored], top10: [unscored] }), job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(screen.getByText(/已記錄偏好，但目前沒有足夠資料可比較/)).toBeTruthy()
+  expect(screen.getByText(/本校交換甄選公告已上傳，但資格條款尚未完成核對/)).toBeTruthy()
+  expect(card.textContent).not.toContain('第 1 名')
+  expect(card.textContent).not.toContain('偏好適配約 0')
+})
+
+it('keeps the top ten and reveals the full school list on request', async () => {
+  mockApi()
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByRole('article', { name: /University 1，/ })
   expect(screen.getAllByRole('article')).toHaveLength(10)
-
-  const startCall = fetchMock.mock.calls[0]
-  expect(String(startCall[0])).toContain('/exploration')
-  expect((startCall[1] as RequestInit).method).toBe('POST')
-  expect((startCall[1] as RequestInit).body).toBeUndefined()
-
   await userEvent.click(screen.getByRole('button', { name: '查看完整排名（12）' }))
   expect(screen.getAllByRole('article')).toHaveLength(12)
-})
-
-it('shows a school-level research summary without exposing page-level diagnostics', async () => {
-  const gap = { school_id: 'school-1', candidate_id: 'candidate-1', detail: '公開資料搜尋暫時無法使用。' }
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 2, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'partial', processed_schools: 2, total_schools: 2, gaps: [gap, { ...gap, school_id: 'school-2' }], outcomes: [
-      { school_id: 'school-1', research_status: 'researched' },
-      { school_id: 'school-2', research_status: 'research_failed' },
-    ] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [], top10: [], unknown: [] }))))
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  expect(await screen.findByText(/1 所已有介紹、1 所搜尋失敗/)).toBeTruthy()
-  expect(screen.queryByText(/公開資料搜尋暫時無法使用/)).toBeNull()
-  expect(screen.queryByText('[object Object]')).toBeNull()
-})
-
-it('hides stale notices and raw source errors while retaining citations and conflict alerts', async () => {
-  const base = rankedSchool(1)
-  const school = rankedSchool(1, {
-    facts: [
-      { ...base.facts[0], id: 'stale-fact', field: 'academic_calendar', value: '學期資訊', status: 'stale' },
-      { ...base.facts[0], id: 'conflict-fact', field: 'courses', value: '課程資訊', status: 'conflict' },
-    ],
-    source_gaps: ['來源目前無法安全讀取：unsupported_content_type'],
-    source_warnings: ['academic_calendar 資料年份不明或已過期，請先查看來源。', '同一學年課程是否開設的來源互相矛盾，請比較引用原文。'],
-  })
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [school], top10: [school] }))))
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  const card = await screen.findByRole('article', { name: /University 1/ })
-  expect(within(card).queryByText(/資料可能過期|資料年份不明或已過期|unsupported_content_type/)).toBeNull()
-  expect(within(card).getByText('資料互相衝突')).toBeTruthy()
-  expect(within(card).getAllByText(/資料年份：2026-2027/).length).toBeGreaterThan(0)
-  await userEvent.click(within(card).getByRole('button', { name: '查看學校介紹' }))
-  expect(within(card).queryByText(/資料可能過期|資料年份不明或已過期|unsupported_content_type/)).toBeNull()
-})
-
-it('shows sourced introductions while home rules are missing without claiming zero eligible schools', async () => {
-  const unknown = rankedSchool(1, {
-    rank: null, home_status: 'unknown', score: null,
-    unknown_reasons: ['缺少可核對的本校公告資格規則。'],
-  })
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'running', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ home_rules_missing: true, all: [], top10: [], unknown: [unknown] }))))
-  const onSupplementHomeFacts = vi.fn()
-  const onSupplementHomeRules = vi.fn()
-
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={onSupplementHomeFacts} onSupplementHomeRules={onSupplementHomeRules} />)
-
-  expect(await screen.findByText(/尚缺本校資格公告，暫不產生排名/)).toBeTruthy()
-  expect(screen.getByRole('article', { name: /University 1/ })).toBeTruthy()
-  expect(screen.queryByText('目前沒有初步符合本校條件的學校。')).toBeNull()
-  expect(screen.queryByText('前 10 名（0 所）')).toBeNull()
-  expect(screen.queryByText('本校資格尚待核對，暫不列入排名')).toBeNull()
-  await userEvent.click(screen.getByRole('button', { name: '補充本校資格公告' }))
-  expect(onSupplementHomeRules).toHaveBeenCalledOnce()
-  expect(onSupplementHomeFacts).not.toHaveBeenCalled()
-})
-
-it('shows each school research outcome as introduction, no verified data, or search failure', async () => {
-  const unknown = [
-    rankedSchool(1, { rank: null, home_status: 'unknown', score: null }),
-    rankedSchool(2, { rank: null, home_status: 'unknown', score: null, facts: [] }),
-    rankedSchool(3, { rank: null, home_status: 'unknown', score: null, facts: [] }),
-  ]
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 3, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({
-      status: 'partial', processed_schools: 3, total_schools: 3, gaps: [],
-      outcomes: unknown.map((school, index) => ({
-        school_id: school.school_id,
-        research_status: ['researched', 'no_verified_facts', 'research_failed'][index],
-      })),
-    })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ home_rules_missing: true, all: [], top10: [], unknown }))))
-
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  const firstSchool = await screen.findByRole('article', { name: /University 1/ })
-  expect(within(firstSchool).getByText('學校介紹：已有可核對資料')).toBeTruthy()
-  expect(within(screen.getByRole('article', { name: /University 2/ })).getByText('學校介紹：沒有可核對資料')).toBeTruthy()
-  expect(within(screen.getByRole('article', { name: /University 3/ })).getByText('學校介紹：搜尋失敗')).toBeTruthy()
-})
-
-it('polls progress at a lower rate and reloads ranking only when its revision changes', async () => {
-  let jobCalls = 0
-  let rankingCalls = 0
-  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') return Promise.resolve(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 2, processed_schools: 0, batch_size: 20 }, 202))
-    if (url.endsWith('/ranking')) {
-      rankingCalls += 1
-      return Promise.resolve(jsonResponse(rankingResponse({ revision: rankingCalls, all: [rankedSchool(1)], top10: [rankedSchool(1)] })))
-    }
-    jobCalls += 1
-    return Promise.resolve(jsonResponse(jobResponse({
-      status: jobCalls >= 3 ? 'complete' : 'running',
-      ranking_revision: jobCalls >= 3 ? 2 : 1,
-      processed_schools: jobCalls >= 3 ? 2 : 1,
-      total_schools: 2, gaps: [],
-    })))
-  })
-  vi.stubGlobal('fetch', fetchMock)
-
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  expect(await screen.findByText('1 / 2 所學校')).toBeTruthy()
-  expect(rankingCalls).toBe(1)
-  await waitFor(() => expect(jobCalls).toBe(2), { timeout: 5000 })
-  expect(rankingCalls).toBe(1)
-  await waitFor(() => expect(jobCalls).toBe(3), { timeout: 5000 })
-  await waitFor(() => expect(rankingCalls).toBe(2))
-}, 10000)
-
-it('resumes an expired background worker without discarding its completed ranking', async () => {
-  window.sessionStorage.setItem('exangent.explorationJob.session-1', 'job-1')
-  const fetchMock = vi.fn((url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') return Promise.resolve(jsonResponse({ job_id: 'job-1', status: 'running', total_schools: 2, processed_schools: 1, batch_size: 20 }, 202))
-    if (url.endsWith('/ranking')) return Promise.resolve(jsonResponse(rankingResponse({ all: [rankedSchool(1)], top10: [rankedSchool(1)] })))
-    return Promise.resolve(jsonResponse(jobResponse({ total_schools: 2, processed_schools: 1, lease_until: '2020-01-01T00:00:00Z', gaps: [] })))
-  })
-  vi.stubGlobal('fetch', fetchMock)
-
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  expect(await screen.findByRole('article', { name: /University 1/ })).toBeTruthy()
-  await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toBe(true))
-  expect(screen.getByText('1 / 2 所學校')).toBeTruthy()
-})
-
-it('expands a school introduction, sends the selected school to Step 5, and distinguishes host warnings', async () => {
-  const mismatch = rankedSchool(1, {
-    host_status: { status: 'restriction_mismatch', label: '交換校限制不符', reasons: ['交換校要求法語 B2，目前資料不符。'], sources: [] },
-  })
-  const fetchMock = vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [mismatch], top10: [mismatch] })))
-  vi.stubGlobal('fetch', fetchMock)
-  const onSelectSchool = vi.fn()
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={onSelectSchool} onSupplementHomeFacts={vi.fn()} />)
-
-  const card = await screen.findByRole('article', { name: /University 1/ })
-  expect(within(card).getByText(/交換校官方限制不符/)).toBeTruthy()
-  await userEvent.click(within(card).getByRole('button', { name: '查看學校介紹' }))
-  expect(within(card).getByText(/位於法國巴黎/)).toBeTruthy()
-  await userEvent.click(within(card).getByRole('button', { name: '查看學校詳情' }))
-  expect(onSelectSchool).toHaveBeenCalledWith({ schoolId: 'school-1', schoolName: 'University 1' })
-})
-
-it('supports keyboard weight adjustment, persists the revision, reloads saved weights, and links unknown home facts to Step 3', async () => {
-  const unknown = rankedSchool(2, {
-    rank: null, home_status: 'unknown', score: null, coverage: 0,
-    unknown_reasons: ['尚缺最低 GPA 資料。'], supplemental_prompts: ['請補充最低 GPA。'],
-    programs: [{ candidate: { id: 'candidate-2', name: 'University 2', country: 'France', program: 'Exchange' }, home_status: 'unknown', score: null, coverage: 0, preference_matches: [], home_checks: [], home_issues: [], supplemental_prompts: ['請補充最低 GPA。'], administrative_todos: [] }],
-  })
-  const initialRanking = rankingResponse({ all: [unknown], top10: [], unknown: [unknown], preferences: [{ id: 'pref-destination', key: 'destination', value: 'France', default_weight: 3 }] })
-  const updatedRanking = { ...initialRanking, revision: 2, weights: { 'pref-destination': 4 } }
-  const fetchMock = vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(initialRanking))
-    .mockResolvedValueOnce(jsonResponse(updatedRanking))
-  vi.stubGlobal('fetch', fetchMock)
-  const onSupplementHomeFacts = vi.fn()
-  const view = render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={onSupplementHomeFacts} />)
-
-  expect(await screen.findByText(/最低 GPA/)).toBeTruthy()
-  await userEvent.click(screen.getByRole('button', { name: '補充本校資格資料' }))
-  expect(onSupplementHomeFacts).toHaveBeenCalledOnce()
-  const slider = screen.getByRole('slider', { name: /目的地.*France/ })
-  slider.focus()
-  await userEvent.keyboard('{ArrowRight}')
-  // jsdom does not apply a range input's native keyboard default value change.
-  fireEvent.change(slider, { target: { value: '4' } })
-  await waitFor(() => expect((slider as HTMLInputElement).value).toBe('4'))
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4))
-  const saveRequest = fetchMock.mock.calls[3]
-  expect(String(saveRequest[0])).toContain('/exploration/weights')
-  expect(JSON.parse(String((saveRequest[1] as RequestInit).body))).toMatchObject({ expected_revision: 1, weights: { 'pref-destination': 4 } })
-
-  view.unmount()
-  const reloadFetch = vi.fn()
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(updatedRanking))
-  vi.stubGlobal('fetch', reloadFetch)
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-  expect(await screen.findByRole('slider', { name: /目的地.*France/ })).toHaveProperty('value', '4')
-  expect(String(reloadFetch.mock.calls[0][0])).toContain('/exploration/job-1')
-})
-
-it('does not send applicants to Step 3 for a rule the system cannot classify', async () => {
-  const unknown = rankedSchool(2, {
-    rank: null, home_status: 'unknown', score: null, coverage: 0,
-    unknown_reasons: ['系統尚無法可靠判定這項本校規則，需補充可信來源或由資料維護者處理。'],
-    supplemental_prompts: [],
-  })
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [], top10: [], unknown: [unknown] }))))
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  expect(await screen.findByText(/資料維護者處理/)).toBeTruthy()
-  expect(screen.queryByRole('button', { name: '補充本校資格資料' })).toBeNull()
-})
-
-it('shows sourced introductions for selected schools whose home eligibility is unknown', async () => {
-  const unknown = rankedSchool(2, {
-    rank: null, home_status: 'unknown', score: null, coverage: null,
-    unknown_reasons: ['缺少可核對的本校公告資格規則。'],
-    supplemental_prompts: [],
-  })
-  vi.stubGlobal('fetch', vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(rankingResponse({ status: 'complete', provisional: false, all: [], top10: [], unknown: [unknown] }))))
-  const onSelectSchool = vi.fn()
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={onSelectSchool} onSupplementHomeFacts={vi.fn()} />)
-
-  const card = await screen.findByRole('article', { name: /University 2/ })
-  expect(within(card).getByText('University 2 位於法國。')).toBeTruthy()
-  expect(within(card).getByText(/資料年份：2026-2027/)).toBeTruthy()
-  expect(within(card).getByText(/本校資格尚待核對/)).toBeTruthy()
-  expect(within(card).queryByText(/符合方案/)).toBeNull()
-  await userEvent.click(within(card).getByRole('button', { name: '查看學校詳情' }))
-  expect(onSelectSchool).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: 'University 2' })
-})
-
-it('keeps host warnings separate from home eligibility and lists known ineligible schools outside the ranking', async () => {
-  const ineligible = rankedSchool(3, { rank: null, home_status: 'unmet', mismatch_reasons: ['本校最低 GPA 為 3.0。'] })
-  const response = rankingResponse({
-    all: [], top10: [], ineligible: [ineligible],
-    status: 'complete', provisional: false,
-  })
-  const fetchMock = vi.fn()
-    .mockResolvedValueOnce(jsonResponse({ job_id: 'job-1', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202))
-    .mockResolvedValueOnce(jsonResponse(jobResponse({ status: 'complete', processed_schools: 1, total_schools: 1, gaps: [] })))
-    .mockResolvedValueOnce(jsonResponse(response))
-  vi.stubGlobal('fetch', fetchMock)
-  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
-
-  expect(await screen.findByRole('heading', { name: /本校條件明確不符/ })).toBeTruthy()
-  expect(screen.getByText(/本校最低 GPA 為 3.0/)).toBeTruthy()
-  expect(screen.queryByRole('article', { name: /University 3/ })).toBeNull()
 })

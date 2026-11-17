@@ -49,7 +49,7 @@ function pdfFile(name = 'partners.pdf') {
 }
 
 async function upload(file = pdfFile()) {
-  await userEvent.upload(screen.getByLabelText('加入學校清單 PDF'), file)
+  await userEvent.upload(screen.getByLabelText('加入交換文件 PDF'), file)
   await userEvent.click(screen.getByRole('button', { name: '開始分析' }))
 }
 
@@ -70,6 +70,38 @@ it('restores saved candidate rows from the session document list', async () => {
   expect(String(requests.mock.calls[0][0])).toContain('/sessions/session-1/documents')
 })
 
+it('shows mixed PDF roles and keeps notice tables out of school selection', async () => {
+  stubFetch([
+    documentResponse([], {
+      document_id: 'notice', filename: '116exchangenotice.pdf', document_type: 'home_rules',
+      classification_reason: '辨識為簡章', candidate_count: 0, home_notice_state: 'uploaded_insufficient',
+      home_requirements: [{ evidence: { page: 6, excerpt: '申請資格' }, home_rule_classification: 'unresolved' }],
+    }),
+    documentResponse([candidate('copernicus')], {
+      document_id: 'catalog', filename: '116exchangeschoollist-1022.pdf', document_type: 'school_catalog',
+      candidate_count: 1, classification_reason: '辨識到學校表格',
+    }),
+  ])
+  render(<DocumentReview sessionId="session-1" mode="all" />)
+  expect(await screen.findByText('116exchangenotice.pdf')).toBeTruthy()
+  expect(screen.getByRole('combobox', { name: '116exchangenotice.pdf 文件用途' })).toHaveProperty('value', 'home_rules')
+  expect(screen.getByText(/已上傳，資格條款待核對/)).toBeTruthy()
+  expect(screen.getByRole('checkbox', { name: '選擇 北方大學，交換計畫' })).toBeTruthy()
+  expect(screen.queryByText('未辨識學校名稱')).toBeNull()
+})
+
+it('restores a school material link after reloading the document list', async () => {
+  stubFetch([
+    documentResponse([candidate('copernicus', { home_reviewed: true })], { status: 'reviewed' }),
+    documentResponse([], {
+      document_id: 'factsheet', filename: 'factsheet.pdf', document_type: 'school_material',
+      school_links: [{ school_id: 'copernicus', first_page: 1, last_page: 4 }],
+    }),
+  ])
+  render(<DocumentReview sessionId="session-1" mode="upload" />)
+  expect(await screen.findByRole('combobox', { name: 'factsheet.pdf 對應學校' })).toHaveProperty('value', 'copernicus')
+})
+
 it('keeps repeated Drive material links out of the school selection table', async () => {
   const driveUrl = 'https://drive.google.com/drive/folders/school-materials'
   const row = candidate('drive-row', { material_url: driveUrl, home_reviewed: true })
@@ -84,8 +116,8 @@ it('uses one document workspace across upload and school selection views', async
   stubFetch([documentResponse([candidate('row-1', { home_reviewed: true })], { status: 'reviewed', review_revision: 2 })])
   const onDocumentsChange = vi.fn()
   const view = render(<DocumentReview sessionId="session-1" mode="upload" onDocumentsChange={onDocumentsChange} />)
-  expect(await screen.findByRole('heading', { name: '上傳交換校清單' })).toBeTruthy()
-  expect(screen.getByLabelText('加入學校清單 PDF')).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: '上傳交換文件' })).toBeTruthy()
+  expect(screen.getByLabelText('加入交換文件 PDF')).toBeTruthy()
   expect(screen.queryByRole('checkbox', { name: '選擇 北方大學，交換計畫' })).toBeNull()
   await waitFor(() => expect(onDocumentsChange).toHaveBeenLastCalledWith(
     [{ id: 'doc-1', filename: 'partners.pdf', status: 'reviewed', reviewRevision: 2,
@@ -93,13 +125,13 @@ it('uses one document workspace across upload and school selection views', async
   ))
   view.rerender(<DocumentReview sessionId="session-1" mode="review" onDocumentsChange={onDocumentsChange} />)
   expect(screen.getByRole('checkbox', { name: '選擇 北方大學，交換計畫' })).toBeTruthy()
-  expect(screen.queryByLabelText('加入學校清單 PDF')).toBeNull()
+  expect(screen.queryByLabelText('加入交換文件 PDF')).toBeNull()
 })
 
 it('rejects an oversized PDF before any upload request', async () => {
   const requests = stubFetch()
   render(<DocumentReview sessionId="session-1" mode="upload" />)
-  await userEvent.upload(await screen.findByLabelText('加入學校清單 PDF'),
+  await userEvent.upload(await screen.findByLabelText('加入交換文件 PDF'),
     new File([new Uint8Array(10 * 1024 * 1024 + 1)], 'large.pdf', { type: 'application/pdf' }))
   expect((await screen.findByRole('alert')).textContent).toContain('10 MiB')
   expect(requests.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0)
@@ -109,7 +141,7 @@ it('rejects a non-PDF file before any upload request', async () => {
   const requests = stubFetch()
   const user = userEvent.setup({ applyAccept: false })
   render(<DocumentReview sessionId="session-1" mode="upload" />)
-  await user.upload(await screen.findByLabelText('加入學校清單 PDF'),
+  await user.upload(await screen.findByLabelText('加入交換文件 PDF'),
     new File(['text'], 'partners.txt', { type: 'text/plain' }))
   expect((await screen.findByRole('alert')).textContent).toContain('不是 PDF')
   expect(requests.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(0)
@@ -121,12 +153,12 @@ it('stops the queue at five uploaded PDFs', async () => {
   }))
   const requests = stubFetch([], writes)
   render(<DocumentReview sessionId="session-1" mode="upload" />)
-  await screen.findByLabelText('加入學校清單 PDF')
+  await screen.findByLabelText('加入交換文件 PDF')
   for (let index = 1; index <= 5; index += 1) {
     await upload(pdfFile(`partners-${index}.pdf`))
     expect(await screen.findByText(`partners-${index}.pdf`, { selector: '.uploaded-document strong' })).toBeTruthy()
   }
-  await userEvent.upload(screen.getByLabelText('加入學校清單 PDF'), pdfFile('partners-6.pdf'))
+  await userEvent.upload(screen.getByLabelText('加入交換文件 PDF'), pdfFile('partners-6.pdf'))
   expect((await screen.findByRole('alert')).textContent).toContain('最多 5 份 PDF')
   expect(requests.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toHaveLength(5)
 })
@@ -138,21 +170,19 @@ it('shows an upload limit error without exposing the server response', async () 
   })
   vi.stubGlobal('fetch', requests)
   render(<DocumentReview sessionId="session-1" mode="upload" />)
-  await screen.findByLabelText('加入學校清單 PDF')
+  await screen.findByLabelText('加入交換文件 PDF')
   await upload()
   expect((await screen.findAllByText(/50 頁/)).length).toBeGreaterThan(1)
   expect(document.body.textContent).not.toContain('private server detail')
 })
 
-it('keeps an ambiguous row unselectable until its source is corrected', async () => {
+it('does not render a blank school name as a selectable row', async () => {
   stubFetch([documentResponse([candidate('row-1', {
     name: '', source_page: null, review_issues: ['學校名稱無法判定'],
   })])])
   render(<DocumentReview sessionId="session-1" mode="review" />)
-  const checkbox = await screen.findByRole('checkbox', { name: '選擇 未辨識學校名稱，交換計畫' })
-  expect(checkbox).toHaveProperty('disabled', true)
-  expect(screen.getByText('資料不足，無法選取')).toBeTruthy()
-  expect(screen.getByText('擷取結果有疑慮')).toBeTruthy()
+  expect(await screen.findByText('目前沒有可選擇的學校。請回到上傳步驟，確認 PDF 已解析完成。')).toBeTruthy()
+  expect(screen.queryByText('未辨識學校名稱')).toBeNull()
 })
 
 it('keeps distinct programs and flags exact duplicate school/program rows', async () => {

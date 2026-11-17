@@ -4,23 +4,39 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 
-from exangent.adapters.school_store import SchoolStore
+from exangent.adapters.school_store import SchoolSelectionError, SchoolStore
 from exangent.adapters.store import Store
 from exangent.domain import eligibility
 from exangent.domain.exploration_ranking import SchoolRankingFacts, school_identity_key
-from exangent.domain.living_cost import LivingCost, estimate_twd
+from exangent.domain.living_cost import ExchangeRateSnapshot, LivingCost, estimate_twd
 from exangent.domain.models import AdvisorState, Candidate, Requirement
-from exangent.domain.ranking import parse_budget_preference
+from exangent.domain.school_cost import summarize_school_costs
 from exangent.domain.school_identity import make_school_identity
-from exangent.domain.school_information import SchoolFact
+from exangent.domain.school_information import (
+    SchoolFact,
+    city_identity_key,
+    verified_city,
+)
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.domain.sources import canonicalize_https_url
-from exangent.services.exploration import SelectedSchoolResearcher
+from exangent.domain.student_budget import parse_monthly_total
+from exangent.services.deep_school_research import (
+    DETAIL_RESEARCH_VERSION,
+    DeepSchoolResearcher,
+)
+from exangent.services.exploration import RESEARCH_PIPELINE_VERSION
+from exangent.services.home_document_rules import pdf_page_sections
 from exangent.services.school_information import SchoolInformationService
+from exangent.services.school_summary import (
+    DETAIL_SUMMARY_VERSION,
+    SchoolSummaryService,
+)
 
 
 class SchoolDetailError(RuntimeError):
@@ -37,11 +53,13 @@ class SchoolDetailService:
         *,
         researcher: Callable[[Candidate, str], SchoolRankingFacts] | None = None,
         information_service: SchoolInformationService | None = None,
+        summary_service: SchoolSummaryService | None = None,
     ):
         self.store = store
         self.school_store = school_store
-        self.researcher = researcher or SelectedSchoolResearcher(school_store)
+        self.researcher = researcher or DeepSchoolResearcher(school_store)
         self.information_service = information_service or SchoolInformationService(school_store)
+        self.summary_service = summary_service or SchoolSummaryService(school_store)
 
     def get_detail(self, session_id: str, school_id: str) -> dict:
         state, candidates, contexts = self._selected_school(session_id, school_id)
@@ -51,7 +69,12 @@ class SchoolDetailService:
             intro = None
         else:
             intro = self.information_service.get_intro_facts(identity.identity_key)
-        facts = [fact.model_dump(mode="json") for fact in (intro.facts if intro else [])]
+        city = verified_city(candidate, intro.facts) if intro else None
+        city_key = city_identity_key(candidate.country, city) if city else None
+        city_intro = self.information_service.get_intro_facts(city_key) if city_key else None
+        all_facts = [*(intro.facts if intro else []), *(city_intro.facts if city_intro else [])]
+        facts = [fact.model_dump(mode="json") for fact in all_facts]
+        detail_summary = self.summary_service.detail_lookup(school_id, all_facts)
         sections: dict[str, list[dict]] = defaultdict(list)
         for fact in facts:
             sections[fact["field"]].append(fact)
@@ -79,6 +102,7 @@ class SchoolDetailService:
                     "language": item.language_text,
                     "notes": item.notes_text,
                     "home_status": home.status,
+                    "home_issues": home.issues,
                     "home_checks": [check.model_dump(mode="json") for check in home.checks],
                     "supplemental_prompts": [
                         prompt.model_dump(mode="json") for prompt in home.supplemental_prompts
@@ -94,9 +118,18 @@ class SchoolDetailService:
         if intro is not None:
             for source in intro.sources:
                 source_rows[source.source_id] = source.model_dump(mode="json")
+        if city_intro is not None:
+            for source in city_intro.sources:
+                source_rows[source.source_id] = source.model_dump(mode="json")
         for item, context in zip(candidates, contexts, strict=True):
+            source_rows[f"home-row:{item.document_id}:{item.source_page or 0}"] = {
+                "source_id": f"home-row:{item.document_id}:{item.source_page or 0}",
+                "source_type": "home_pdf", "title": item.source_filename or "交換學校清單",
+                "document_id": item.document_id, "page_number": item.source_page,
+                "observed_at": context["candidate"].get("document_created_at"),
+            }
             for source in context["evidence_state"].get("home_sources", []):
-                if source.get("reviewed") is True:
+                if source.get("reviewed") is True and source.get("document_id") != item.document_id:
                     source_rows[source["source_id"]] = {
                         "source_id": source["source_id"],
                         "source_type": "home_pdf",
@@ -105,18 +138,27 @@ class SchoolDetailService:
                         "document_id": source.get("document_id"),
                         "observed_at": context["candidate"].get("document_created_at"),
                     }
+        linked_materials = self.linked_material_pages(session_id, school_id, candidates)
+        for page in linked_materials:
+            source_rows[page["source_id"]] = page
 
         return {
             "school_id": school_id,
             "school_name": candidate.name,
             "country": candidate.country,
             "region": self._region(candidate),
+            "city": city,
+            "detail_summary": detail_summary.model_dump(mode="json") if detail_summary else None,
             "programs": programs,
             "facts": facts,
             "overview": sections.get("overview", []),
-            "courses": [*sections.get("courses", []), *sections.get("programs", [])],
+            "courses": sections.get("courses", []),
             "housing": sections.get("housing", []),
             "living_cost": self._living_costs(sections.get("living_cost", [])),
+            "school_cost": summarize_school_costs(
+                all_facts, None, date.today(),
+                self.school_store.get_city_index(candidate.country, city) if city else None,
+            ).model_dump(mode="json"),
             "transport": sections.get("transport", []),
             "student_life": sections.get("student_life", []),
             "other_facts": {
@@ -128,11 +170,118 @@ class SchoolDetailService:
                 }
             },
             "sources": list(source_rows.values()),
+            "linked_materials": linked_materials,
             "gaps": intro.gaps if intro is not None else ["目前沒有可引用的學校介紹資料。"],
             "warnings": intro.warnings if intro is not None else [],
             "research_progress": self._research_progress(session_id, school_id),
             "host_status": self._host_status(session_id, school_id, state, candidates, contexts),
         }
+
+    def linked_material_pages(self, session_id: str, school_id: str,
+                              candidates: list[Candidate] | None = None) -> list[dict]:
+        """Only read pages explicitly linked to this session's reviewed candidate IDs."""
+        candidates = candidates or self.selected_candidates(session_id, school_id)
+        documents = {item["id"]: item for item in self.store.get_documents(session_id)}
+        records: list[dict] = []
+        seen: set[tuple[str, int]] = set()
+        for candidate in candidates:
+            for link in self.store.get_school_document_links(session_id, candidate.id):
+                document = documents.get(link["document_id"])
+                if not document or document["document_type"] != "school_material":
+                    continue
+                try:
+                    sections = pdf_page_sections(self.store.document_path(session_id, document["id"]).read_bytes())
+                except (OSError, ValueError):
+                    continue
+                for section in sections:
+                    key = (document["id"], section.page)
+                    if (key in seen or section.page < link["first_page"]
+                        or section.page > link["last_page"] or not section.exact_text.strip()):
+                        continue
+                    seen.add(key)
+                    records.append({
+                        "source_id": f"uploaded-school:{document['id']}:p{section.page}",
+                        "source_type": "private_school_pdf", "title": document["filename"],
+                        "document_id": document["id"], "page_number": section.page,
+                        "content_hash": document["sha256"], "excerpt": section.exact_text[:4000],
+                        "observed_at": document["created_at"],
+                    })
+        return records
+
+    def get_comparison(self, session_id: str) -> dict:
+        """Summarize the same versioned evidence used by each selected detail page."""
+        selection = self.get_selection(session_id)
+        started = set(selection["researched_school_ids"])
+        rows = []
+        for school_id in selection["school_ids"]:
+            if school_id not in started:
+                continue
+            detail = self.get_detail(session_id, school_id)
+            topic_rows = {}
+            for field, label in (("courses", "課程"), ("housing", "住宿"),
+                                 ("transport", "交通"), ("support_services", "學生支援")):
+                facts = detail["other_facts"].get(field, []) if field == "support_services" else detail[field]
+                usable = next((fact for fact in facts if fact["status"] == "usable"), None)
+                stale = next((fact for fact in facts if fact["status"] == "stale"), None)
+                selected = usable or stale
+                summary = (detail["detail_summary"] or {}).get("sections", {}).get(field, {})
+                summary_text = str(summary.get("text") or selected["value"]) if selected else ""
+                if selected and (len(summary_text) > 180 or not re.search(r"[\u3400-\u9fff]", summary_text)):
+                    summary_text = f"已找到可核對的{label}資料；中文摘要待補。"
+                topic_rows[field] = {
+                    "status": "available" if usable else "reference" if stale else "missing",
+                    "summary": summary_text if selected else None,
+                    "reason": None if usable else "資料年度未明或已過期，僅供參考。" if stale else f"尚無可核對的{label}資料。",
+                    "source_ids": [selected["source_id"]] if selected else [],
+                    "document_year": selected["document_year"] if selected else None,
+                    "observed_at": selected["observed_at"] if selected else None,
+                }
+            programs = detail["programs"]
+            home_statuses = {item["home_status"] for item in programs}
+            home_status = "fail" if "fail" in home_statuses else "unknown" if "unknown" in home_statuses else "pass"
+            source_ids = [f"home-row:{item['source']['document_id']}:{item['source'].get('page') or 0}"
+                          for item in programs if item["source"].get("document_id")]
+            topic_rows["programs"] = {
+                "status": "available" if programs else "missing",
+                "summary": "、".join(item["program"] or "交換方案" for item in programs) if programs else None,
+                "reason": None if programs else "交換學校清單未提供方案。",
+                "source_ids": source_ids,
+                "document_year": None,
+                "observed_at": None,
+            }
+            cost = detail["school_cost"]
+            budget = cost.get("monthly_budget")
+            partial = cost.get("partial_prices") or []
+            index = cost.get("city_index")
+            topic_rows["living_cost"] = {
+                "status": "available" if budget and budget["status"] == "comparable" else "reference" if budget or partial or index else "missing",
+                "summary": (f"{budget['currency']} {budget['lower']}–{budget['upper']}／月" if budget else
+                            f"{partial[0]['currency']} {partial[0]['amount']}（部分價格）" if partial else
+                            f"相對指標 {index['value']}" if index else None),
+                "reason": cost["comparison_reason"],
+                "source_ids": [budget["source_id"]] if budget else [partial[0]["source_id"]] if partial else [],
+                "document_year": budget.get("document_year") if budget else None,
+                "observed_at": index.get("observed_at") if index else None,
+                "monthly_budget": budget,
+                "partial_prices": partial,
+                "city_index": index,
+            }
+            data_fingerprint = [
+                (fact["id"], fact["status"], fact["content_hash"]) for fact in detail["facts"]
+            ]
+            data_version = hashlib.sha256(json.dumps({"facts": data_fingerprint,
+                "programs": [(item["candidate_id"], item["home_status"]) for item in programs],
+                "cost": cost, "research": detail["research_progress"]},
+                sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
+            rows.append({
+                "school_id": school_id, "school_name": detail["school_name"],
+                "country": detail["country"], "city": detail["city"],
+                "data_version": data_version, "home_status": home_status,
+                "host_status": detail["host_status"]["status"],
+                "source_index": {source["source_id"]: number for number, source in enumerate(detail["sources"], 1)},
+                "topics": topic_rows, "research_progress": detail["research_progress"],
+            })
+        return {"selection_version": selection["selection_version"], "schools": rows}
 
     def start_research(self, session_id: str, school_id: str) -> dict:
         _state, candidates, _contexts = self._selected_school(session_id, school_id)
@@ -142,19 +291,80 @@ class SchoolDetailService:
         )
         if existing is not None:
             return self._job_response(existing, reused=True)
-        job, created = self.school_store.create_detail_research_job(
-            session_id,
-            school_id,
-            version_key,
-            {
-                "status": "queued",
-                "phase": "queued",
-                "processed_schools": 0,
-                "total_schools": 1,
-                "gaps": [],
-            },
-        )
+        try:
+            job, created = self.school_store.create_detail_research_job(
+                session_id, school_id, version_key, self._queued_job_data()
+            )
+        except SchoolSelectionError as exc:
+            raise SchoolDetailError(str(exc), 409) from exc
         return self._job_response(job, reused=not created)
+
+    @staticmethod
+    def _queued_job_data() -> dict:
+        return {"status": "queued", "phase": "queued", "processed_schools": 0,
+                "total_schools": 1, "gaps": []}
+
+    def get_selection(self, session_id: str) -> dict:
+        candidates = [Candidate.model_validate(row) for row in self.store.get_reviewed_candidates(session_id)]
+        stored = self.school_store.get_detail_selection(session_id)
+        exploration = self.school_store.latest_exploration_job(session_id)
+        if stored is not None and exploration and stored["selection_version"] != exploration.get("selection_version"):
+            return {"selection_version": exploration.get("selection_version"), "revision": 0,
+                    "school_ids": [], "schools": [],
+                    "researched_school_ids": stored["researched_school_ids"],
+                    "remaining_slots": stored["remaining_slots"]}
+        if stored is not None:
+            names = {school_identity_key(item): item.name for item in candidates}
+            return {**stored, "schools": [
+                {"school_id": school_id, "school_name": names.get(school_id, school_id)}
+                for school_id in stored["school_ids"]
+            ]}
+        return {"selection_version": exploration.get("selection_version") if exploration else None,
+                "revision": 0, "school_ids": [], "schools": [],
+                "researched_school_ids": [], "remaining_slots": 5}
+
+    def save_selection(self, session_id: str, selection_version: str,
+                       expected_revision: int, school_ids: list[str]) -> dict:
+        exploration = self.school_store.latest_exploration_job(session_id)
+        if exploration is None or exploration.get("selection_version") != selection_version:
+            raise SchoolDetailError("選校資料版本已更新，請重新載入 Step 4。", 409)
+        for school_id in school_ids:
+            self._selected_school(session_id, school_id)
+        try:
+            return self.school_store.save_detail_selection(
+                session_id, selection_version, expected_revision, school_ids
+            )
+        except SchoolSelectionError as exc:
+            raise SchoolDetailError(str(exc), 409) from exc
+
+    def start_batch(self, session_id: str, selection_version: str) -> dict:
+        selection = self.get_selection(session_id)
+        exploration = self.school_store.latest_exploration_job(session_id)
+        if exploration is None or exploration.get("selection_version") != selection_version:
+            raise SchoolDetailError("Step 2 選校或 Step 3 資料已更新，請回 Step 4 重新確認。", 409)
+        school_ids = selection["school_ids"]
+        if not school_ids:
+            raise SchoolDetailError("請先在 Step 4 選擇至少一間學校。", 409)
+        jobs = []
+        for school_id in school_ids:
+            candidates = self._selected_school(session_id, school_id)[1]
+            jobs.append((school_id, self._version_key(session_id, school_id, candidates), self._queued_job_data()))
+        try:
+            reserved = self.school_store.create_detail_research_jobs_batch(
+                session_id, selection_version, jobs
+            )
+        except SchoolSelectionError as exc:
+            raise SchoolDetailError(str(exc), 409) from exc
+        return {"selection": self.get_selection(session_id),
+                "jobs": [self._job_response(job, reused=not created) for job, created in reserved],
+                "max_concurrency": 2}
+
+    def run_batch(self, session_id: str, jobs: list[dict]) -> None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.run_research, session_id, job["school_id"], job["job_id"])
+                       for job in jobs if job["status"] == "queued"]
+            for future in futures:
+                future.result()
 
     def run_research(self, session_id: str, school_id: str, job_id: str) -> dict:
         job = self.school_store.get_detail_research_job(session_id, school_id, job_id)
@@ -170,10 +380,24 @@ class SchoolDetailService:
         identity = make_school_identity(representative.country, representative.name)
         research_id = identity.identity_key or school_id
         try:
-            researched = SchoolRankingFacts.model_validate(
-                self.researcher(representative, research_id)
-            )
+            def update_topic(field: str, status: str, outcome: dict | None = None) -> None:
+                current = self.school_store.get_detail_research_job(session_id, school_id, job_id)
+                topic_outcomes = dict(current.get("topic_outcomes") or {})
+                if outcome is not None:
+                    topic_outcomes[field] = outcome
+                self.school_store.update_detail_research_job(
+                    session_id, school_id, job_id,
+                    {"phase": field, "topic_status": status, "topic_outcomes": topic_outcomes},
+                )
+
+            result = (self.researcher(representative, research_id, update_topic)
+                      if isinstance(self.researcher, DeepSchoolResearcher)
+                      else self.researcher(representative, research_id))
+            researched = SchoolRankingFacts.model_validate(result)
             self._persist_research_result(researched)
+            self.summary_service.summarize_detail(
+                school_id, candidates[0].name, list(getattr(researched, "facts", []))
+            )
             gaps = list(getattr(researched, "gaps", []))
             if not getattr(researched, "facts", []):
                 gaps.append("目前沒有可引用的深入介紹資料。")
@@ -209,7 +433,19 @@ class SchoolDetailService:
         identity = make_school_identity(candidates[0].country, candidates[0].name)
         if identity.identity_key is None:
             return []
-        return self.information_service.get_intro_facts(identity.identity_key).facts
+        school_facts = self.information_service.get_intro_facts(identity.identity_key).facts
+        city = verified_city(candidates[0], school_facts)
+        city_key = city_identity_key(candidates[0].country, city) if city else None
+        return [*school_facts, *(self.information_service.get_intro_facts(city_key).facts if city_key else [])]
+
+    def conversation_version(self, session_id: str, school_id: str) -> str:
+        candidates = self.selected_candidates(session_id, school_id)
+        facts = self.school_facts(session_id, school_id)
+        payload = {"research": self._version_key(session_id, school_id, candidates),
+                   "facts": sorted((fact.id, fact.content_hash, fact.status) for fact in facts),
+                   "linked_materials": sorted((page["source_id"], page["content_hash"])
+                                              for page in self.linked_material_pages(session_id, school_id, candidates))}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def _selected_school(self, session_id: str, school_id: str):
         try:
@@ -360,10 +596,16 @@ class SchoolDetailService:
                 }
                 for source in context["evidence_state"].get("home_sources", [])
             )
+        linked_versions = sorted((page["source_id"], page["content_hash"])
+                                 for page in self.linked_material_pages(session_id, school_id, candidates))
         value = {
             "school_id": school_id,
+            "research_pipeline_version": RESEARCH_PIPELINE_VERSION,
+            "detail_research_version": DETAIL_RESEARCH_VERSION,
+            "detail_summary_version": DETAIL_SUMMARY_VERSION,
             "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
             "sources": sorted(source_versions, key=lambda item: item["source_id"] or ""),
+            "linked_materials": linked_versions,
             "summary_revision": state_data.get("summary_revision"),
         }
         return hashlib.sha256(
@@ -382,24 +624,38 @@ class SchoolDetailService:
             self.school_store.save_school_information(source, by_source.get(source_id, []))
 
     def _living_costs(self, costs: list[dict]) -> list[dict]:
-        rates = self.school_store.latest_exchange_rate_snapshot()
+        rates = self.school_store.latest_exchange_rate_snapshot() or ExchangeRateSnapshot(
+            ecb_observed_at=None, bank_observed_at=None
+        )
         result = []
         for fact in costs:
-            value, reason = parse_budget_preference(fact["value"])
+            parsed = parse_monthly_total(fact["value"], fact["excerpt"])
             estimate = None
-            if value is not None and rates is not None:
-                cost = LivingCost(
-                    amount=value.amount,
-                    currency=value.currency,
-                    period=value.period,
-                    status=fact["status"],
-                    data_date=fact.get("observed_at"),
-                    valid_period=fact.get("valid_period"),
-                    source_id=fact["source_id"],
-                    excerpt=fact["excerpt"],
-                )
-                estimate = estimate_twd(cost, rates, date.today()).model_dump(mode="json")
-            result.append({**fact, "estimate": estimate, "unknown_reason": reason if value is None else None})
+            monthly_range = None
+            if parsed is not None and fact["status"] == "usable":
+                def converted(amount, parsed=parsed, fact=fact):
+                    return estimate_twd(LivingCost(
+                        amount=amount, currency=parsed.currency, period="month", status="usable",
+                        data_date=fact.get("observed_at"), valid_period=fact.get("valid_period"),
+                        source_id=fact["source_id"], excerpt=fact["excerpt"],
+                    ), rates, date.today())
+
+                lower = converted(parsed.lower)
+                upper = converted(parsed.upper)
+                estimate = lower.model_dump(mode="json")
+                monthly_range = {
+                    "lower": str(parsed.lower), "upper": str(parsed.upper),
+                    "currency": parsed.currency,
+                    "lower_twd": str(lower.approximate_twd) if lower.approximate_twd is not None else None,
+                    "upper_twd": str(upper.approximate_twd) if upper.approximate_twd is not None else None,
+                    "source_scope": "city_reference" if fact["source_type"] == "city_web" else "school",
+                }
+            text = f"{fact['value']} {fact['excerpt']}".casefold()
+            reason = ("不含房租，不能合計為完整月生活費。"
+                      if "without rent" in text or "excluding rent" in text or "不含房租" in text
+                      else "項目、幣別或期間不足以確認完整月生活費。")
+            result.append({**fact, "estimate": estimate, "monthly_range": monthly_range,
+                           "unknown_reason": None if parsed else reason})
         return result
 
     @staticmethod
@@ -440,6 +696,6 @@ class SchoolDetailService:
         return {
             key: job.get(key)
             for key in (
-                "job_id", "school_id", "status", "phase", "processed_schools", "total_schools", "gaps"
+                "job_id", "school_id", "status", "phase", "topic_status", "processed_schools", "total_schools", "gaps"
             )
         } | {"reused": reused}

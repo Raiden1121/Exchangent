@@ -54,6 +54,8 @@ export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
     ? state.confirmed_preferences.factors
     : state.draft.preference_draft.factors
   const lines = factLines(facts)
+  const references = state.language_references ?? []
+  const hasMappedReference = references.some((reference) => reference.status === 'mapped' && reference.level)
   const optionalUntilSource = new Set(['home_institution', 'year', 'term'])
   const sourcePromptFields = new Set([...state.pending_prompts, ...state.deferred_prompts].flatMap((prompt) => {
     if (typeof prompt !== 'object' || prompt === null || !('requirement' in prompt) || !prompt.requirement) return []
@@ -66,6 +68,7 @@ export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
     return value === null || value === '' || (Array.isArray(value) && value.length === 0)
   }))
   for (const field of ['degree', 'departure_year', 'major', 'grade', 'grade_scale', 'language_tests', 'language_levels', 'nationality'] as const) {
+    if (field === 'language_levels' && hasMappedReference) continue
     const value = facts[field]
     if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {
       missingFields.add(field)
@@ -79,6 +82,12 @@ export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
       {lines.length > 0 ? (
         <ul>{lines.map((line) => <li key={line}>{line}</li>)}</ul>
       ) : <p>目前尚未整理到可用的申請條件。</p>}
+      {references.filter((reference) => reference.status === 'mapped' && reference.level).map((reference, index) => (
+        <p key={`${reference.language}-${reference.level}-${index}`}>
+          {reference.language === 'English' ? '英文' : reference.language === 'French' ? '法文' : reference.language} CEFR 參考級別：{reference.level}{reference.estimated ? '（估計）' : ''}。
+          此為檢定分數對照，不是獨立語言級別證明。
+        </p>
+      ))}
       {factors.length > 0 && (
         <p>你在意的方向：{factors.map((factor) => `${preferenceLabels[factor.key]}：${factor.value}`).join('；')}。</p>
       )}

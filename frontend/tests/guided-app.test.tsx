@@ -31,7 +31,7 @@ it('opens with document upload and explains locked future stages', async () => {
   }))
   render(<App />)
 
-  expect(await screen.findByRole('heading', { name: '上傳交換校清單' })).toBeTruthy()
+  expect(await screen.findByRole('heading', { name: '上傳交換文件' })).toBeTruthy()
   const navigation = screen.getByRole('navigation', { name: '申請流程' })
   expect(navigation.querySelectorAll('button')).toHaveLength(5)
   await userEvent.click(screen.getByRole('button', { name: /申請訪談/ }))

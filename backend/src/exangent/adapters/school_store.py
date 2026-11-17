@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from exangent.domain.city_cost_index import CityCostIndex
 from exangent.domain.living_cost import ExchangeRateSnapshot
 from exangent.domain.school_identity import (
     SchoolMaterialIndex,
@@ -13,9 +14,14 @@ from exangent.domain.school_identity import (
     normalize_identity_name,
 )
 from exangent.domain.school_information import SchoolFact, SchoolSource
+from exangent.domain.school_summary import SchoolSummaryResult
 
 
 class ExplorationConcurrencyError(RuntimeError):
+    pass
+
+
+class SchoolSelectionError(RuntimeError):
     pass
 
 
@@ -63,6 +69,7 @@ class SchoolStore:
                     country TEXT NOT NULL DEFAULT '',
                     aliases TEXT NOT NULL DEFAULT '[]',
                     campus_name TEXT,
+                    city_name TEXT,
                     content_hash TEXT NOT NULL,
                     relative_path TEXT,
                     page_number INTEGER,
@@ -100,9 +107,18 @@ class SchoolStore:
             db.execute(
                 """CREATE TABLE IF NOT EXISTS school_public_search_attempts (
                     school_id TEXT PRIMARY KEY,
-                    searched_on TEXT NOT NULL
+                    searched_on TEXT NOT NULL,
+                    pipeline_version INTEGER NOT NULL DEFAULT 0
                 )"""
             )
+            search_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(school_public_search_attempts)")
+            }
+            if "pipeline_version" not in search_columns:
+                db.execute(
+                    "ALTER TABLE school_public_search_attempts "
+                    "ADD COLUMN pipeline_version INTEGER NOT NULL DEFAULT 0"
+                )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS school_information_gaps (
                     school_id TEXT NOT NULL,
@@ -110,6 +126,16 @@ class SchoolStore:
                     detail TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(school_id, code)
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS school_information_summaries (
+                    school_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    prompt_version INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(school_id, fingerprint, prompt_version)
                 )"""
             )
             db.execute(
@@ -137,6 +163,20 @@ class SchoolStore:
                 "ON school_exploration_jobs(session_id, created_at)"
             )
             db.execute(
+                """CREATE TABLE IF NOT EXISTS school_exploration_activities (
+                    job_id TEXT NOT NULL,
+                    school_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(job_id, school_id, stage),
+                    FOREIGN KEY(job_id) REFERENCES school_exploration_jobs(job_id) ON DELETE CASCADE
+                )"""
+            )
+            db.execute(
                 """CREATE TABLE IF NOT EXISTS school_detail_research_jobs (
                     job_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -153,6 +193,32 @@ class SchoolStore:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_school_detail_jobs_session "
                 "ON school_detail_research_jobs(session_id, school_id, created_at)"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS school_detail_selections (
+                    session_id TEXT PRIMARY KEY,
+                    selection_version TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    school_ids TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS school_detail_messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    school_id TEXT NOT NULL,
+                    data_version TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                )"""
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_school_detail_messages_scope "
+                "ON school_detail_messages(session_id, school_id, data_version, created_at)"
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS school_host_status (
@@ -179,6 +245,16 @@ class SchoolStore:
                     FOREIGN KEY(job_id) REFERENCES school_exploration_jobs(job_id) ON DELETE CASCADE
                 )"""
             )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS city_cost_indexes (
+                    city_key TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    period TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY(city_key, metric, period, provider)
+                )"""
+            )
             source_columns = {
                 row["name"] for row in db.execute("PRAGMA table_info(school_information_sources)")
             }
@@ -187,9 +263,29 @@ class SchoolStore:
                 ("country", "TEXT NOT NULL DEFAULT ''"),
                 ("aliases", "TEXT NOT NULL DEFAULT '[]'"),
                 ("campus_name", "TEXT"),
+                ("city_name", "TEXT"),
             ):
                 if name not in source_columns:
                     db.execute(f"ALTER TABLE school_information_sources ADD COLUMN {name} {declaration}")
+
+    def save_city_index(self, index: CityCostIndex) -> None:
+        city_key = f"{normalize_identity_name(index.country)}:{normalize_identity_name(index.city)}"
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO city_cost_indexes(city_key,metric,period,provider,data) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(city_key,metric,period,provider) DO UPDATE SET data=excluded.data",
+                (city_key, index.metric, index.period, index.provider,
+                 index.model_dump_json()),
+            )
+
+    def get_city_index(self, country: str, city: str) -> CityCostIndex | None:
+        city_key = f"{normalize_identity_name(country)}:{normalize_identity_name(city)}"
+        with self._db() as db:
+            row = db.execute(
+                "SELECT data FROM city_cost_indexes WHERE city_key=? "
+                "ORDER BY period DESC LIMIT 1", (city_key,),
+            ).fetchone()
+        return CityCostIndex.model_validate_json(row["data"]) if row else None
 
     def replace_root_materials(self, root_key: str, items: list[SchoolMaterialIndex]) -> None:
         with self._db() as db:
@@ -254,9 +350,9 @@ class SchoolStore:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """INSERT OR REPLACE INTO school_information_sources(
-                    source_id,school_id,source_type,school_name,country,aliases,campus_name,
+                    source_id,school_id,source_type,school_name,country,aliases,campus_name,city_name,
                     content_hash,relative_path,page_number,url,title,observed_at,document_year,valid_period
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     source.source_id,
                     source.school_id,
@@ -265,6 +361,7 @@ class SchoolStore:
                     source.country,
                     json.dumps(source.aliases, ensure_ascii=False),
                     source.campus_name,
+                    source.city_name,
                     source.content_hash,
                     source.relative_path,
                     source.page_number,
@@ -347,6 +444,7 @@ class SchoolStore:
                 country=row["country"] or "unknown",
                 aliases=json.loads(row["aliases"]),
                 campus_name=row["campus_name"],
+                city_name=row["city_name"],
                 content_hash=row["content_hash"],
                 relative_path=row["relative_path"],
                 page_number=row["page_number"],
@@ -401,20 +499,49 @@ class SchoolStore:
             ).fetchall()
         return [str(row["detail"]) for row in rows]
 
-    def last_public_search_attempt(self, school_id: str) -> date | None:
+    def get_school_summary(
+        self, school_id: str, fingerprint: str, prompt_version: int
+    ) -> SchoolSummaryResult | None:
         with self._db() as db:
             row = db.execute(
-                "SELECT searched_on FROM school_public_search_attempts WHERE school_id=?",
-                (school_id,),
+                "SELECT data FROM school_information_summaries "
+                "WHERE school_id=? AND fingerprint=? AND prompt_version=?",
+                (school_id, fingerprint, prompt_version),
             ).fetchone()
-        return date.fromisoformat(row["searched_on"]) if row else None
+        return SchoolSummaryResult.model_validate_json(row["data"]) if row else None
 
-    def record_public_search_attempt(self, school_id: str, searched_on: date) -> None:
+    def save_school_summary(
+        self, school_id: str, prompt_version: int, summary: SchoolSummaryResult
+    ) -> None:
         with self._db() as db:
             db.execute(
-                "INSERT INTO school_public_search_attempts(school_id,searched_on) VALUES (?,?) "
-                "ON CONFLICT(school_id) DO UPDATE SET searched_on=excluded.searched_on",
-                (school_id, searched_on.isoformat()),
+                "INSERT OR REPLACE INTO school_information_summaries"
+                "(school_id,fingerprint,prompt_version,data,updated_at) VALUES (?,?,?,?,?)",
+                (school_id, summary.fingerprint, prompt_version,
+                 summary.model_dump_json(), datetime.now(UTC).isoformat()),
+            )
+
+    def last_public_search_attempt(
+        self, school_id: str, *, pipeline_version: int | None = None
+    ) -> date | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT searched_on,pipeline_version FROM school_public_search_attempts WHERE school_id=?",
+                (school_id,),
+            ).fetchone()
+        if row and pipeline_version is not None and row["pipeline_version"] != pipeline_version:
+            return None
+        return date.fromisoformat(row["searched_on"]) if row else None
+
+    def record_public_search_attempt(
+        self, school_id: str, searched_on: date, *, pipeline_version: int = 0
+    ) -> None:
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO school_public_search_attempts(school_id,searched_on,pipeline_version) VALUES (?,?,?) "
+                "ON CONFLICT(school_id) DO UPDATE SET searched_on=excluded.searched_on, "
+                "pipeline_version=excluded.pipeline_version",
+                (school_id, searched_on.isoformat(), pipeline_version),
             )
 
     def has_retryable_school_information_gap(self, school_id: str) -> bool:
@@ -553,6 +680,7 @@ class SchoolStore:
                 "DELETE FROM school_exploration_snapshots WHERE session_id=? AND job_id=?",
                 (session_id, job_id),
             )
+            db.execute("DELETE FROM school_exploration_activities WHERE job_id=?", (job_id,))
             db.execute(
                 "UPDATE school_exploration_jobs SET status='queued',data=?,created_at=?,updated_at=? "
                 "WHERE session_id=? AND job_id=?",
@@ -566,6 +694,51 @@ class SchoolStore:
             )
         return restarted
 
+    def upsert_exploration_activity(
+        self, job_id: str, school_id: str, stage: str, status: str, detail: str,
+        *, lease_token: str | None = None,
+    ) -> None:
+        positions = {
+            "material": 1, "school_search": 2, "source_review": 3,
+            "city": 4, "city_budget": 5, "summary": 6, "result": 7,
+        }
+        if stage not in positions or status not in {"running", "complete", "skipped", "failed"}:
+            raise ValueError("invalid exploration activity")
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            if lease_token is not None:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT data FROM school_exploration_jobs WHERE job_id=?", (job_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError("exploration job not found")
+                job = json.loads(row["data"])
+                if job.get("lease_token") != lease_token or job.get("status") != "running":
+                    raise ExplorationConcurrencyError("Exploration worker lease changed.")
+            db.execute(
+                """INSERT INTO school_exploration_activities
+                   (job_id,school_id,stage,position,status,detail,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)
+                   ON CONFLICT(job_id,school_id,stage) DO UPDATE SET
+                     status=excluded.status,detail=excluded.detail,updated_at=excluded.updated_at""",
+                (job_id, school_id, stage, positions[stage], status, detail, now, now),
+            )
+
+    def list_exploration_activities(self, job_id: str) -> dict[str, list[dict]]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT school_id,stage,status,detail,created_at,updated_at "
+                "FROM school_exploration_activities WHERE job_id=? ORDER BY school_id,position",
+                (job_id,),
+            ).fetchall()
+        by_school: dict[str, list[dict]] = {}
+        for row in rows:
+            by_school.setdefault(row["school_id"], []).append({
+                key: row[key] for key in ("stage", "status", "detail", "created_at", "updated_at")
+            })
+        return by_school
+
     def latest_exploration_job(self, session_id: str) -> dict | None:
         with self._db() as db:
             row = db.execute(
@@ -574,6 +747,101 @@ class SchoolStore:
                 (session_id,),
             ).fetchone()
         return json.loads(row["data"]) if row else None
+
+    def get_detail_selection(self, session_id: str) -> dict | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT selection_version,revision,school_ids FROM school_detail_selections WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            used = [item[0] for item in db.execute(
+                "SELECT DISTINCT school_id FROM school_detail_research_jobs WHERE session_id=? ORDER BY school_id",
+                (session_id,),
+            )]
+        if row is None:
+            return None
+        return {"selection_version": row["selection_version"], "revision": row["revision"],
+                "school_ids": json.loads(row["school_ids"]), "researched_school_ids": used,
+                "remaining_slots": max(0, 5 - len(used))}
+
+    def save_detail_selection(
+        self, session_id: str, selection_version: str, expected_revision: int, school_ids: list[str]
+    ) -> dict:
+        if len(school_ids) > 5 or len(school_ids) != len(set(school_ids)):
+            raise SchoolSelectionError("最多只能選擇五間不同學校。")
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute(
+                "SELECT selection_version,revision,school_ids FROM school_detail_selections WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            new_version = bool(current and current["selection_version"] != selection_version)
+            if new_version and expected_revision != 0:
+                raise SchoolSelectionError("選校版本已更新，請重新載入清單。")
+            if current and not new_version and current["revision"] != expected_revision:
+                if json.loads(current["school_ids"]) == school_ids:
+                    return self.get_detail_selection(session_id) or {}
+                raise SchoolSelectionError("選校版本已更新，請重新載入清單。")
+            if not current and expected_revision != 0:
+                raise SchoolSelectionError("選校版本已更新，請重新載入清單。")
+            used = {row[0] for row in db.execute(
+                "SELECT DISTINCT school_id FROM school_detail_research_jobs WHERE session_id=?",
+                (session_id,),
+            )}
+            if len(used | set(school_ids)) > 5:
+                raise SchoolSelectionError("本次工作階段已啟動研究的學校名額不能換成第六間。")
+            revision = (current["revision"] + 1) if current and not new_version else 1
+            db.execute(
+                "INSERT INTO school_detail_selections(session_id,selection_version,revision,school_ids,updated_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET "
+                "selection_version=excluded.selection_version,revision=excluded.revision,"
+                "school_ids=excluded.school_ids,updated_at=excluded.updated_at",
+                (session_id, selection_version, revision, json.dumps(school_ids), now),
+            )
+        return self.get_detail_selection(session_id) or {}
+
+    def append_detail_message(self, session_id: str, school_id: str, data_version: str,
+                              role: str, data: dict) -> dict:
+        now = datetime.now(UTC).isoformat()
+        stored = {"id": str(uuid4()), "role": role, "created_at": now, **data}
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO school_detail_messages(id,session_id,school_id,data_version,role,data,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (stored["id"], session_id, school_id, data_version, role,
+                 json.dumps(stored, ensure_ascii=False, allow_nan=False), now),
+            )
+        return stored
+
+    def list_detail_messages(self, session_id: str, school_id: str, data_version: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT data FROM school_detail_messages WHERE session_id=? AND school_id=? "
+                "AND data_version=? ORDER BY created_at,id",
+                (session_id, school_id, data_version),
+            ).fetchall()
+        return [json.loads(row["data"]) for row in rows]
+
+    def append_detail_exchange(self, session_id: str, school_id: str, data_version: str,
+                               question: str, answer: dict) -> list[dict]:
+        now = datetime.now(UTC).isoformat()
+        messages = [
+            {"id": str(uuid4()), "role": "user", "created_at": now, "text": question},
+            {"id": str(uuid4()), "role": "assistant", "created_at": now,
+             "text": answer["answer"], "citations": answer.get("citations", []),
+             "insufficient_evidence": answer.get("insufficient_evidence", False)},
+        ]
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for message in messages:
+                db.execute(
+                    "INSERT INTO school_detail_messages(id,session_id,school_id,data_version,role,data,created_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (message["id"], session_id, school_id, data_version, message["role"],
+                     json.dumps(message, ensure_ascii=False, allow_nan=False), now),
+                )
+        return messages
 
     def create_detail_research_job(
         self, session_id: str, school_id: str, version_key: str, data: dict
@@ -598,6 +866,12 @@ class SchoolStore:
             ).fetchone()
             if existing is not None:
                 return json.loads(existing["data"]), False
+            used = {row[0] for row in db.execute(
+                "SELECT DISTINCT school_id FROM school_detail_research_jobs WHERE session_id=?",
+                (session_id,),
+            )}
+            if len(used | {school_id}) > 5:
+                raise SchoolSelectionError("本次工作階段最多只能深入研究五間不同學校。")
             db.execute(
                 "INSERT INTO school_detail_research_jobs(job_id,session_id,school_id,version_key,status,data,created_at,updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
@@ -613,6 +887,48 @@ class SchoolStore:
                 ),
             )
         return stored, True
+
+    def create_detail_research_jobs_batch(
+        self, session_id: str, selection_version: str, jobs: list[tuple[str, str, dict]]
+    ) -> list[tuple[dict, bool]]:
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            selection = db.execute(
+                "SELECT selection_version,school_ids FROM school_detail_selections WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            if selection is None or selection["selection_version"] != selection_version:
+                raise SchoolSelectionError("選校版本已更新，請重新載入清單。")
+            selected = json.loads(selection["school_ids"])
+            if [school_id for school_id, _version, _data in jobs] != selected:
+                raise SchoolSelectionError("研究清單與已確認選校不一致。")
+            used = {row[0] for row in db.execute(
+                "SELECT DISTINCT school_id FROM school_detail_research_jobs WHERE session_id=?",
+                (session_id,),
+            )}
+            if len(used | set(selected)) > 5:
+                raise SchoolSelectionError("本次工作階段最多只能深入研究五間不同學校。")
+            output = []
+            for school_id, version_key, data in jobs:
+                existing = db.execute(
+                    "SELECT data FROM school_detail_research_jobs WHERE session_id=? AND school_id=? AND version_key=?",
+                    (session_id, school_id, version_key),
+                ).fetchone()
+                if existing:
+                    output.append((json.loads(existing["data"]), False))
+                    continue
+                stored = {**data, "job_id": str(uuid4()), "session_id": session_id,
+                          "school_id": school_id, "version_key": version_key,
+                          "created_at": now, "updated_at": now}
+                db.execute(
+                    "INSERT INTO school_detail_research_jobs(job_id,session_id,school_id,version_key,status,data,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (stored["job_id"], session_id, school_id, version_key,
+                     stored.get("status", "queued"), json.dumps(stored, ensure_ascii=False, allow_nan=False), now, now),
+                )
+                output.append((stored, True))
+        return output
 
     def get_detail_research_job(self, session_id: str, school_id: str, job_id: str) -> dict:
         with self._db() as db:

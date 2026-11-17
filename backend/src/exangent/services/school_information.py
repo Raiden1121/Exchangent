@@ -56,7 +56,9 @@ class SchoolInformationService:
         self.today = today or date.today()
         self.max_material_bytes = max_material_bytes
 
-    def extract_school_facts(self, school_id: str, source: SchoolSource) -> list[SchoolFact]:
+    def extract_school_facts(self, school_id: str, source: SchoolSource, *,
+                             expected_field: str | None = None,
+                             verified_text: str | None = None) -> list[SchoolFact]:
         if source.school_id != school_id:
             self.school_store.set_school_information_gap(
                 school_id,
@@ -65,7 +67,15 @@ class SchoolInformationService:
             )
             return []
         try:
-            text, verified_source = self._read_source(source)
+            if verified_text is None:
+                text, verified_source = self._read_source(source)
+            else:
+                if (source.source_type != "general_web" or source.page_number is None
+                    or not source.content_hash or not source.url or not is_usable_host_url(source.url)
+                    or not self._mentions_school(source, f"{source.title} {verified_text}")
+                    or not self._campus_matches(source, verified_text)):
+                    raise ValueError("verified PDF page does not identify the selected school")
+                text, verified_source = verified_text, source
         except (OSError, ValueError, PdfReadError, PageReadError) as exc:
             code = "source_unavailable"
             self.school_store.set_school_information_gap(
@@ -84,7 +94,11 @@ class SchoolInformationService:
 
         extractor = self.extractor or self._default_extractor()
         try:
-            extracted = extractor.extract(text, verified_source.school_name, verified_source)
+            if expected_field and hasattr(extractor, "extract_topic"):
+                extracted = extractor.extract_topic(text, verified_source.school_name,
+                                                    verified_source, expected_field)
+            else:
+                extracted = extractor.extract(text, verified_source.school_name, verified_source)
             proposals = self._proposals(extracted)
         except (OSError, RuntimeError, ValueError):
             self.school_store.set_school_information_gap(
@@ -102,17 +116,36 @@ class SchoolInformationService:
                 continue
             if fact_proposal.field not in SCHOOL_INFORMATION_FIELDS:
                 continue
+            if expected_field and fact_proposal.field != expected_field:
+                continue
+            if source.source_type == "city_web" and fact_proposal.field != "living_cost":
+                continue
             if not self._excerpt_is_in_source(fact_proposal.excerpt, text):
                 continue
             if not self._value_is_supported(fact_proposal.value, fact_proposal.excerpt):
                 continue
+            if not self._is_informative_fact(fact_proposal.value):
+                continue
+            if fact_proposal.field == "campus_city" and not self._has_campus_city_claim(
+                fact_proposal.value, fact_proposal.excerpt
+            ):
+                continue
+            fact_year = verified_source.document_year
+            if fact_proposal.field in VOLATILE_FIELDS:
+                excerpt_year = year_end(fact_proposal.excerpt)
+                if excerpt_year:
+                    fact_year = str(excerpt_year)
             status = self._fact_status(
                 fact_proposal.field,
-                verified_source.document_year,
+                fact_year,
                 verified_source.valid_period,
             )
             facts.append(
                 SchoolFact(
+                    id=hashlib.sha256(
+                        "\0".join((verified_source.source_id, verified_source.content_hash or "",
+                                    fact_proposal.field, fact_proposal.value, fact_proposal.excerpt)).encode("utf-8")
+                    ).hexdigest(),
                     school_id=school_id,
                     field=fact_proposal.field,
                     value=fact_proposal.value,
@@ -124,7 +157,7 @@ class SchoolInformationService:
                     source_page=verified_source.page_number,
                     content_hash=verified_source.content_hash or "",
                     observed_at=verified_source.observed_at,
-                    document_year=verified_source.document_year,
+                    document_year=fact_year,
                     valid_period=verified_source.valid_period,
                     status=status,
                 )
@@ -314,10 +347,14 @@ class SchoolInformationService:
         final_host = (urlsplit(final_url).hostname or "").casefold()
         if final_host != original_host:
             raise ValueError("web source redirected to an unrelated host")
-        if not self._mentions_school(source, f"{title} {text}"):
-            raise ValueError("web page does not identify the selected school")
-        if not self._campus_matches(source, f"{title} {text}"):
-            raise ValueError("web page identifies a different campus")
+        if source.source_type == "city_web":
+            if not self._mentions_city_and_country(source, f"{title} {text}"):
+                raise ValueError("web page does not identify the verified city and country")
+        else:
+            if not self._mentions_school(source, f"{title} {text}"):
+                raise ValueError("web page does not identify the selected school")
+            if not self._campus_matches(source, f"{title} {text}"):
+                raise ValueError("web page identifies a different campus")
         digest = hashlib.sha256((title + "\n" + text).encode("utf-8")).hexdigest()
         verified = source.model_copy(
             update={
@@ -325,6 +362,9 @@ class SchoolInformationService:
                 "url": final_url,
                 "title": title or (urlsplit(final_url).hostname or "School information page"),
                 "observed_at": source.observed_at or self.today,
+                "document_year": source.document_year or (
+                    str(result.get("document_year")) if year_end(str(result.get("document_year") or "")) else None
+                ),
             }
         )
         return text, verified
@@ -338,6 +378,23 @@ class SchoolInformationService:
             normalized_name and f" {normalized_name} " in f" {normalized_text} "
             for normalized_name in normalized_names
         )
+
+    @staticmethod
+    def _mentions_city_and_country(source: SchoolSource, text: str) -> bool:
+        city = normalize_identity_name(source.city_name or "")
+        normalized = normalize_identity_name(text)
+        if not city or f" {city} " not in f" {normalized} ":
+            return False
+        return country_code_for_label(text[:600]) == country_code_for_label(source.country)
+
+    @staticmethod
+    def _has_campus_city_claim(city: str, excerpt: str) -> bool:
+        if normalize_identity_name(city) not in normalize_identity_name(excerpt):
+            return False
+        return bool(re.search(
+            r"(?i)\b(?:campus|located|based|situated|university|school)\b|校區|位於|坐落",
+            excerpt,
+        ))
 
     @staticmethod
     def _campus_matches(source: SchoolSource, text: str) -> bool:
@@ -365,6 +422,13 @@ class SchoolInformationService:
         currencies = {token.upper() for token in re.findall(r"\b[A-Za-z]{3}\b", value)} & _MONEY_CODES
         excerpt_currencies = {token.upper() for token in re.findall(r"\b[A-Za-z]{3}\b", excerpt)}
         return currencies.issubset(excerpt_currencies)
+
+    @staticmethod
+    def _is_informative_fact(value: str) -> bool:
+        normalized = normalize_excerpt(value).strip()
+        if re.search(r"https?://|www\.", normalized, re.IGNORECASE):
+            return False
+        return re.match(r"^(?:search here|click here|read more|learn more|key dates|faq)\b", normalized, re.IGNORECASE) is None
 
     def _fact_status(self, field: str, document_year: str | None, valid_period: str | None) -> str:
         if field not in VOLATILE_FIELDS:

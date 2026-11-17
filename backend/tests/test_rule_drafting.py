@@ -1,10 +1,35 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from exangent import config
 from exangent.adapters.azure import openai_client
 from exangent.domain.models import Evidence, RequirementDraftBatch
 from exangent.services import document_ingestion
+
+
+def test_notice_page_six_sections_keep_exact_eligibility_quotes_and_page():
+    from exangent.services.home_document_rules import (
+        draft_home_sections,
+        pdf_page_sections,
+    )
+
+    pdf_path = Path(__file__).resolve().parents[2] / "docs/116exchangenotice.pdf"
+    sections = pdf_page_sections(pdf_path.read_bytes())
+    result = draft_home_sections(sections, "116exchangenotice.pdf")
+    page_six = [rule for rule in result.requirements if rule.evidence.page == 6]
+    assert any("六十分以上" in rule.evidence.excerpt for rule in page_six)
+    assert any("語言能力" in rule.evidence.excerpt or "TOEFL" in rule.evidence.excerpt for rule in page_six)
+    assert any("雙重國籍" in rule.evidence.excerpt for rule in page_six)
+    assert all(rule.evidence.excerpt in sections[5].exact_text for rule in page_six)
+    assert any(rule.home_rule_classification == "administrative" for rule in page_six)
+    assert all(rule.home_rule_classification != "eligibility" for rule in page_six)
+    assert result.coverage["eligibility"] == "unresolved"
+    page_four_todos = [rule for rule in result.administrative_tasks if rule.evidence.page == 4]
+    assert any("家長同意書" in rule.evidence.excerpt for rule in page_four_todos)
+    assert all(rule.evidence.excerpt in sections[3].exact_text for rule in page_four_todos)
+    assert all(rule.home_rule_classification == "unresolved" for rule in page_six
+               if "六十分以上" in rule.evidence.excerpt or "雙重國籍" in rule.evidence.excerpt)
 
 
 def _proposal(

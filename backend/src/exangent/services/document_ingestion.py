@@ -496,11 +496,14 @@ def normalize_candidates(
     analysis: AnalyzedDocument | dict[str, Any],
     document_id: str,
     filename: str,
+    allowed_table_indexes: set[int] | None = None,
 ) -> list[Candidate]:
     """Convert table rows conservatively, retaining exact source cells and row IDs."""
     analyzed = as_analyzed_document(analysis)
     candidates: list[Candidate] = []
     for table_index, table in enumerate(analyzed.tables):
+        if allowed_table_indexes is not None and table_index not in allowed_table_indexes:
+            continue
         grid, sources = _table_grid(table)
         header_rows = _header_rows(table, grid)
         if not header_rows:
@@ -563,7 +566,7 @@ def normalize_candidates(
             )
             name = _column_value(row, roles, name_role).strip() if name_role else ""
             if not name:
-                issues.append("School name column is missing or ambiguous; confirm this row manually.")
+                continue
             for role in ("country", "quota", "language", "notes", "program"):
                 if len(roles.get(role, [])) > 1:
                     issues.append(f"Multiple {role} columns were detected; confirm this row manually.")
@@ -571,6 +574,8 @@ def normalize_candidates(
             if not country.strip():
                 issues.append("Country is missing or ambiguous in this row; confirm manually.")
             pages = _row_pages(table, sources, row_index)
+            if allowed_table_indexes is not None and (not country.strip() or len(pages) != 1):
+                continue
             if not pages:
                 issues.append("Source page could not be determined from the table response.")
             elif len(pages) > 1:

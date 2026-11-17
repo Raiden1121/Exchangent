@@ -56,7 +56,9 @@ export function SchoolPicker({ documents, busy, onToggle, onSave }: {
   const [page, setPage] = useState(0)
 
   const rows = useMemo<SchoolRow[]>(() => documents.flatMap((document) =>
-    document.candidates.map((candidate) => ({ candidate, document, ...countryGroup(candidate.country) })),
+    (document.document_type === 'other' || document.document_type === 'school_material' ? [] : document.candidates)
+      .filter((candidate) => candidate.name.trim() && candidate.source_page !== null)
+      .map((candidate) => ({ candidate, document, ...countryGroup(candidate.country) })),
   ), [documents])
   const duplicateKeys = useMemo(() => {
     const counts = new Map<string, number>()

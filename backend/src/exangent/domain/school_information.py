@@ -9,7 +9,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SchoolSourceType = Literal["school_material", "general_web"]
+from exangent.domain.school_identity import (
+    country_code_for_label,
+    normalize_identity_name,
+)
+
+SchoolSourceType = Literal["school_material", "general_web", "city_web"]
 SchoolFactStatus = Literal["usable", "stale", "conflict"]
 SCHOOL_INFORMATION_FIELDS = (
     "overview",
@@ -22,6 +27,7 @@ SCHOOL_INFORMATION_FIELDS = (
     "facilities",
     "academic_calendar",
     "support_services",
+    "campus_city",
 )
 VOLATILE_FIELDS = {"programs", "courses", "housing", "living_cost", "transport", "academic_calendar"}
 
@@ -38,6 +44,7 @@ class SchoolSource(BaseModel):
     country: str = Field(min_length=1, max_length=120)
     aliases: list[str] = Field(default_factory=list, max_length=40)
     campus_name: str | None = Field(default=None, max_length=200)
+    city_name: str | None = Field(default=None, max_length=200)
     content_hash: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
     relative_path: str | None = Field(default=None, max_length=1000)
     page_number: int | None = Field(default=None, ge=1)
@@ -61,6 +68,8 @@ class SchoolSource(BaseModel):
                 raise ValueError("school material source requires path, page number, and SHA-256")
         elif not self.url:
             raise ValueError("general web source requires a URL")
+        if self.source_type == "city_web" and not self.city_name:
+            raise ValueError("city web source requires a verified city")
         return self
 
 
@@ -122,6 +131,27 @@ class SchoolIntroFacts(BaseModel):
     gaps: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     sources: list[SchoolSource] = Field(default_factory=list)
+
+
+def city_identity_key(country: str, city: str) -> str | None:
+    code = country_code_for_label(country)
+    normalized = normalize_identity_name(city)
+    return f"city:{code}:{normalized}" if code and normalized else None
+
+
+def verified_city(candidate, school_facts: list[SchoolFact]) -> str | None:
+    """Use an explicit reviewed city cell or a school-page campus claim; reject ambiguity."""
+    reviewed = {
+        value.strip() for header, value in candidate.raw_cells.items()
+        if header.strip().casefold() in {"city", "campus city", "城市", "校區城市"} and value.strip()
+    }
+    extracted = {
+        fact.value.strip() for fact in school_facts
+        if fact.field == "campus_city" and fact.status == "usable"
+        and fact.source_type != "city_web"
+    }
+    all_cities = reviewed | extracted
+    return next(iter(all_cities)) if len({normalize_identity_name(item) for item in all_cities}) == 1 else None
 
 
 def normalize_excerpt(value: str) -> str:

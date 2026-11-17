@@ -46,6 +46,20 @@ class SchoolQuestionRequest(BaseModel):
         return value
 
 
+class SchoolSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selection_version: str
+    expected_revision: int = Field(ge=0)
+    school_ids: list[str] = Field(max_length=5)
+
+
+class SchoolBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    selection_version: str
+
+
 def get_exploration_service(
     request: Request,
     store: Annotated[Store, Depends(get_store)],
@@ -82,7 +96,6 @@ def get_school_detail_service(
     service = SchoolDetailService(
         store,
         exploration.school_store,
-        researcher=exploration.researcher,
     )
     request.app.state.school_detail_service = service
     return service
@@ -160,6 +173,48 @@ def update_exploration_weights(
         raise HTTPException(status_code=404, detail=exc.args[0]) from exc
 
 
+@router.get("/selection")
+def get_school_selection(session_id: str,
+                         service: Annotated[SchoolDetailService, Depends(get_school_detail_service)]) -> dict:
+    try:
+        return service.get_selection(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.put("/selection")
+def save_school_selection(session_id: str, body: SchoolSelectionRequest,
+                          service: Annotated[SchoolDetailService, Depends(get_school_detail_service)]) -> dict:
+    try:
+        return service.save_selection(session_id, body.selection_version,
+                                      body.expected_revision, body.school_ids)
+    except SchoolDetailError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@router.post("/research-batch", status_code=status.HTTP_202_ACCEPTED)
+def start_school_research_batch(session_id: str, body: SchoolBatchRequest,
+                                background_tasks: BackgroundTasks,
+                                service: Annotated[SchoolDetailService, Depends(get_school_detail_service)]) -> dict:
+    try:
+        batch = service.start_batch(session_id, body.selection_version)
+    except SchoolDetailError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    background_tasks.add_task(service.run_batch, session_id, batch["jobs"])
+    return batch
+
+
+@router.get("/comparison")
+def get_school_comparison(session_id: str,
+                          service: Annotated[SchoolDetailService, Depends(get_school_detail_service)]) -> dict:
+    try:
+        return service.get_comparison(session_id)
+    except SchoolDetailError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+
+
 @router.get("/{job_id}")
 def get_exploration_progress(
     session_id: str,
@@ -215,3 +270,25 @@ def answer_school_question(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
+
+
+@router.get("/schools/{school_id}/messages")
+def get_school_messages(
+    session_id: str, school_id: str,
+    service: Annotated[SchoolAnsweringService, Depends(get_school_answering_service)],
+) -> dict:
+    try:
+        return service.history(session_id, school_id)
+    except AnsweringError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+@router.post("/schools/{school_id}/messages")
+def send_school_message(
+    session_id: str, school_id: str, body: SchoolQuestionRequest,
+    service: Annotated[SchoolAnsweringService, Depends(get_school_answering_service)],
+) -> dict:
+    try:
+        return service.message(session_id, school_id, body.question)
+    except AnsweringError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc

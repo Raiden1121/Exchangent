@@ -3,6 +3,7 @@ from datetime import date
 from importlib import import_module
 from pathlib import Path
 
+import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
@@ -56,6 +57,80 @@ class FakePageReader:
     def read(self, url):
         self.calls.append(url)
         return self.result
+
+
+@pytest.mark.parametrize(("city", "country", "amount", "currency"), [
+    ("Munich", "Germany", "1100", "EUR"),
+    ("Prague", "Czech Republic", "22000", "CZK"),
+    ("Stockholm", "Sweden", "12500", "SEK"),
+])
+def test_city_budget_source_uses_verified_city_and_country_not_school_name(
+    tmp_path, city, country, amount, currency
+):
+    domain, services, store_module = _components()
+    excerpt = f"Total student living costs in {city} are {currency} {amount} per month."
+    reader = FakePageReader({"final_url": "https://student-service.example.org/budget",
+                             "title": f"{city} student budget", "text": f"{city}, {country}. {excerpt}",
+                             "document_year": "2026"})
+    extractor = FakeExtractor([{"field": "living_cost", "value": f"{currency} {amount} per month",
+                                "excerpt": excerpt}])
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    service = services.SchoolInformationService(store, extractor=extractor,
+                                                page_reader=reader, today=date(2026, 11, 17))
+    city_key = domain.city_identity_key(country, city)
+    source = domain.SchoolSource(source_type="city_web", school_id=city_key,
+                                 school_name=city, city_name=city, country=country,
+                                 url="https://student-service.example.org/budget")
+
+    facts = service.extract_school_facts(city_key, source)
+
+    assert len(facts) == 1
+    assert facts[0].status == "usable"
+    assert facts[0].source_type == "city_web"
+    assert facts[0].document_year == "2026"
+
+
+def test_city_budget_source_rejects_a_different_city(tmp_path):
+    domain, services, store_module = _components()
+    reader = FakePageReader({"final_url": "https://student-service.example.org/budget",
+                             "title": "Berlin student budget",
+                             "text": "Berlin, Germany. Total student living costs are EUR 1000 per month.",
+                             "document_year": "2026"})
+    extractor = FakeExtractor([{"field": "living_cost", "value": "EUR 1000 per month",
+                                "excerpt": "Total student living costs are EUR 1000 per month."}])
+    service = services.SchoolInformationService(store_module.SchoolStore(tmp_path / "school.sqlite"),
+                                                extractor=extractor, page_reader=reader,
+                                                today=date(2026, 11, 17))
+    city_key = domain.city_identity_key("Germany", "Munich")
+    source = domain.SchoolSource(source_type="city_web", school_id=city_key,
+                                 school_name="Munich", city_name="Munich", country="Germany",
+                                 url="https://student-service.example.org/budget")
+
+    assert service.extract_school_facts(city_key, source) == []
+    assert extractor.calls == []
+
+
+def test_cost_year_in_excerpt_overrides_newer_page_update_date(tmp_path):
+    domain, services, store_module = _components()
+    excerpt = "In 2022, total student living costs in Munich were EUR 900 per month."
+    reader = FakePageReader({"final_url": "https://student-service.example.org/budget",
+                             "title": "Munich student budget", "text": f"Munich, Germany. {excerpt}",
+                             "document_year": "2026"})
+    extractor = FakeExtractor([{"field": "living_cost", "value": "EUR 900 per month",
+                                "excerpt": excerpt}])
+    service = services.SchoolInformationService(store_module.SchoolStore(tmp_path / "school.sqlite"),
+                                                extractor=extractor, page_reader=reader,
+                                                today=date(2026, 11, 17))
+    city_key = domain.city_identity_key("Germany", "Munich")
+    source = domain.SchoolSource(source_type="city_web", school_id=city_key,
+                                 school_name="Munich", city_name="Munich", country="Germany",
+                                 url="https://student-service.example.org/budget")
+
+    facts = service.extract_school_facts(city_key, source)
+
+    assert len(facts) == 1
+    assert facts[0].document_year == "2022"
+    assert facts[0].status == "stale"
 
 
 def _indexed_service(tmp_path, extractor, *, pages=None):
@@ -142,6 +217,55 @@ def test_relevant_general_web_fact_is_used_without_per_page_approval(tmp_path):
 
     assert facts[0].status == "usable"
     assert page_reader.calls == [source.url]
+
+
+def test_navigation_link_is_not_saved_as_school_information(tmp_path):
+    domain, services, store_module = _components()
+    service = services.SchoolInformationService(
+        store_module.SchoolStore(tmp_path / "school.sqlite"),
+        extractor=FakeExtractor([
+            {"field": "academic_calendar", "value": "Search here: https://utt.example.edu/calendar/", "excerpt": "Search here: https://utt.example.edu/calendar/"},
+            {"field": "student_life", "value": "Student life includes local clubs", "excerpt": "Student life includes local clubs."},
+        ]),
+        page_reader=FakePageReader({
+            "final_url": "https://utt.example.edu/life",
+            "title": "University of Technology of Troyes",
+            "text": "University of Technology of Troyes. Search here: https://utt.example.edu/calendar/ Student life includes local clubs.",
+        }),
+    )
+    source = domain.SchoolSource(
+        source_type="general_web", school_id="FRA:utt",
+        school_name="University of Technology of Troyes", country="France",
+        url="https://utt.example.edu/life",
+    )
+
+    facts = service.extract_school_facts("FRA:utt", source)
+
+    assert [fact.field for fact in facts] == ["student_life"]
+
+
+def test_unchanged_source_keeps_fact_id_for_summary_cache(tmp_path):
+    domain, services, store_module = _components()
+    service = services.SchoolInformationService(
+        store_module.SchoolStore(tmp_path / "school.sqlite"),
+        extractor=FakeExtractor([{"field": "overview", "value": "University of Technology of Troyes has a campus.",
+                                  "excerpt": "University of Technology of Troyes has a campus."}]),
+        page_reader=FakePageReader({
+            "final_url": "https://utt.example.edu/about",
+            "title": "University of Technology of Troyes",
+            "text": "University of Technology of Troyes has a campus.",
+        }),
+    )
+    source = domain.SchoolSource(
+        source_id="stable-source", source_type="general_web", school_id="FRA:utt",
+        school_name="University of Technology of Troyes", country="France",
+        url="https://utt.example.edu/about",
+    )
+
+    first = service.extract_school_facts("FRA:utt", source)
+    second = service.extract_school_facts("FRA:utt", source)
+
+    assert first[0].id == second[0].id
 
 
 def test_transient_page_failure_is_retried_once_without_relaxing_school_identity(tmp_path):

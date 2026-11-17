@@ -226,7 +226,7 @@ it('opens Step 4 and saves the current step immediately after confirming the int
   render(<App />)
   await screen.findByRole('heading', { name: '申請訪談', level: 1 })
   await userEvent.click(screen.getByRole('button', { name: /確認目前資料，前往 Step 4/ }))
-  await waitFor(() => expect(screen.getByRole('heading', { name: '適配排名', level: 1 })).toBeTruthy())
+  await waitFor(() => expect(screen.getByRole('heading', { name: '學校比較', level: 1 })).toBeTruthy())
   expect(window.sessionStorage.getItem('exangent.step.interview-session')).toBe('research')
   expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith('/advisor/summary') && (init as RequestInit).method === 'PUT')).toBe(true)
 

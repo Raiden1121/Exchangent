@@ -7,6 +7,15 @@ from pathlib import Path
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from exangent.domain.school_identity import country_code_for_label
+
+
+def test_bilingual_country_cells_resolve_only_one_country():
+    assert country_code_for_label("法國 France") == "FRA"
+    assert country_code_for_label("日本 Japan") == "JPN"
+    assert country_code_for_label("美國 United States") == "USA"
+    assert country_code_for_label("法國 德國") is None
+
 
 def _implementation():
     try:

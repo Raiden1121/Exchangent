@@ -73,11 +73,11 @@
 
 **Files:** Modify `backend/src/exangent/domain/eligibility.py`, `backend/src/exangent/domain/models.py`, `backend/src/exangent/services/advisor.py`, `backend/src/exangent/api/routes/documents.py`, `frontend/src/components/DocumentReview.tsx`, `frontend/src/api/client.ts`; create `backend/tests/test_home_screening.py`; extend `backend/tests/test_eligibility.py`, `backend/tests/test_advisor.py`, `frontend/tests/documents.test.tsx`.
 
-**Interfaces:** `evaluate_home(confirmed_facts, candidate, home_rules, evidence_state) -> HomeScreeningResult` 重用既有規則比較與來源覆蓋邏輯，回 `met|unmet|unknown`、逐條檢查、補充問題、行政待辦及引用；不要求交換校網頁。已核對的本校規則標記 `eligibility|administrative|unresolved`；未知分類不能偷偷視為符合。
+**Interfaces:** `evaluate_home(confirmed_facts, candidate, home_rules, evidence_state) -> HomeScreeningResult` 重用既有規則比較與來源覆蓋邏輯，回 `met|unmet|unknown`、逐條檢查、補充問題、行政待辦及引用；不要求交換校網頁。系統先區分多校清單與本校公告，只讓可由公告引文支持的本校規則自動分類；未知分類不能偷偷視為符合，也不要求申請者逐條核對。
 
-- [x] 寫失敗測試：本校 GPA／語言／年級明確失敗不上榜、可回答的缺事實連回 Step 3、未解析或未核對規則留未知、Step 2 可核對行政／資格分類、導師同意與繳件進待辦且不擋初排、舊版正式 `evaluate` 仍要求主辦校證據。
+- [x] 寫失敗測試：本校 GPA／語言／年級明確失敗不上榜、可回答的缺事實連回 Step 3、未解析規則留未知、導師同意與繳件進待辦且不擋初排、舊版正式 `evaluate` 仍要求主辦校證據。後續補測多校清單與舊 session 的誤分類隔離。
 - [x] 跑 `.venv/bin/python -m pytest -q tests/test_home_screening.py tests/test_eligibility.py`，確認新情境先失敗。
-- [x] 實作共用規則運算的本校篩選，不複製另一套 GPA／CEFR 判斷；Step 2 明示行政／資格分類供使用者核對，舊資料分類不明維持未知；保存 Step 3 補問路徑與 Step 2 規則核對路徑。
+- [x] 實作共用規則運算的本校篩選，不複製另一套 GPA／CEFR 判斷；系統核對公告引文及可判斷欄位，清單規則不當全校條件，舊資料分類不明維持未知；只有缺個人事實才回 Step 3 補問。依使用者回饋移除 Step 2 逐條規則分類控制及每列重複的 Drive 資料連結。
 - [x] 重跑焦點測試；檢查本校未知、明確不符與行政待辦在 API 資料中分開。
 
 ### Task 5：有日期的生活費與匯率估算

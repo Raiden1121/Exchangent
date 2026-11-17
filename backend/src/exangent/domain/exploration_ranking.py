@@ -30,7 +30,7 @@ from exangent.domain.ranking import (
     normalize_preference_value,
     parse_budget_preference,
 )
-from exangent.domain.school_identity import make_school_identity
+from exangent.domain.school_identity import country_code_for_label, make_school_identity
 from exangent.domain.school_information import (
     SchoolFact,
     SchoolIntroFacts,
@@ -379,6 +379,24 @@ def _rank_program(item: ExplorationProgram, weights: dict[str, int]) -> RankedPr
     )
 
 
+_HOME_ISSUE_LABELS = {
+    "home_rules_missing": "缺少可核對的本校公告資格規則；請補上本校甄選簡章。",
+    "home_rule_classification_unresolved": "系統尚無法判定本校公告中的一項規則，需由資料維護者補充來源。",
+    "home_rule_classification_unconfirmed": "本校公告中的一項規則尚未通過系統核對。",
+    "home_source_not_reviewed": "本校公告來源尚未完成核對。",
+    "candidate_not_reviewed": "所選學校的清單資料尚未保存。",
+    "home_evidence_not_covered": "本校資格來源不足，暫無法完成初排。",
+}
+
+
+def _home_issue_text(issue: str) -> str:
+    if issue in _HOME_ISSUE_LABELS:
+        return _HOME_ISSUE_LABELS[issue]
+    if issue and all(character.isascii() and (character.islower() or character.isdigit() or character == "_") for character in issue):
+        return "本校資格證據尚待系統確認。"
+    return issue
+
+
 def _rank_school(
     school_key: str,
     programs: list[tuple[ExplorationProgram, RankedProgram]],
@@ -408,10 +426,16 @@ def _rank_school(
     unknown_reasons = [match.explanation for match in winner.preference_matches if match.status == "unknown"]
     for ranked in ordered_programs:
         if ranked.home_status == "unknown":
-            unknown_reasons.extend(ranked.home_issues)
-            unknown_reasons.extend(check.reason for check in ranked.home_checks if check.status == "unknown")
+            unknown_reasons.extend(_home_issue_text(issue) for issue in ranked.home_issues)
+            unknown_reasons.extend(
+                _home_issue_text(check.reason)
+                for check in ranked.home_checks if check.status == "unknown"
+            )
             unknown_reasons.extend(ranked.supplemental_prompts)
-    unknown_reasons.extend(source_program.home_result.issues if status == "unknown" else [])
+    unknown_reasons.extend(
+        _home_issue_text(issue)
+        for issue in (source_program.home_result.issues if status == "unknown" else [])
+    )
     if status == "unknown" and not unknown_reasons:
         unknown_reasons.append("缺少已核對的本校條件或必要資格事實。")
     facts: dict[str, SchoolFact] = {}
@@ -549,8 +573,8 @@ def _match_destination(
     actual = candidate.country.strip()
     if not preferred or not actual:
         return _unknown_match(preference, "已選學校列缺少可核對的國家。")
-    preferred_code = geography.resolve_country_code(preferred)
-    actual_code = geography.resolve_country_code(actual)
+    preferred_code = geography.resolve_country_code(preferred) or country_code_for_label(preferred)
+    actual_code = geography.resolve_country_code(actual) or country_code_for_label(actual)
     matched = preferred_code == actual_code if preferred_code and actual_code else (
         normalize_preference_value(preferred) == normalize_preference_value(actual)
     )
@@ -694,7 +718,7 @@ def _match_descriptive_fact(
 
 
 def _match_region(preference: ExplorationPreference, candidate: Candidate) -> PreferenceMatch:
-    country_code = geography.resolve_country_code(candidate.country)
+    country_code = geography.resolve_country_code(candidate.country) or country_code_for_label(candidate.country)
     signal = geography.neighboring_countries(country_code) if country_code else None
     if signal is None or signal.status != "known":
         return _unknown_match(preference, "目前沒有可用且版本固定的國家鄰接資料。")

@@ -567,6 +567,7 @@ export default function App() {
                 sessionId={sessionId}
                 onSelectSchool={selectExplorationSchool}
                 onSupplementHomeFacts={openHomeSupplement}
+                onSupplementHomeRules={() => openStep('upload')}
                 onExplorationStart={rememberResearchDocuments}
               />
             </div>}

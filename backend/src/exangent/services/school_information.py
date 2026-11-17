@@ -9,6 +9,7 @@ from collections import defaultdict
 from datetime import date
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from time import sleep
 from urllib.parse import urlsplit
 
 from pypdf import PdfReader
@@ -16,6 +17,7 @@ from pypdf.errors import PdfReadError
 
 from exangent.adapters.page_reader import OfficialPageReader, PageReadError
 from exangent.adapters.school_store import SchoolStore
+from exangent.domain.ranking import parse_budget_preference
 from exangent.domain.school_identity import (
     country_code_for_label,
     normalize_identity_name,
@@ -150,31 +152,66 @@ class SchoolInformationService:
 
     def get_intro_facts(self, school_id: str) -> SchoolIntroFacts:
         stored = self.school_store.list_school_information_facts(school_id)
-        by_field: dict[str, list[SchoolFact]] = defaultdict(list)
+        facts: list[SchoolFact] = []
         warnings: list[str] = []
         for fact in stored:
             status = self._fact_status(fact.field, fact.document_year, fact.valid_period)
             if status == "stale":
                 warnings.append(f"{fact.field} 資料年份不明或已過期，請先查看來源。")
-            else:
-                by_field[fact.field].append(fact.model_copy(update={"status": status}))
+            facts.append(fact.model_copy(update={"status": status}))
 
-        usable: list[SchoolFact] = []
-        for field, facts in sorted(by_field.items()):
-            values = {normalize_identity_name(fact.value) for fact in facts}
-            if len(values) > 1:
-                warnings.append(f"{field} 的來源內容互相矛盾，請比較引用原文。")
+        # Narrative passages from separate pages can complement each other.
+        # Only comparable, current amounts for the same currency and period
+        # establish a cost conflict; retain the passages for display either way.
+        cost_groups: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        for fact in facts:
+            if fact.field != "living_cost" or fact.status != "usable":
                 continue
-            usable.extend(facts)
+            parsed, _reason = parse_budget_preference(fact.value)
+            category = self._cost_category(fact.excerpt)
+            if parsed is not None and category is not None:
+                cost_groups[(parsed.currency, parsed.period, category)].add(str(parsed.amount))
+        conflicting_costs = {key for key, amounts in cost_groups.items() if len(amounts) > 1}
+        if conflicting_costs:
+            warnings.append("living_cost 的同期間費用來源互相矛盾，請比較引用原文。")
+            facts = [
+                fact.model_copy(update={"status": "conflict"})
+                if fact.field == "living_cost"
+                and fact.status == "usable"
+                and (parsed := parse_budget_preference(fact.value)[0]) is not None
+                and (category := self._cost_category(fact.excerpt)) is not None
+                and (parsed.currency, parsed.period, category) in conflicting_costs
+                else fact
+                for fact in facts
+            ]
+
+        course_groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for fact in facts:
+            if fact.field == "courses" and fact.status == "usable":
+                availability = self._course_availability(fact.excerpt)
+                if availability is not None:
+                    course_groups[(normalize_excerpt(fact.value).casefold(), fact.valid_period or fact.document_year or "")].add(availability)
+        conflicting_courses = {key for key, values in course_groups.items() if len(values) > 1}
+        if conflicting_courses:
+            warnings.append("同一學年課程是否開設的來源互相矛盾，請比較引用原文。")
+            facts = [
+                fact.model_copy(update={"status": "conflict"})
+                if fact.field == "courses"
+                and fact.status == "usable"
+                and self._course_availability(fact.excerpt) is not None
+                and (normalize_excerpt(fact.value).casefold(), fact.valid_period or fact.document_year or "") in conflicting_courses
+                else fact
+                for fact in facts
+            ]
 
         gaps = self.school_store.list_school_information_gaps(school_id)
-        if not usable and not gaps:
+        if not facts and not gaps:
             gaps = ["目前沒有可引用的學校介紹資料。"]
         sources = self.school_store.list_school_information_sources(school_id)
         warnings = list(dict.fromkeys(warnings))
         return SchoolIntroFacts(
             school_id=school_id,
-            facts=usable,
+            facts=facts,
             gaps=list(dict.fromkeys(gaps)),
             warnings=warnings,
             sources=sources,
@@ -255,7 +292,21 @@ class SchoolInformationService:
         if not source.url or not is_usable_host_url(source.url):
             raise ValueError("web source is not a usable public HTTPS page")
         reader = self.page_reader or OfficialPageReader()
-        result = reader.read(source.url)
+        for attempt in range(2):
+            try:
+                result = reader.read(source.url)
+                break
+            except PageReadError as exc:
+                status = re.search(r"HTTP (\d{3})", str(exc))
+                retryable_http = bool(status and (
+                    status.group(1) == "429" or status.group(1).startswith("5")
+                ))
+                if attempt == 0 and (
+                    exc.code in {"timeout", "network_error", "dns_error"} or retryable_http
+                ):
+                    sleep(0.5)
+                    continue
+                raise
         title = str(result.get("title") or "").strip()
         text = str(result.get("text") or "").strip()
         final_url = str(result.get("final_url") or result.get("canonical_url") or source.url)
@@ -327,6 +378,25 @@ class SchoolInformationService:
         return "stale" if end_year < self.today.year - 2 else "usable"
 
     @staticmethod
+    def _cost_category(excerpt: str) -> str | None:
+        patterns = {
+            "housing": r"\b(?:rent|housing|accommodation|dormitory)\b|住宿|房租|宿舍",
+            "food": r"\b(?:food|meal|groceries)\b|餐費|伙食|飲食",
+            "transport": r"\b(?:transport|transit|commuting)\b|交通",
+            "overall": r"\b(?:living costs?|living expenses?|cost of living)\b|生活費|生活成本",
+        }
+        matches = [category for category, pattern in patterns.items() if re.search(pattern, excerpt, re.IGNORECASE)]
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _course_availability(excerpt: str) -> str | None:
+        if re.search(r"\b(?:not|no longer)\s+(?:currently\s+)?(?:offered|available)\b|不開設|未開設|不提供|暫停開課", excerpt, re.IGNORECASE):
+            return "unavailable"
+        if re.search(r"\b(?:offered|available)\b|開設|提供", excerpt, re.IGNORECASE):
+            return "available"
+        return None
+
+    @staticmethod
     def _valid_period_end(value: str | None) -> date | None:
         if not value:
             return None
@@ -356,6 +426,10 @@ class SchoolInformationService:
     @staticmethod
     def _safe_error(exc: Exception) -> str:
         if isinstance(exc, PageReadError):
+            if exc.code == "http_error":
+                status = re.search(r"HTTP (\d{3})", str(exc))
+                if status:
+                    return f"HTTP {status.group(1)}"
             return exc.code
         if isinstance(exc, PdfReadError):
             return "PDF 格式無法讀取"

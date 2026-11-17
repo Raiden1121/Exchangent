@@ -284,23 +284,6 @@ export function DocumentReview({
     )
   }
 
-  function updateHomeRule(
-    documentId: string,
-    index: number,
-    changes: Partial<NonNullable<ReviewDocument['home_requirements']>[number]>,
-  ) {
-    setDocuments((current) => current.map((document) => {
-      if (document.document_id !== documentId) return document
-      return {
-        ...document,
-        saved: false,
-        saveMessage: null,
-        home_requirements: document.home_requirements.map((requirement, currentIndex) =>
-          currentIndex === index ? { ...requirement, ...changes } : requirement),
-      }
-    }))
-  }
-
   async function saveSelections() {
     setError(null)
     if (!sessionId) {
@@ -395,37 +378,6 @@ export function DocumentReview({
           {documents.map((document) => <article key={document.document_id} className="uploaded-document">
             <strong>{document.filename}</strong><span>{document.page_count} 頁 · {statusLabel(document.status)} · {document.candidates.length} 列學校資料</span>
             {document.status === 'analysis_failed' && <p>解析未完成。請重新選取同一份 PDF，再按「開始分析」。</p>}
-            {document.home_requirements.length > 0 && <section className="home-rule-review" aria-label={`${document.filename} 本校規則分類`}>
-              <h4>本校規則分類核對</h4>
-              <p>逐條確認這是本校資格條件、行政待辦或尚未解析；未核對的規則會維持未知。</p>
-              <ul>{document.home_requirements.map((requirement, index) => {
-                const excerpt = requirement.evidence.excerpt || `第 ${requirement.evidence.page ?? '未知'} 頁規則 ${index + 1}`
-                return <li key={`${requirement.source_id ?? index}:${index}`}>
-                  <fieldset>
-                    <legend>{excerpt}{requirement.evidence.page ? `（第 ${requirement.evidence.page} 頁）` : ''}</legend>
-                    <label>規則類型
-                      <select aria-label={`${excerpt} 的規則類型`}
-                        value={requirement.home_rule_classification ?? 'unresolved'}
-                        disabled={busy}
-                        onChange={(event) => updateHomeRule(document.document_id, index, {
-                          home_rule_classification: event.currentTarget.value as NonNullable<typeof requirement.home_rule_classification>,
-                          home_rule_classification_confirmed: false,
-                        })}>
-                        <option value="unresolved">尚未解析</option>
-                        <option value="eligibility">本校資格條件</option>
-                        <option value="administrative">行政待辦</option>
-                      </select>
-                    </label>
-                    <label><input type="checkbox" aria-label={`已核對分類：${excerpt}`}
-                      checked={requirement.home_rule_classification_confirmed ?? false}
-                      disabled={busy}
-                      onChange={(event) => updateHomeRule(document.document_id, index, {
-                        home_rule_classification_confirmed: event.currentTarget.checked,
-                      })} /> 已核對這項分類</label>
-                  </fieldset>
-                </li>
-              })}</ul>
-            </section>}
           </article>)}
         </div>}
       </>}

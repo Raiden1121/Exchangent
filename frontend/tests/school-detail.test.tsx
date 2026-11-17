@@ -67,7 +67,8 @@ it('loads one school detail, shows sourced programme and living information, war
   expect(screen.getByText('學生可購買月票搭乘大眾運輸。')).toBeTruthy()
   expect(screen.getByText(/約 NT\$31,500/)).toBeTruthy()
   expect(screen.getAllByText(/資料年份：2026-2027/).length).toBeGreaterThan(0)
-  expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('校方提供資料 · 2026 法國校方資料')
+  expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('2026 法國校方資料')
+  expect(screen.getByRole('region', { name: '資料來源' }).textContent).not.toContain('校方提供資料')
   expect(screen.getByRole('alert', { name: '交換校限制不符' })).toBeTruthy()
   expect(screen.getByText(/原排名保留/)).toBeTruthy()
   expect(screen.queryByText(/可申請$/)).toBeNull()
@@ -102,7 +103,7 @@ it('clears the previous school immediately when the selected school changes', as
   await waitFor(() => expect(screen.queryByText('Université de Paris 的校園簡介。')).toBeNull())
 })
 
-it('shows explicit missing data and partial research gaps without inventing school facts', async () => {
+it('shows missing data without asking applicants to inspect page-level failures', async () => {
   const noData = detail('school-1', {
     facts: [], overview: [], courses: [], housing: [], living_cost: [], transport: [], student_life: [],
     sources: [], gaps: ['沒有可引用的學校介紹資料。'],
@@ -121,8 +122,32 @@ it('shows explicit missing data and partial research gaps without inventing scho
   expect(await screen.findByRole('heading', { name: 'Université de Paris', level: 2 })).toBeTruthy()
   expect(screen.getAllByText(/目前沒有可引用的/).length).toBeGreaterThan(0)
   expect(screen.getAllByText(/沒有可引用的學校介紹資料/).length).toBeGreaterThan(0)
-  expect(screen.getByText(/公開網頁搜尋失敗/)).toBeTruthy()
+  expect(screen.queryByText(/公開網頁搜尋失敗/)).toBeNull()
   expect(screen.getByText('交換校限制尚未核對')).toBeTruthy()
+})
+
+it('hides stale notices but retains source dates and conflict warnings', async () => {
+  const base = detail('school-1')
+  const stale = { ...base.overview[0], status: 'stale' }
+  const conflict = { ...base.courses[0], status: 'conflict' }
+  const response = detail('school-1', {
+    overview: [stale], courses: [conflict],
+    warnings: ['overview 資料年份不明或已過期，請先查看來源。', '同一學年課程是否開設的來源互相矛盾，請比較引用原文。'],
+    gaps: ['來源目前無法安全讀取：unsupported_content_type'],
+    research_progress: { ...base.research_progress, gaps: ['web page does not identify the selected school'] },
+  })
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/exploration/schools/school-1') && init?.method !== 'POST') return jsonResponse(response)
+    if (url.endsWith('/exploration/schools/school-1/research')) return jsonResponse({ ...base.research_progress, reused: true }, 202)
+    throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
+  }))
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  expect(await screen.findByRole('heading', { name: 'Université de Paris', level: 2 })).toBeTruthy()
+  expect(screen.queryByText(/資料可能過期|資料年份不明或已過期|unsupported_content_type|web page does not identify/)).toBeNull()
+  expect(screen.getByText(/同一學年課程是否開設的來源互相矛盾/)).toBeTruthy()
+  expect(screen.getAllByText(/資料年份：2026-2027/).length).toBeGreaterThan(0)
 })
 
 it('returns to the ranking when the selected school is no longer valid for this session', async () => {

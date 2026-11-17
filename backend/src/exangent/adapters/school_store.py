@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -96,6 +96,12 @@ class SchoolStore:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_school_information_school "
                 "ON school_information_facts(school_id, field, status)"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS school_public_search_attempts (
+                    school_id TEXT PRIMARY KEY,
+                    searched_on TEXT NOT NULL
+                )"""
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS school_information_gaps (
@@ -395,6 +401,49 @@ class SchoolStore:
             ).fetchall()
         return [str(row["detail"]) for row in rows]
 
+    def last_public_search_attempt(self, school_id: str) -> date | None:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT searched_on FROM school_public_search_attempts WHERE school_id=?",
+                (school_id,),
+            ).fetchone()
+        return date.fromisoformat(row["searched_on"]) if row else None
+
+    def record_public_search_attempt(self, school_id: str, searched_on: date) -> None:
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO school_public_search_attempts(school_id,searched_on) VALUES (?,?) "
+                "ON CONFLICT(school_id) DO UPDATE SET searched_on=excluded.searched_on",
+                (school_id, searched_on.isoformat()),
+            )
+
+    def has_retryable_school_information_gap(self, school_id: str) -> bool:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT code,detail FROM school_information_gaps WHERE school_id=?",
+                (school_id,),
+            ).fetchall()
+        return any(
+            row["code"].startswith(("extractor_unavailable:", "fact_storage_failed:"))
+            or (
+                row["code"].startswith("source_unavailable:")
+                and any(code in row["detail"] for code in ("network_error", "timeout", "dns_error", "HTTP 429", "HTTP 5"))
+            )
+            for row in rows
+        )
+
+    def has_school_research_failure(self, school_id: str) -> bool:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT code FROM school_information_gaps WHERE school_id=?",
+                (school_id,),
+            ).fetchall()
+        return any(
+            row["code"] == "public_search_unavailable"
+            or row["code"].startswith(("extractor_unavailable:", "fact_storage_failed:"))
+            for row in rows
+        ) or self.has_retryable_school_information_gap(school_id)
+
     def save_exchange_rate_snapshot(self, snapshot: ExchangeRateSnapshot) -> str:
         """Persist a dated exchange-rate payload as an immutable version."""
         snapshot = ExchangeRateSnapshot.model_validate(snapshot)
@@ -668,7 +717,8 @@ class SchoolStore:
         return json.loads(row["data"]) if row else None
 
     def claim_exploration_job(self, session_id: str, job_id: str) -> bool:
-        now = datetime.now(UTC).isoformat()
+        current_time = datetime.now(UTC)
+        now = current_time.isoformat()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -678,9 +728,17 @@ class SchoolStore:
             if row is None:
                 raise KeyError("exploration job not found")
             data = json.loads(row["data"])
-            if data.get("status") != "queued":
+            lease_until = data.get("lease_until")
+            lease_expired = lease_until is None or datetime.fromisoformat(lease_until) <= current_time
+            if data.get("status") != "queued" and not (
+                data.get("status") == "running" and lease_expired
+            ):
                 return False
-            data.update({"status": "running", "phase": "research", "updated_at": now})
+            data.update({
+                "status": "running", "phase": "research", "updated_at": now,
+                "lease_token": str(uuid4()),
+                "lease_until": (current_time + timedelta(minutes=5)).isoformat(),
+            })
             db.execute(
                 "UPDATE school_exploration_jobs SET status='running',data=?,updated_at=? "
                 "WHERE session_id=? AND job_id=?",
@@ -688,8 +746,11 @@ class SchoolStore:
             )
         return True
 
-    def update_exploration_job(self, session_id: str, job_id: str, updates: dict) -> dict:
-        now = datetime.now(UTC).isoformat()
+    def update_exploration_job(
+        self, session_id: str, job_id: str, updates: dict, *, lease_token: str | None = None
+    ) -> dict:
+        current_time = datetime.now(UTC)
+        now = current_time.isoformat()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -699,9 +760,13 @@ class SchoolStore:
             if row is None:
                 raise KeyError("exploration job not found")
             previous = json.loads(row["data"])
+            if lease_token is not None and previous.get("lease_token") != lease_token:
+                raise ExplorationConcurrencyError("Exploration worker lease changed.")
             if previous.get("status") == "stale" and updates.get("status") != "stale":
                 return previous
             stored = {**previous, **updates, "job_id": job_id, "updated_at": now}
+            if lease_token is not None:
+                stored["lease_until"] = (current_time + timedelta(minutes=5)).isoformat()
             db.execute(
                 "UPDATE school_exploration_jobs SET status=?,data=?,updated_at=? "
                 "WHERE session_id=? AND job_id=?",
@@ -723,10 +788,18 @@ class SchoolStore:
         data: dict,
         *,
         expected_revision: int | None = None,
+        lease_token: str | None = None,
     ) -> dict:
         now = datetime.now(UTC).isoformat()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if lease_token is not None:
+                worker = db.execute(
+                    "SELECT data FROM school_exploration_jobs WHERE session_id=? AND job_id=?",
+                    (session_id, job_id),
+                ).fetchone()
+                if worker is None or json.loads(worker["data"]).get("lease_token") != lease_token:
+                    raise ExplorationConcurrencyError("Exploration worker lease changed.")
             row = db.execute(
                 "SELECT snapshot_id,revision,data FROM school_exploration_snapshots "
                 "WHERE session_id=? AND job_id=?",

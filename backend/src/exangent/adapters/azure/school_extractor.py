@@ -21,7 +21,7 @@ def _create_client(settings: config.Settings) -> Any:
         raise SchoolExtractorError("Install the backend azure extra to extract school information.") from exc
     endpoint = settings.azure_openai_endpoint.rstrip("/")
     base_url = endpoint + "/" if endpoint.endswith("/openai/v1") else endpoint + "/openai/v1/"
-    return OpenAI(base_url=base_url, api_key=settings.azure_openai_key)
+    return OpenAI(base_url=base_url, api_key=settings.azure_openai_key, timeout=30, max_retries=1)
 
 
 class AzureSchoolExtractor:

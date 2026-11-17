@@ -18,13 +18,17 @@ PDF 樣本由 [`test_school_import.py`](../../backend/tests/test_school_import.p
 
 固定探索測試以 22 筆已勾選方案建立 21 所學校（其中同一所學校有兩個方案），驗證工作自動分為 `[20, 1]`、前 10／完整 21 所、同校方案整合、來源頁碼與資料年份，以及權重更新後不重新研究。無資料、研究部分失敗、本校條件不符／未知與補充路徑由對應服務及 UI fixture 測試覆蓋。交換校官方限制後續核對不符時，另有回歸測試確認 Step 4 原名次不變並顯示警示。
 
+依畫面回饋補測：多校名額清單不觸發全校規則擷取；舊 session 中誤存的清單列內語言限制在讀取時排除；混合文件中獨立的本校規則仍保留。Step 2 不要求申請者逐條分類，也不在每列重複顯示 Drive 資料入口；Step 4 的系統解析缺口不導向 Step 3 作無效補問，內部問題代碼轉為可讀說明。
+
+Step 4 搜尋進度再以 93 所固定候選測試：每批最多 20 所、同時最多研究 2 所，第一所完成後即可讀到介紹與新版排名快照；過期工作從已完成學校續跑。另測試多頁簡介並列、過期／互相衝突的課程與費用保留提醒且不計分、缺少課程或住宿時繼續搜尋、同日無結果不重複搜尋，以及持續 HTTP 429 不當成永久無資料。搜尋服務失敗和查無可核對內容分開記錄。缺本校公告時僅顯示學校介紹與前往上傳步驟的單一公告補充入口，不宣稱前 10 名為零所符合學校，也不在每張卡片重複相同的本校資格警示。
+
 ## 測試與建置
 
 | 檢查 | 結果 |
 | --- | --- |
-| Backend `.venv/bin/python -m pytest -q` | `557 passed`；1 個 Starlette／httpx 相容性棄用警告。 |
-| Backend `.venv/bin/ruff check src tests` | 通過。 |
-| Frontend `npm test` | `16` 個測試檔、`86 passed`。 |
+| Backend `.venv/bin/pytest -q backend/tests`（根目錄） | `589 passed`；1 個 Starlette／httpx 相容性棄用警告。 |
+| Backend `cd backend && .venv/bin/ruff check src tests` | 通過。 |
+| Frontend `npm test -- --run` | `16` 個測試檔、`96 passed`。 |
 | Frontend `npm run build` | TypeScript 與 Vite production build 通過；Lucide 依賴有 `use client` 指令忽略提示。 |
 | `git diff --check` | 通過。 |
 | Step 5 瀏覽器固定回應檢查 | 375px viewport 時 document/body 寬度皆為 375px；Tab 進入來源連結、問題欄及啟用的送出鈕，Enter 可提交限校問題。無資料時顯示「證據不足」，交換校限制不符警示保留。 |

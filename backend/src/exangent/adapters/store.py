@@ -7,6 +7,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from exangent.domain.document_scope import (
+    is_candidate_row_requirement,
+    is_school_catalog,
+)
 from exangent.domain.source_trust import classify_candidate_link, is_usable_host_url
 from exangent.domain.sources import (
     PAGE_TOPIC_CLASSES,
@@ -861,10 +865,28 @@ class Store:
             )
             home_document_rows = db.execute(
                 "SELECT id, filename, sha256, analysis_status, rule_drafting_status, "
-                "review_revision, home_requirements FROM documents "
+                "review_revision, home_requirements, extracted_text FROM documents "
                 "WHERE session_id=? ORDER BY created_at, id",
                 (session_id,),
             ).fetchall()
+            candidate_rows = db.execute(
+                "SELECT document_id, data FROM candidates WHERE session_id=?",
+                (session_id,),
+            ).fetchall()
+            candidates_by_document: dict[str, list[dict]] = {}
+            for candidate_row in candidate_rows:
+                candidates_by_document.setdefault(candidate_row["document_id"], []).append(
+                    json.loads(candidate_row["data"])
+                )
+            catalog_document_ids = {
+                document["id"]
+                for document in home_document_rows
+                if is_school_catalog(
+                    candidates_by_document.get(document["id"], []),
+                    filename=document["filename"],
+                    extracted_text=document["extracted_text"],
+                )
+            }
             linked_sources = db.execute(
                 "SELECT link.page_id, link.approval_status, link.provenance, "
                 "link.authorized_at, page.canonical_url, page.school_id, page.topic_class, "
@@ -916,6 +938,8 @@ class Store:
         home_sources = []
         home_rules = []
         for document in home_document_rows:
+            if document["id"] in catalog_document_ids:
+                continue
             home_sources.append(
                 {
                     "document_id": document["id"],
@@ -930,18 +954,28 @@ class Store:
                     ),
                 }
             )
+            candidate_rows = candidates_by_document.get(document["id"], [])
             home_rules.extend(
                 self._bind_home_rule_sources(
-                    json.loads(document["home_requirements"]), document["id"]
+                    [
+                        rule for rule in json.loads(document["home_requirements"])
+                        if not is_candidate_row_requirement(rule, candidate_rows)
+                    ],
+                    document["id"],
                 )
             )
-        candidate_rules = candidate.get("requirements", [])
+        candidate_rules = (
+            [] if row["document_id"] in catalog_document_ids
+            else candidate.get("requirements", [])
+        )
         home_rules.extend(
             self._bind_home_rule_sources(
                 [
                     rule
                     for rule in candidate_rules
-                    if isinstance(rule, dict) and rule.get("side") == "home"
+                    if isinstance(rule, dict)
+                    and rule.get("side") == "home"
+                    and not is_candidate_row_requirement(rule, [candidate])
                 ],
                 row["document_id"],
             )

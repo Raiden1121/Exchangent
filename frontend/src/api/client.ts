@@ -458,6 +458,7 @@ export interface ExplorationRankingResponse {
   job_id: string
   status: 'queued' | 'running' | 'complete' | 'partial' | 'failed' | 'stale'
   provisional: boolean
+  home_rules_missing?: boolean
   selection_version: string
   score_enabled: boolean
   weights: Record<string, number>
@@ -486,8 +487,10 @@ export interface ExplorationJobResponse {
   total_schools: number
   batch_size: number
   batch_history: unknown[]
-  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; fact_count?: number }>
-  gaps: string[]
+  ranking_revision?: number
+  lease_until?: string | null
+  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; research_status?: 'pending' | 'searching' | 'researched' | 'no_verified_facts' | 'research_failed' | 'skipped'; fact_count?: number }>
+  gaps: Array<string | { school_id?: string; candidate_id?: string; detail: string }>
   created_at: string
   updated_at: string
 }

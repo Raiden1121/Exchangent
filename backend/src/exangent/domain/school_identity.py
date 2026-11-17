@@ -49,6 +49,7 @@ def _country_names() -> dict[str, str]:
     return names
 
 
+@lru_cache(maxsize=2048)
 def country_code_for_label(label: str) -> str | None:
     normalized = normalize_identity_name(label)
     if not normalized:
@@ -58,7 +59,25 @@ def country_code_for_label(label: str) -> str | None:
         if code in _country_names().values():
             return code
     alias_code = COUNTRY_ALIASES.get(label.strip())
-    return alias_code or _country_names().get(normalized)
+    exact_code = alias_code or _country_names().get(normalized)
+    if exact_code:
+        return exact_code
+    # Partner lists often print both names in one cell (e.g. "法國 France").
+    # Accept only country names found as complete, non-overlapping labels and
+    # reject cells that identify more than one country.
+    names = {
+        **{normalize_identity_name(name): code for name, code in COUNTRY_ALIASES.items()},
+        **_country_names(),
+    }
+    spans: list[tuple[int, int]] = []
+    codes: set[str] = set()
+    for name, code in sorted(names.items(), key=lambda item: -len(item[0])):
+        for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", normalized):
+            if any(match.start() < end and start < match.end() for start, end in spans):
+                continue
+            spans.append(match.span())
+            codes.add(code)
+    return next(iter(codes)) if len(codes) == 1 else None
 
 
 @dataclass(frozen=True)

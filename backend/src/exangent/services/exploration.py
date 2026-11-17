@@ -7,7 +7,9 @@ import json
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date
+from time import sleep
 
 import httpx
 
@@ -28,14 +30,22 @@ from exangent.domain.exploration_ranking import (
     rerank,
     school_identity_key,
 )
-from exangent.domain.models import AdvisorState, Candidate, ConfirmedPreference
+from exangent.domain.models import (
+    AdvisorState,
+    Candidate,
+    ConfirmedPreference,
+    Requirement,
+)
 from exangent.domain.school_identity import make_school_identity
 from exangent.domain.school_information import SchoolSource
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.services.advisor import AdvisorRequestError, AdvisorService
+from exangent.services.document_ingestion import auto_classify_home_requirement
 from exangent.services.school_information import SchoolInformationService
 
 BATCH_SIZE = 20
+RESEARCH_WORKERS = 2
+RESEARCH_PIPELINE_VERSION = 3
 
 
 class ExplorationError(RuntimeError):
@@ -95,15 +105,17 @@ class SelectedSchoolResearcher:
                 self.information_service.extract_school_facts(source_school_id, source)
 
         cached = self.information_service.get_intro_facts(identity.identity_key)
-        available_fields = {fact.field for fact in cached.facts}
-        if not {"overview", "student_life"}.issubset(available_fields):
+        available_fields = {fact.field for fact in cached.facts if fact.status == "usable"}
+        last_search = self.school_store.last_public_search_attempt(identity.identity_key)
+        introduction_fields = {
+            "overview", "programs", "courses", "housing", "living_cost", "transport", "student_life"
+        }
+        if not introduction_fields.issubset(available_fields) and last_search != self.today:
             self._search_public_pages(candidate, identity.identity_key)
             cached = self.information_service.get_intro_facts(identity.identity_key)
 
         gaps = list(cached.gaps)
         warnings = list(cached.warnings)
-        if not material_indexes:
-            gaps.append("匯入資料中沒有找到可精確對應此校的文件。")
         return SchoolRankingFacts(
             facts=cached.facts,
             sources=cached.sources,
@@ -114,24 +126,35 @@ class SelectedSchoolResearcher:
         )
 
     def _search_public_pages(self, candidate: Candidate, school_id: str) -> None:
+        aliases = self._candidate_aliases(candidate)
+        search_name = aliases[1] if len(aliases) > 1 else candidate.name
         query = (
-            f'"{candidate.name}" {candidate.country} official university '
+            f'"{search_name}" {candidate.country} official university '
             "exchange student courses housing student life transportation living costs"
         )
-        try:
-            results = self.web_searcher.search(query)
-        except FoundryWebSearchUnavailable:
-            self.school_store.set_school_information_gap(
-                school_id,
-                "public_search_unavailable",
-                "公開網頁搜尋目前無法使用，尚無法補充學校介紹。",
-            )
-            return
+        self.school_store.clear_school_information_gap(school_id, "public_search_unavailable")
+        self.school_store.clear_school_information_gap(school_id, "public_search_no_pages")
+        for attempt in range(2):
+            try:
+                results = self.web_searcher.search(query)
+                break
+            except FoundryWebSearchUnavailable as exc:
+                if exc.retryable and attempt == 0:
+                    sleep(2)
+                    continue
+                self.school_store.set_school_information_gap(
+                    school_id,
+                    "public_search_unavailable",
+                    "公開網頁搜尋目前無法使用，尚無法補充學校介紹。",
+                )
+                return
         campus = self._candidate_campus(candidate)
+        attempted_pages = 0
         for result in results[:3]:
             url = str(result.get("url", "")).strip()
             if not url or not is_usable_host_url(url):
                 continue
+            attempted_pages += 1
             title = str(result.get("title") or "學校相關公開網頁")[:300]
             source_digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
             source = SchoolSource(
@@ -140,7 +163,7 @@ class SelectedSchoolResearcher:
                 school_id=school_id,
                 school_name=candidate.name,
                 country=candidate.country,
-                aliases=[candidate.name],
+                aliases=aliases,
                 campus_name=campus,
                 url=url,
                 title=title,
@@ -149,6 +172,26 @@ class SelectedSchoolResearcher:
             # SchoolInformationService rechecks HTTPS, redirects, school identity,
             # excerpt support, dates, and source hash before any fact is retained.
             self.information_service.extract_school_facts(school_id, source)
+        if attempted_pages == 0:
+            self.school_store.set_school_information_gap(
+                school_id,
+                "public_search_no_pages",
+                "已搜尋公開網頁，但沒有找到可安全讀取的相關學校頁面。",
+            )
+        if not self.school_store.has_retryable_school_information_gap(school_id):
+            self.school_store.record_public_search_attempt(school_id, self.today)
+
+    @staticmethod
+    def _candidate_aliases(candidate: Candidate) -> list[str]:
+        aliases = [candidate.name]
+        for header, value in candidate.raw_cells.items():
+            label = "".join(header.casefold().split())
+            if (
+                ("學校" in label and "英文" in label)
+                or ("english" in label and ("school" in label or "university" in label))
+            ) and value.strip():
+                aliases.append(value.strip())
+        return list(dict.fromkeys(aliases))
 
     @staticmethod
     def _candidate_campus(candidate: Candidate) -> str | None:
@@ -270,13 +313,13 @@ class ExplorationService:
             return self.school_store.get_exploration_job(session_id, job_id)
 
         job = self.school_store.get_exploration_job(session_id, job_id)
+        lease_token = job["lease_token"]
         home_results = [CandidateHomeResult.model_validate(item) for item in job["home_results"]]
         results_by_id = {entry.candidate.id: entry for entry in home_results}
         facts_by_school = {
             key: SchoolRankingFacts.model_validate(value)
             for key, value in job.get("facts_by_school", {}).items()
         }
-        failed = False
         batch_history = list(job.get("batch_history", []))
         outcomes_by_school = {item["school_id"]: item for item in job.get("outcomes", [])}
         groups = list(job.get("groups", []))
@@ -287,80 +330,112 @@ class ExplorationService:
                     session_id, job_id, {"status": "stale", "phase": "stale"}
                 )
             batch = groups[offset : offset + BATCH_SIZE]
-            for group in batch:
-                representative = self._representative(group, results_by_id)
-                if representative is None:
-                    continue
-                if not any(results_by_id[item].result.status == "met" for item in group["candidate_ids"]):
-                    continue
-                try:
-                    researched = SchoolRankingFacts.model_validate(
-                        self.researcher(representative.candidate, group["school_id"])
+            pending = [group for group in batch if not self._research_finished(outcomes_by_school[group["school_id"]])]
+            with ThreadPoolExecutor(max_workers=RESEARCH_WORKERS) as pool:
+                active = {}
+                queue = iter(pending)
+
+                def submit_next(queue=queue, active=active) -> bool:
+                    try:
+                        group = next(queue)
+                    except StopIteration:
+                        return False
+                    outcome = outcomes_by_school[group["school_id"]]
+                    outcomes_by_school[group["school_id"]] = {**outcome, "research_status": "searching"}
+                    self.school_store.update_exploration_job(
+                        session_id, job_id,
+                        {"outcomes": list(outcomes_by_school.values())},
+                        lease_token=lease_token,
                     )
-                    researched = self._attach_rates_if_needed(researched, job)
-                    if not researched.facts and not researched.gaps:
-                        researched.gaps.append("目前沒有可引用的學校介紹資料。")
-                    facts_by_school[group["school_id"]] = researched
-                    outcomes_by_school[group["school_id"]] = {
-                        **outcomes_by_school[group["school_id"]],
-                        "status": "researched" if researched.facts else "no_verified_facts",
-                        "fact_count": len(researched.facts),
-                    }
-                    if researched.gaps:
-                        for detail in researched.gaps:
-                            job.setdefault("gaps", []).append(
-                                {
-                                    "school_id": group["school_id"],
-                                    "candidate_id": representative.candidate.id,
-                                    "detail": detail,
-                                }
+                    representative = self._representative(group, results_by_id)
+                    active[pool.submit(self._research_group, group, representative, results_by_id)] = (
+                        group, representative
+                    )
+                    return True
+
+                for _ in range(RESEARCH_WORKERS):
+                    submit_next()
+                while active:
+                    completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        group, representative = active.pop(future)
+                        school_id = group["school_id"]
+                        try:
+                            researched = future.result()
+                            if researched is None:
+                                status = "skipped"
+                            else:
+                                researched = self._attach_rates_if_needed(researched, job)
+                                if not researched.facts and not researched.gaps:
+                                    researched.gaps.append("目前沒有可引用的學校介紹資料。")
+                                facts_by_school[school_id] = researched
+                                information_key = (
+                                    make_school_identity(
+                                        representative.candidate.country, representative.candidate.name
+                                    ).identity_key if representative is not None else None
+                                ) or school_id
+                                status = (
+                                    "researched" if researched.facts
+                                    else "research_failed" if self.school_store.has_school_research_failure(information_key)
+                                    else "no_verified_facts"
+                                )
+                                if representative is not None:
+                                    job.setdefault("gaps", []).extend(
+                                        {"school_id": school_id, "candidate_id": representative.candidate.id, "detail": detail}
+                                        for detail in researched.gaps
+                                    )
+                        except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error):
+                            status = "research_failed"
+                            facts_by_school[school_id] = SchoolRankingFacts(
+                                gaps=["此校資料研究失敗，已保留其他學校結果。"]
                             )
-                except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error):
-                    failed = True
-                    facts_by_school[group["school_id"]] = SchoolRankingFacts(
-                        gaps=["此校資料研究失敗，已保留其他學校結果。"]
-                    )
-                    outcomes_by_school[group["school_id"]] = {
-                        **outcomes_by_school[group["school_id"]],
-                        "status": "research_failed",
-                        "fact_count": 0,
-                    }
-                    job.setdefault("gaps", []).append(
-                        {
-                            "school_id": group["school_id"],
-                            "candidate_id": representative.candidate.id,
-                            "detail": "此校資料研究失敗，已保留其他學校結果。",
+                            job.setdefault("gaps", []).append({
+                                "school_id": school_id,
+                                "candidate_id": representative.candidate.id if representative else "",
+                                "detail": "此校資料研究失敗，已保留其他學校結果。",
+                            })
+                        outcomes_by_school[school_id] = {
+                            **outcomes_by_school[school_id],
+                            "status": status,
+                            "research_status": status,
+                            "fact_count": len(facts_by_school[school_id].facts) if school_id in facts_by_school else 0,
                         }
-                    )
+                        job["processed_schools"] = sum(
+                            self._research_finished(outcome) for outcome in outcomes_by_school.values()
+                        )
+                        job["outcomes"] = list(outcomes_by_school.values())
+                        job["facts_by_school"] = {
+                            key: value.model_dump(mode="json") for key, value in facts_by_school.items()
+                        }
+                        try:
+                            self.school_store.update_exploration_job(
+                                session_id, job_id,
+                                {key: job[key] for key in ("processed_schools", "outcomes", "gaps", "facts_by_school")},
+                                lease_token=lease_token,
+                            )
+                        except ExplorationConcurrencyError:
+                            return self.school_store.get_exploration_job(session_id, job_id)
+                        if not self._is_current(session_id, job):
+                            return self.school_store.update_exploration_job(
+                                session_id, job_id, {"status": "stale", "phase": "stale"}
+                            )
+                        snapshot, weights = self._make_snapshot(session_id, job, home_results, facts_by_school)
+                        try:
+                            self._persist_snapshot(
+                                session_id, job_id, snapshot, weights, lease_token=lease_token
+                            )
+                        except ExplorationConcurrencyError:
+                            return self.school_store.get_exploration_job(session_id, job_id)
+                        submit_next()
 
-            batch_history.append(len(batch))
-            job = {
-                **job,
-                "status": "running",
-                "phase": "research",
-                "processed_schools": min(offset + len(batch), len(groups)),
-                "batch_history": batch_history,
-                "outcomes": list(outcomes_by_school.values()),
-                "facts_by_school": {
-                    key: value.model_dump(mode="json") for key, value in facts_by_school.items()
-                },
-            }
-            self.school_store.update_exploration_job(
-                session_id,
-                job_id,
-                {key: job[key] for key in (
-                    "status", "phase", "processed_schools", "batch_history", "outcomes", "gaps", "facts_by_school"
-                )},
-            )
-            current = self.school_store.get_exploration_job(session_id, job_id)
-            if not self._is_current(session_id, current):
-                return self.school_store.update_exploration_job(
-                    session_id, job_id, {"status": "stale", "phase": "stale"}
+            if len(batch_history) <= offset // BATCH_SIZE:
+                batch_history.append(len(batch))
+                job["batch_history"] = batch_history
+                self.school_store.update_exploration_job(
+                    session_id, job_id, {"batch_history": batch_history}, lease_token=lease_token
                 )
-            snapshot, weights = self._make_snapshot(session_id, current, home_results, facts_by_school)
-            self._persist_snapshot(session_id, job_id, snapshot, weights)
-            job["snapshot_id"] = snapshot.snapshot_id
 
+        failed = any(outcome.get("research_status") == "research_failed" for outcome in outcomes_by_school.values())
         final_status = "partial" if failed else "complete"
         final = self.school_store.update_exploration_job(
             session_id,
@@ -375,15 +450,31 @@ class ExplorationService:
                     key: value.model_dump(mode="json") for key, value in facts_by_school.items()
                 },
             },
+            lease_token=lease_token,
         )
         if self._is_current(session_id, final):
             snapshot, weights = self._make_snapshot(session_id, final, home_results, facts_by_school)
-            self._persist_snapshot(session_id, job_id, snapshot, weights)
+            self._persist_snapshot(session_id, job_id, snapshot, weights, lease_token=lease_token)
         else:
             return self.school_store.update_exploration_job(
                 session_id, job_id, {"status": "stale", "phase": "stale"}
             )
         return self.school_store.get_exploration_job(session_id, job_id)
+
+    @staticmethod
+    def _research_finished(outcome: dict) -> bool:
+        return outcome.get("research_status", outcome.get("status")) in {
+            "researched", "no_verified_facts", "research_failed", "skipped"
+        }
+
+    def _research_group(self, group: dict, representative, results_by_id) -> SchoolRankingFacts | None:
+        if representative is None or not any(
+            results_by_id[item].result.status != "unmet" for item in group["candidate_ids"]
+        ):
+            return None
+        return SchoolRankingFacts.model_validate(
+            self.researcher(representative.candidate, group["school_id"])
+        )
 
     def get_job(self, session_id: str, job_id: str) -> dict:
         job = self.school_store.get_exploration_job(session_id, job_id)
@@ -391,13 +482,18 @@ class ExplorationService:
             job = self.school_store.update_exploration_job(
                 session_id, job_id, {"status": "stale", "phase": "stale"}
             )
+        try:
+            ranking_revision = self.school_store.get_exploration_snapshot(session_id, job_id)["revision"]
+        except KeyError:
+            ranking_revision = 0
         return {
             key: job.get(key)
             for key in (
                 "job_id", "status", "phase", "processed_schools", "total_schools",
                 "batch_size", "batch_history", "outcomes", "gaps", "created_at", "updated_at",
+                "lease_until",
             )
-        }
+        } | {"ranking_revision": ranking_revision}
 
     def get_ranking(self, session_id: str) -> dict:
         job = self.school_store.latest_exploration_job(session_id)
@@ -418,6 +514,10 @@ class ExplorationService:
                 "provisional": job["status"] in {"queued", "running"},
                 "selection_version": job["selection_version"],
                 "preferences": snapshot.get("ranking_snapshot", {}).get("preferences", []),
+                "home_rules_missing": bool(job["home_results"]) and all(
+                    "home_rules_missing" in item["result"].get("issues", [])
+                    for item in job["home_results"]
+                ),
             }
         )
         return self._add_host_statuses(session_id, ranking)
@@ -464,17 +564,21 @@ class ExplorationService:
         if state_data is None:
             raise ExplorationError("請先完成 Step 3 摘要確認。", 409)
         state = AdvisorState.model_validate(state_data)
+        # A newly confirmed Step 3 summary remains in review until the legacy
+        # official-source workflow runs; Step 4 only needs its confirmed revision.
         if (
             state.confirmed_facts is None
             or state.confirmed_at is None
             or state.confirmed_revision != state.summary_revision
-            or state.phase not in {"ready", "follow_up"}
+            or state.pending_confirmation
+            or state.phase not in {"review", "ready", "follow_up"}
         ):
             raise ExplorationError("請先確認目前版本的 Step 3 摘要。", 409)
         candidates = [Candidate.model_validate(item) for item in self.store.get_reviewed_candidates(session_id)]
         home_results: list[CandidateHomeResult] = []
         source_versions: dict[str, str] = {
             "confirmed_summary": str(state.summary_revision),
+            "research_pipeline": str(RESEARCH_PIPELINE_VERSION),
         }
         documents: dict[str, dict] = {}
         for candidate in candidates:
@@ -483,7 +587,10 @@ class ExplorationService:
             result = evaluate_home(
                 state.confirmed_facts,
                 candidate,
-                context["home_rules"],
+                [
+                    auto_classify_home_requirement(Requirement.model_validate(rule))
+                    for rule in context["home_rules"]
+                ],
                 context["evidence_state"],
             )
             home_results.append(CandidateHomeResult(candidate=candidate, result=result))
@@ -523,11 +630,16 @@ class ExplorationService:
             _state, _candidates, _home, _versions, version = self._current_selection(session_id)
         except (KeyError, ExplorationError, ValueError):
             return False
-        return version == job.get("selection_version")
+        return (
+            version == job.get("selection_version")
+            and job.get("version_key") == self._version_key(
+                version, job.get("summary_revision")
+            )
+        )
 
     @staticmethod
     def _version_key(selection_version: str, summary_revision: int) -> str:
-        payload = f"{selection_version}\0{summary_revision}"
+        payload = f"{selection_version}\0{summary_revision}\0research-v{RESEARCH_PIPELINE_VERSION}"
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -568,6 +680,7 @@ class ExplorationService:
                 "unknown": "home_unknown",
                 "unmet": "ineligible",
             }[home_status],
+            "research_status": "pending" if home_status != "unmet" else "skipped",
             "fact_count": 0,
         }
 
@@ -610,6 +723,8 @@ class ExplorationService:
         job_id: str,
         snapshot: ExplorationSnapshot,
         weights: dict[str, int],
+        *,
+        lease_token: str | None = None,
     ) -> dict:
         ranking = rerank(snapshot, weights)
         for _attempt in range(3):
@@ -630,12 +745,16 @@ class ExplorationService:
                         "selection_version": snapshot.selection_version,
                     },
                     expected_revision=expected,
+                    lease_token=lease_token,
                 )
                 self.school_store.update_exploration_job(
-                    session_id, job_id, {"snapshot_id": snapshot.snapshot_id, "weights": ranking.weights}
+                    session_id, job_id, {"snapshot_id": snapshot.snapshot_id, "weights": ranking.weights},
+                    lease_token=lease_token,
                 )
                 return saved
             except ExplorationConcurrencyError:
+                if lease_token is not None and self.school_store.get_exploration_job(session_id, job_id).get("lease_token") != lease_token:
+                    raise
                 if _attempt == 2:
                     raise ExplorationError("排名在另一個分頁更新，請重新載入。", 409)
                 current = self.school_store.get_exploration_snapshot(session_id, job_id)

@@ -70,16 +70,14 @@ it('restores saved candidate rows from the session document list', async () => {
   expect(String(requests.mock.calls[0][0])).toContain('/sessions/session-1/documents')
 })
 
-it('labels Google Drive links as school-provided materials in the selection table', async () => {
+it('keeps repeated Drive material links out of the school selection table', async () => {
   const driveUrl = 'https://drive.google.com/drive/folders/school-materials'
   const row = candidate('drive-row', { material_url: driveUrl, home_reviewed: true })
   stubFetch([documentResponse([row], { status: 'reviewed' })])
   render(<DocumentReview sessionId="session-1" mode="review" />)
 
-  const link = await screen.findByRole('link', { name: '校方提供資料' })
-
-  expect(link.getAttribute('href')).toBe(driveUrl)
-  expect(link.getAttribute('target')).toBe('_blank')
+  expect(await screen.findByText('北方大學')).toBeTruthy()
+  expect(screen.queryByRole('link', { name: '校方提供資料' })).toBeNull()
 })
 
 it('uses one document workspace across upload and school selection views', async () => {
@@ -197,7 +195,7 @@ it('saves true only for schools selected by the applicant', async () => {
   expect(await screen.findByText('partners.pdf：選擇已儲存。')).toBeTruthy()
 })
 
-it('saves explicit home rule classification and review status', async () => {
+it('does not make applicants classify extracted home rules one by one', async () => {
   const rule = {
     side: 'home', field: 'unparsed', operator: 'unparsed', value: '需取得導師同意',
     evidence: { kind: 'home_pdf', title: 'home rules.pdf', page: 2, excerpt: '需取得導師同意' },
@@ -205,23 +203,21 @@ it('saves explicit home rule classification and review status', async () => {
   }
   const initial = documentResponse([candidate('row-1')], { home_requirements: [rule] })
   const saved = documentResponse([candidate('row-1')], {
-    status: 'reviewed', review_revision: 1,
-    home_requirements: [{ ...rule, home_rule_classification: 'administrative', home_rule_classification_confirmed: true }],
+    status: 'reviewed', review_revision: 1, home_requirements: [rule],
   })
   const requests = stubFetch([initial], [saved])
   render(<DocumentReview sessionId="session-1" mode="all" />)
 
-  await userEvent.selectOptions(await screen.findByLabelText('需取得導師同意 的規則類型'), 'administrative')
-  const confirmed = screen.getByRole('checkbox', { name: '已核對分類：需取得導師同意' })
-  expect(confirmed).toHaveProperty('checked', false)
-  await userEvent.click(confirmed)
+  await screen.findByText('選擇有興趣的交換學校')
+  expect(screen.queryByText('本校規則分類核對')).toBeNull()
+  expect(screen.queryByLabelText('需取得導師同意 的規則類型')).toBeNull()
   await userEvent.click(screen.getByRole('button', { name: '儲存所選學校' }))
 
   await waitFor(() => expect(requests.mock.calls.some(([url]) => String(url).endsWith('/documents/doc-1/review'))).toBe(true))
   const saveCall = requests.mock.calls.find(([url]) => String(url).endsWith('/documents/doc-1/review'))!
   const body = JSON.parse(String((saveCall[1] as RequestInit).body))
-  expect(body.home_requirements[0].home_rule_classification).toBe('administrative')
-  expect(body.home_requirements[0].home_rule_classification_confirmed).toBe(true)
+  expect(body.home_requirements[0].home_rule_classification).toBe('unresolved')
+  expect(body.home_requirements[0].home_rule_classification_confirmed).toBe(false)
 })
 
 it('requires resaving when a saved school selection changes', async () => {

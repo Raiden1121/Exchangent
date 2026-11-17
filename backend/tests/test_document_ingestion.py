@@ -34,6 +34,26 @@ def test_reviewed_cefr_exam_restriction_must_appear_in_source_excerpt():
     assert not document_ingestion.requirement_value_is_supported(rule, excerpt)
 
 
+def test_automatic_home_rule_classification_keeps_unclear_text_unknown():
+    advisor = Requirement(
+        side="home", field="unparsed", operator="unparsed", value="需取得導師同意",
+        evidence=Evidence(kind="home_pdf", title="notice.pdf", page=2, excerpt="需取得導師同意"),
+    )
+    unclear = Requirement(
+        side="home", field="unparsed", operator="unparsed", value="申請者應具良好適應力",
+        evidence=Evidence(kind="home_pdf", title="notice.pdf", page=2, excerpt="申請者應具良好適應力"),
+        home_rule_classification="eligibility", home_rule_classification_confirmed=True,
+    )
+
+    classified = document_ingestion.auto_classify_home_requirement(advisor)
+    unresolved = document_ingestion.auto_classify_home_requirement(unclear)
+
+    assert classified.home_rule_classification == "administrative"
+    assert classified.home_rule_classification_confirmed is True
+    assert unresolved.home_rule_classification == "unresolved"
+    assert unresolved.home_rule_classification_confirmed is False
+
+
 @pytest.mark.parametrize(("excerpt", "exam", "field"), [
     ("English CEFR B2; TOEIC is not accepted", "TOEIC", "accepted_exams"),
     ("English CEFR B2; TOEIC is not an accepted test", "TOEIC", "accepted_exams"),

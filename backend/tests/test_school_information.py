@@ -144,6 +144,86 @@ def test_relevant_general_web_fact_is_used_without_per_page_approval(tmp_path):
     assert page_reader.calls == [source.url]
 
 
+def test_transient_page_failure_is_retried_once_without_relaxing_school_identity(tmp_path):
+    domain, services, store_module = _components()
+    from exangent.adapters.page_reader import PageReadError
+
+    class FlakyReader:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, url):
+            self.calls += 1
+            if self.calls == 1:
+                raise PageReadError("network_error", "temporary network failure", retry_search=True)
+            return {
+                "final_url": url,
+                "title": "University of Technology of Troyes",
+                "text": "University of Technology of Troyes provides student clubs.",
+            }
+
+    reader = FlakyReader()
+    service = services.SchoolInformationService(
+        store_module.SchoolStore(tmp_path / "school.sqlite"),
+        extractor=FakeExtractor([{
+            "field": "student_life", "value": "student clubs", "excerpt": "provides student clubs."
+        }]),
+        page_reader=reader,
+    )
+    source = domain.SchoolSource(
+        source_type="general_web", school_id="FRA:utt",
+        school_name="University of Technology of Troyes", country="France",
+        url="https://utt.example.edu/life",
+    )
+
+    assert len(service.extract_school_facts("FRA:utt", source)) == 1
+    assert reader.calls == 2
+
+
+def test_persistent_rate_limit_is_not_cached_as_a_permanent_no_data_result(tmp_path):
+    domain, services, store_module = _components()
+    from exangent.adapters.page_reader import PageReadError
+
+    class RateLimitedReader:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, _url):
+            self.calls += 1
+            raise PageReadError("http_error", "Official page returned HTTP 429.", retry_search=True)
+
+    reader = RateLimitedReader()
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    service = services.SchoolInformationService(store, extractor=FakeExtractor([]), page_reader=reader)
+    source = domain.SchoolSource(
+        source_type="general_web", school_id="FRA:utt",
+        school_name="University of Technology of Troyes", country="France",
+        url="https://utt.example.edu/life",
+    )
+
+    assert service.extract_school_facts("FRA:utt", source) == []
+    assert reader.calls == 2
+    assert store.has_retryable_school_information_gap("FRA:utt")
+
+
+def test_school_extractor_client_has_bounded_timeout_and_retry(monkeypatch):
+    import openai
+
+    from exangent import config
+    from exangent.adapters.azure.school_extractor import _create_client
+
+    options = {}
+    monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: options.update(kwargs) or object())
+
+    _create_client(config.Settings(
+        azure_openai_endpoint="https://example.openai.azure.com",
+        azure_openai_key="test-key",
+    ))
+
+    assert options["timeout"] <= 45
+    assert options["max_retries"] == 1
+
+
 def test_rejects_wrong_school_wrong_campus_and_drive_as_general_web_sources(tmp_path):
     domain, services, store_module = _components()
     page_reader = FakePageReader(
@@ -288,7 +368,7 @@ def test_eligibility_or_admission_fields_cannot_enter_school_introduction(tmp_pa
     assert service.get_intro_facts("FRA:utt").facts == []
 
 
-def test_old_and_conflicting_course_or_cost_facts_are_warnings_not_intro_facts(tmp_path):
+def test_old_and_conflicting_course_or_cost_facts_remain_visible_but_not_usable(tmp_path):
     domain, _, _ = _components()
     extractor = FakeExtractor(
         [
@@ -344,9 +424,91 @@ def test_old_and_conflicting_course_or_cost_facts_are_warnings_not_intro_facts(t
     service.extract_school_facts(school_id, conflict)
     intro = service.get_intro_facts(school_id)
 
-    assert all(fact.field != "living_cost" for fact in intro.facts)
+    assert {fact.status for fact in intro.facts if fact.field == "living_cost"} == {"conflict"}
+    assert any(fact.field == "courses" and fact.status == "stale" for fact in intro.facts)
     assert any("conflict" in warning.casefold() or "矛盾" in warning for warning in intro.warnings)
     assert any("stale" in warning.casefold() or "過期" in warning for warning in intro.warnings)
+
+
+def test_different_sourced_overviews_are_complementary_not_conflicting(tmp_path):
+    domain, services, store_module = _components()
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    school_id = "FRA:utt"
+    for number, value in enumerate(("A public university in Troyes.", "Engineering and design are taught.")):
+        source = domain.SchoolSource(
+            source_id=f"web-{number}", source_type="general_web", school_id=school_id,
+            school_name="University of Technology of Troyes", country="France",
+            url=f"https://utt.example.edu/page-{number}", title=f"Page {number}",
+            observed_at=date(2026, 11, 17), content_hash=f"{number + 1:064x}",
+        )
+        fact = domain.SchoolFact(
+            school_id=school_id, field="overview", value=value, excerpt=value,
+            source_id=source.source_id, source_type="general_web", source_title=source.title,
+            source_url=source.url, content_hash=source.content_hash,
+            observed_at=source.observed_at,
+        )
+        store.save_school_information(source, [fact])
+
+    intro = services.SchoolInformationService(store, today=date(2026, 11, 17)).get_intro_facts(school_id)
+
+    assert len(intro.facts) == 2
+    assert {fact.status for fact in intro.facts} == {"usable"}
+    assert not any("overview" in warning and "矛盾" in warning for warning in intro.warnings)
+
+
+def test_rent_and_food_costs_are_not_treated_as_conflicting_amounts(tmp_path):
+    domain, services, store_module = _components()
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    school_id = "FRA:utt"
+    for number, (value, excerpt) in enumerate((
+        ("EUR 450 per month", "Rent is EUR 450 per month."),
+        ("EUR 300 per month", "Food is EUR 300 per month."),
+    )):
+        source = domain.SchoolSource(
+            source_id=f"cost-{number}", source_type="general_web", school_id=school_id,
+            school_name="University of Technology of Troyes", country="France",
+            url=f"https://utt.example.edu/cost-{number}", title=f"Cost {number}",
+            content_hash=f"{number + 1:064x}", document_year="2026-2027",
+        )
+        store.save_school_information(source, [domain.SchoolFact(
+            school_id=school_id, field="living_cost", value=value, excerpt=excerpt,
+            source_id=source.source_id, source_type="general_web", source_title=source.title,
+            source_url=source.url, content_hash=source.content_hash,
+            document_year=source.document_year,
+        )])
+
+    intro = services.SchoolInformationService(store, today=date(2026, 11, 17)).get_intro_facts(school_id)
+
+    assert len(intro.facts) == 2
+    assert all(fact.status == "usable" for fact in intro.facts)
+    assert not any("矛盾" in warning for warning in intro.warnings)
+
+
+def test_same_year_course_offered_and_not_offered_are_visible_conflicts(tmp_path):
+    domain, services, store_module = _components()
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    school_id = "FRA:utt"
+    for index, excerpt in enumerate(("Robotics courses are offered.", "Robotics courses are not offered.")):
+        source = domain.SchoolSource(
+            source_id=f"course-source-{index}", source_type="general_web",
+            school_id=school_id, school_name="University of Technology of Troyes",
+            country="France", url=f"https://utt.example.edu/course-{index}",
+            title=f"Course page {index}", content_hash=f"{index + 1:064x}",
+            document_year="2026-2027", observed_at=date(2026, 11, 17),
+        )
+        store.save_school_information(source, [domain.SchoolFact(
+            school_id=school_id, field="courses", value="Robotics",
+            excerpt=excerpt, source_id=source.source_id,
+            source_type=source.source_type, source_title=source.title,
+            source_url=source.url, content_hash=source.content_hash or "",
+            document_year="2026-2027", observed_at=date(2026, 11, 17),
+        )])
+
+    intro = services.SchoolInformationService(store, today=date(2026, 11, 17)).get_intro_facts(school_id)
+
+    assert len(intro.facts) == 2
+    assert {fact.status for fact in intro.facts} == {"conflict"}
+    assert any("課程" in warning and "矛盾" in warning for warning in intro.warnings)
 
 
 def test_student_experience_documents_never_become_school_facts(tmp_path):

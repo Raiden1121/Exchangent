@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import suppress
+from threading import Lock
 from typing import Any
 
 from exangent import config
@@ -12,6 +13,19 @@ from exangent import config
 
 class FoundryWebSearchUnavailable(RuntimeError):
     """Foundry Web Search is not configured or failed to return citations."""
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _retryable_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError)) or type(exc).__name__ in {
+        "APIConnectionError", "APITimeoutError", "ServiceRequestError"
+    }
 
 
 class FoundryWebSearcher:
@@ -21,6 +35,7 @@ class FoundryWebSearcher:
         self._project: Any | None = None
         self._agent: Any | None = None
         self._openai: Any | None = None
+        self._agent_lock = Lock()
 
     def _ensure_agent(self, settings: config.Settings) -> tuple[Any, Any]:
         if self._project is not None and self._agent is not None and self._openai is not None:
@@ -74,7 +89,9 @@ class FoundryWebSearcher:
                 if callable(close):
                     with suppress(Exception):
                         close()
-            raise FoundryWebSearchUnavailable("Could not initialize Foundry Web Search.") from exc
+            raise FoundryWebSearchUnavailable(
+                "Could not initialize Foundry Web Search.", retryable=_retryable_error(exc)
+            ) from exc
         self._project, self._agent, self._openai = project, agent, openai
         return project, openai
 
@@ -84,7 +101,8 @@ class FoundryWebSearcher:
         safe_query = re.sub(r"[\x00-\x1f\x7f]", " ", query).strip()[:500]
         if not safe_query:
             raise FoundryWebSearchUnavailable("Web Search query is empty after validation.")
-        _project, openai = self._ensure_agent(config.get_settings())
+        with self._agent_lock:
+            _project, openai = self._ensure_agent(config.get_settings())
         conversation = None
         try:
             conversation = openai.conversations.create()
@@ -119,7 +137,9 @@ class FoundryWebSearcher:
         except FoundryWebSearchUnavailable:
             raise
         except Exception as exc:
-            raise FoundryWebSearchUnavailable("Foundry Web Search request failed.") from exc
+            raise FoundryWebSearchUnavailable(
+                "Foundry Web Search request failed.", retryable=_retryable_error(exc)
+            ) from exc
         finally:
             if conversation is not None:
                 with suppress(Exception):

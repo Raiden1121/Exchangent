@@ -15,6 +15,7 @@ interface ExplorationRankingProps {
   sessionId: string | null
   onSelectSchool: (school: { schoolId: string; schoolName: string }) => void
   onSupplementHomeFacts: () => void
+  onSupplementHomeRules?: () => void
   onExplorationStart?: () => void
 }
 
@@ -41,6 +42,18 @@ const factLabels: Record<string, string> = {
 }
 
 const activeJobStatuses = new Set(['queued', 'running'])
+const POLL_INTERVAL_MS = 3000
+const pendingStarts = new Map<string, ReturnType<typeof startExploration>>()
+
+function startExplorationOnce(sessionId: string): ReturnType<typeof startExploration> {
+  const pending = pendingStarts.get(sessionId)
+  if (pending) return pending
+  const request = startExploration(sessionId).finally(() => {
+    if (pendingStarts.get(sessionId) === request) pendingStarts.delete(sessionId)
+  })
+  pendingStarts.set(sessionId, request)
+  return request
+}
 
 function jobStorageKey(sessionId: string): string {
   return `exangent.explorationJob.${sessionId}`
@@ -56,7 +69,7 @@ function safeSessionStorage(): Storage | null {
 
 function responseError(status: number | null): string {
   if (status === 404) return '本次工作階段或已選學校資料已逾期，請回到排名重新探索。'
-  if (status === 409) return '已確認資料或選校清單已更新，請載入最新排名。'
+  if (status === 409) return '排名服務目前無法核對已確認資料。請稍後重新載入排名；若持續出現，請通知管理者。'
   return '目前無法讀取探索結果，請稍後重試。'
 }
 
@@ -89,6 +102,17 @@ function ProgressSummary({ job }: { job: ExplorationJobResponse | null }) {
   const processed = Math.min(job.processed_schools, total)
   const active = activeJobStatuses.has(job.status)
   const hasGaps = job.gaps.length > 0 || job.status === 'partial' || job.status === 'failed'
+  const outcomeCounts = { researched: 0, no_verified_facts: 0, research_failed: 0 }
+  job.outcomes.forEach(({ research_status }) => {
+    if (research_status === 'researched') outcomeCounts.researched += 1
+    if (research_status === 'no_verified_facts') outcomeCounts.no_verified_facts += 1
+    if (research_status === 'research_failed') outcomeCounts.research_failed += 1
+  })
+  const outcomeSummary = [
+    outcomeCounts.researched > 0 ? `${outcomeCounts.researched} 所已有介紹` : null,
+    outcomeCounts.no_verified_facts > 0 ? `${outcomeCounts.no_verified_facts} 所沒有可核對資料` : null,
+    outcomeCounts.research_failed > 0 ? `${outcomeCounts.research_failed} 所搜尋失敗` : null,
+  ].filter(Boolean).join('、')
   return (
     <div className="exploration-progress" aria-label="探索進度">
       <div className="exploration-progress-heading">
@@ -97,12 +121,9 @@ function ProgressSummary({ job }: { job: ExplorationJobResponse | null }) {
       </div>
       <progress aria-label="學校探索進度" value={processed} max={Math.max(total, 1)} />
       <p>每批最多 {job.batch_size} 所；Step 2 的完整選校清單會自動處理。</p>
-      {hasGaps && job.gaps.length > 0 && (
-        <div className="exploration-gaps" role="status">
-          <strong>尚待補查</strong>
-          <ul>{job.gaps.map((gap, index) => <li key={`${index}-${gap}`}>{gap}</li>)}</ul>
-        </div>
-      )}
+      {hasGaps && <p className="exploration-research-summary" role="status">
+        {outcomeSummary || '部分學校的介紹資料尚未取得；已找到的內容仍可查看。'}
+      </p>}
     </div>
   )
 }
@@ -111,7 +132,7 @@ function SchoolFactView({ fact }: { fact: ExplorationSchoolFact }) {
   return (
     <li className={`exploration-fact exploration-fact-${fact.status}`}>
       <strong>{factLabels[fact.field] ?? fact.field}</strong>
-      {fact.status !== 'usable' && <span className="fact-warning">{fact.status === 'stale' ? '資料可能過期' : '資料互相衝突'}</span>}
+      {fact.status === 'conflict' && <span className="fact-warning">資料互相衝突</span>}
       <p>{fact.value}</p>
       <blockquote>{fact.excerpt}</blockquote>
       <small>
@@ -126,9 +147,13 @@ function SchoolFactView({ fact }: { fact: ExplorationSchoolFact }) {
 function RankedSchoolCard({
   school,
   onSelectSchool,
+  researchStatus,
+  homeRulesMissing = false,
 }: {
   school: RankedExplorationSchool
   onSelectSchool: ExplorationRankingProps['onSelectSchool']
+  researchStatus?: ExplorationJobResponse['outcomes'][number]['research_status']
+  homeRulesMissing?: boolean
 }) {
   const [introOpen, setIntroOpen] = useState(false)
   const warnings = hostWarning(school)
@@ -137,11 +162,13 @@ function RankedSchoolCard({
   const usableFacts = facts.filter((fact) => fact.status === 'usable')
   const summaryFacts = [
     ...['overview', 'living_cost', 'student_life']
-      .map((field) => usableFacts.find((fact) => fact.field === field))
+      .map((field) => usableFacts.find((fact) => fact.field === field) ?? facts.find((fact) => fact.field === field))
       .filter((fact): fact is ExplorationSchoolFact => Boolean(fact)),
-    ...usableFacts.filter((fact) => !['overview', 'living_cost', 'student_life'].includes(fact.field)),
+    ...facts.filter((fact) => !['overview', 'living_cost', 'student_life'].includes(fact.field)),
   ].slice(0, 3)
   const allReasons = [...school.mismatch_reasons, ...school.unknown_reasons]
+  const homeUnknown = school.home_status === 'unknown'
+  const sourceWarnings = school.source_warnings.filter((warning) => !warning.includes('資料年份不明或已過期'))
   return (
     <article
       className={`exploration-card${warnings.length ? ' exploration-card-host-warning' : ''}`}
@@ -154,6 +181,16 @@ function RankedSchoolCard({
         </div>
         {school.rank !== null && <span className="exploration-rank">第 {school.rank} 名</span>}
       </div>
+      {researchStatus === 'pending' && <p className="exploration-research-status">學校介紹：待搜尋</p>}
+      {researchStatus === 'searching' && <p className="exploration-research-status" role="status">學校介紹：搜尋中</p>}
+      {researchStatus === 'researched' && <p className="exploration-research-status">學校介紹：已有可核對資料</p>}
+      {researchStatus === 'no_verified_facts' && <p className="exploration-research-status">學校介紹：沒有可核對資料</p>}
+      {researchStatus === 'research_failed' && <p className="exploration-research-status">學校介紹：搜尋失敗</p>}
+
+      {homeUnknown && !homeRulesMissing && <div className="exploration-home-unknown" role="status">
+        <strong>本校資格尚待核對，暫不列入排名</strong>
+        <p>{school.supplemental_prompts[0] ?? school.unknown_reasons.find((reason) => reason.includes('本校')) ?? '缺少可核對的本校資格資料。'}</p>
+      </div>}
 
       {warnings.length > 0 && (
         <div className="host-restriction-warning" role="alert" aria-label="交換校限制不符">
@@ -162,15 +199,15 @@ function RankedSchoolCard({
         </div>
       )}
 
-      <div className="exploration-card-metrics">
+      {!homeUnknown && <div className="exploration-card-metrics">
         <span>資料覆蓋度：{percent(school.coverage)}</span>
         <span>{school.score === null ? '適配分數：未知' : `適配分數：約 ${Math.round(school.score * 100)} / 100`}</span>
-      </div>
+      </div>}
       {school.programs.length > 0 && (
-        <p className="exploration-programs"><strong>符合方案：</strong>{school.programs.map((program) => program.candidate.program || '方案資料待補').join('、')}</p>
+        <p className="exploration-programs"><strong>{homeUnknown ? '已選方案：' : '符合方案：'}</strong>{school.programs.map((program) => program.candidate.program || '方案資料待補').join('、')}</p>
       )}
 
-      <div className="exploration-reasons">
+      {!homeUnknown && <div className="exploration-reasons">
         <strong>適配原因與資料狀態</strong>
         {matches.length > 0 ? (
           <ul>
@@ -180,7 +217,7 @@ function RankedSchoolCard({
           </ul>
         ) : <p>目前沒有已確認偏好可供比較。</p>}
         {allReasons.length > 0 && <ul>{allReasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul>}
-      </div>
+      </div>}
 
       {school.administrative_todos.length > 0 && <div className="administrative-todos">
         <strong>行政待辦（不阻擋初排）</strong>
@@ -191,16 +228,17 @@ function RankedSchoolCard({
 
       {summaryFacts.length > 0 && <ul className="exploration-intro-facts">
         {summaryFacts.map((fact) => <li key={fact.id}>
-          <strong>{factLabels[fact.field] ?? fact.field}</strong><p>{fact.value}</p>
+          <strong>{factLabels[fact.field] ?? fact.field}</strong>
+          {fact.status === 'conflict' && <span className="fact-warning">資料互相衝突</span>}
+          <p>{fact.value}</p>
           <small>{fact.source_url
             ? <a href={fact.source_url} target="_blank" rel="noreferrer">{factSource(fact)}</a>
             : factSource(fact)}</small>
         </li>)}
       </ul>}
       {!usableFacts.some((fact) => fact.field === 'living_cost') && <p className="exploration-cost-unknown">生活費概況：目前沒有可確認的費用資料。</p>}
-      {facts.length === 0 && <p className="exploration-no-facts">目前沒有可引用的學校介紹資料；系統不會用推測補內容。</p>}
-      {school.source_gaps.map((gap, index) => <p className="exploration-gap" key={`${index}-${gap}`}>{gap}</p>)}
-      {school.source_warnings.map((warning, index) => <p className="exploration-warning" key={`${index}-${warning}`}>{warning}</p>)}
+      {facts.length === 0 && (researchStatus === 'no_verified_facts' || !researchStatus) && <p className="exploration-no-facts">目前沒有可引用的學校介紹資料；系統不會用推測補內容。</p>}
+      {sourceWarnings.map((warning, index) => <p className="exploration-warning" key={`${index}-${warning}`}>{warning}</p>)}
 
       <div className="exploration-card-actions">
         <button className="secondary-button" type="button" aria-expanded={introOpen} onClick={() => setIntroOpen((value) => !value)}>
@@ -215,26 +253,28 @@ function RankedSchoolCard({
         {facts.length > 0
           ? <ul>{facts.map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>
           : <p>目前沒有可引用的學校介紹資料；請稍後補查公開資料。</p>}
-        {school.source_gaps.length > 0 && <div><strong>尚缺資訊</strong><ul>{school.source_gaps.map((gap, index) => <li key={`${index}-${gap}`}>{gap}</li>)}</ul></div>}
-        {school.source_warnings.length > 0 && <div><strong>資料提醒</strong><ul>{school.source_warnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></div>}
+        {sourceWarnings.length > 0 && <div><strong>資料提醒</strong><ul>{sourceWarnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}</ul></div>}
       </section>}
     </article>
   )
 }
 
-export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHomeFacts, onExplorationStart }: ExplorationRankingProps) {
+export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHomeFacts, onSupplementHomeRules, onExplorationStart }: ExplorationRankingProps) {
   const [jobId, setJobId] = useState<string | null>(null)
   const [job, setJob] = useState<ExplorationJobResponse | null>(null)
   const [ranking, setRanking] = useState<ExplorationRankingResponse | null>(null)
   const [weights, setWeights] = useState<Record<string, number>>({})
   const [showAll, setShowAll] = useState(false)
+  const [showAllUnknown, setShowAllUnknown] = useState(false)
   const [starting, setStarting] = useState(false)
   const [savingWeights, setSavingWeights] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [startConflict, setStartConflict] = useState(false)
   const rankingRef = useRef<ExplorationRankingResponse | null>(null)
   const pendingWeightsRef = useRef<Record<string, number>>({})
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const resumeRequestedRef = useRef<string | null>(null)
 
   useEffect(() => {
     rankingRef.current = ranking
@@ -247,6 +287,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
     setRanking(null)
     setWeights({})
     setError(null)
+    setStartConflict(false)
     const storage = safeSessionStorage()
     const savedJobId = storage?.getItem(jobStorageKey(sessionId)) ?? null
     if (savedJobId) {
@@ -254,13 +295,15 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
     } else {
       setJobId(null)
       setStarting(true)
-      void startExploration(sessionId).then((result) => {
+      void startExplorationOnce(sessionId).then((result) => {
         if (!active) return
         setStarting(false)
         if (!result.ok) {
+          setStartConflict(result.error.kind === 'http' && result.error.status === 409)
           setError(responseError(result.error.kind === 'http' ? result.error.status : null))
           return
         }
+        setStartConflict(false)
         storage?.setItem(jobStorageKey(sessionId), result.data.job_id)
         onExplorationStart?.()
         setJobId(result.data.job_id)
@@ -284,13 +327,15 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
       setJob(null)
       setRanking(null)
       setStarting(true)
-      const result = await startExploration(activeSessionId)
+      const result = await startExplorationOnce(activeSessionId)
       if (!active) return
       setStarting(false)
       if (!result.ok) {
+        setStartConflict(result.error.kind === 'http' && result.error.status === 409)
         setError(responseError(result.error.kind === 'http' ? result.error.status : null))
         return
       }
+      setStartConflict(false)
       safeSessionStorage()?.setItem(jobStorageKey(activeSessionId), result.data.job_id)
       onExplorationStart?.()
       setJobId(result.data.job_id)
@@ -308,19 +353,32 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         return
       }
       setJob(progress.data)
-      const result = await getExplorationRanking(activeSessionId)
-      if (!active) return
-      if (result.ok) {
-        setRanking(result.data)
-        rankingRef.current = result.data
-        setWeights(result.data.weights)
-        pendingWeightsRef.current = result.data.weights
-        setError(null)
-      } else if (!(result.error.kind === 'http' && result.error.status === 404)) {
-        setError(responseError(result.error.kind === 'http' ? result.error.status : null))
+      if (progress.data.status === 'running' && progress.data.lease_until &&
+        Date.parse(progress.data.lease_until) <= Date.now() &&
+        resumeRequestedRef.current !== `${activeJobId}:${progress.data.lease_until}`) {
+        resumeRequestedRef.current = `${activeJobId}:${progress.data.lease_until}`
+        void startExplorationOnce(activeSessionId).then((result) => {
+          if (!active) return
+          if (result.ok && result.data.job_id !== activeJobId) setJobId(result.data.job_id)
+          if (!result.ok) resumeRequestedRef.current = null
+        })
+      }
+      if (!rankingRef.current || rankingRef.current.job_id !== activeJobId ||
+        rankingRef.current.revision !== progress.data.ranking_revision) {
+        const result = await getExplorationRanking(activeSessionId)
+        if (!active) return
+        if (result.ok) {
+          setRanking(result.data)
+          rankingRef.current = result.data
+          setWeights(result.data.weights)
+          pendingWeightsRef.current = result.data.weights
+          setError(null)
+        } else if (!(result.error.kind === 'http' && result.error.status === 404)) {
+          setError(responseError(result.error.kind === 'http' ? result.error.status : null))
+        }
       }
       if (activeJobStatuses.has(progress.data.status)) {
-        timeout = setTimeout(() => void poll(), 1000)
+        timeout = setTimeout(() => void poll(), POLL_INTERVAL_MS)
       }
     }
 
@@ -361,6 +419,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
               setRanking(fresh.data)
               setWeights(fresh.data.weights)
               pendingWeightsRef.current = fresh.data.weights
+              setError(null)
             }
           }
           return
@@ -377,14 +436,22 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
   }
 
   const rankedSchools = ranking ? (showAll ? ranking.all : ranking.top10) : []
+  const unknownSchools = ranking ? (showAllUnknown ? ranking.unknown : ranking.unknown.slice(0, 10)) : []
   const hasAdditionalSchools = Boolean(ranking && ranking.all.length > ranking.top10.length)
   const isProvisional = Boolean(ranking?.provisional || (job && activeJobStatuses.has(job.status)))
+  const homeRulesMissing = Boolean(ranking?.home_rules_missing)
+  const outcomesBySchool = new Map(job?.outcomes.map((outcome) => [outcome.school_id, outcome.research_status]) ?? [])
 
   return (
     <section className="exploration-ranking-panel" aria-labelledby="exploration-ranking-heading">
       <h2 id="exploration-ranking-heading">初步符合本校條件的適配排名</h2>
       <p className="exploration-disclaimer">此排名依已核對的本校條件與已確認偏好初步整理，尚不代表交換校已核准或正式可申請。</p>
-      {isProvisional && <p className="provisional-ranking" role="status">暫時排名：研究仍在進行，未知資料暫以 0 分計；完成後會更新。</p>}
+      {isProvisional && !homeRulesMissing && <p className="provisional-ranking" role="status">暫時排名：研究仍在進行，未知資料暫以 0 分計；完成後會更新。</p>}
+      {homeRulesMissing && <div className="exploration-home-rules-callout" role="status">
+        <strong>尚缺本校資格公告，暫不產生排名</strong>
+        <p>學校介紹會隨搜尋結果逐校出現。提供本校資格公告後，系統才能依可核對的規則產生前 10 名。</p>
+        <button type="button" onClick={onSupplementHomeRules ?? onSupplementHomeFacts}>補充本校資格公告</button>
+      </div>}
       {job && <ProgressSummary job={job} />}
       {starting && <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>}
       {error && <p className="exploration-error" role="alert">{error}</p>}
@@ -392,19 +459,21 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         if (!sessionId) return
         setError(null)
         setStarting(true)
-        void startExploration(sessionId).then((result) => {
+        void startExplorationOnce(sessionId).then((result) => {
           setStarting(false)
           if (!result.ok) {
+            setStartConflict(result.error.kind === 'http' && result.error.status === 409)
             setError(responseError(result.error.kind === 'http' ? result.error.status : null))
             return
           }
+          setStartConflict(false)
           safeSessionStorage()?.setItem(jobStorageKey(sessionId), result.data.job_id)
           onExplorationStart?.()
           setJobId(result.data.job_id)
         })
-      }}>重新嘗試探索</button>}
+      }}>{startConflict ? '重新載入排名' : '重新嘗試探索'}</button>}
 
-      {ranking && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
+      {ranking && !homeRulesMissing && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
         <legend>調整已確認偏好的重要程度</legend>
         <p>使用鍵盤方向鍵或滑桿設定 0–5；調整只重算此排名，不會重新搜尋資料。</p>
         {ranking.preferences.map((preference) => <label key={preference.id}>
@@ -425,24 +494,25 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
       </fieldset>}
 
       {ranking && <div className="exploration-results">
-        <div className="exploration-list-heading">
+        {!homeRulesMissing && <div className="exploration-list-heading">
           <h3>{showAll ? `完整排名（${ranking.all.length} 所）` : `前 10 名（${ranking.top10.length} 所）`}</h3>
           {hasAdditionalSchools && <button className="secondary-button" type="button" aria-expanded={showAll} onClick={() => setShowAll((value) => !value)}>
             {showAll ? '收合完整排名' : `查看完整排名（${ranking.all.length}）`}
           </button>}
-        </div>
-        {rankedSchools.length > 0
-          ? <div className="exploration-school-list">{rankedSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} onSelectSchool={onSelectSchool} />)}</div>
-          : <p>目前沒有初步符合本校條件的學校。</p>}
+        </div>}
+        {!homeRulesMissing && (rankedSchools.length > 0
+          ? <div className="exploration-school-list">{rankedSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchStatus={outcomesBySchool.get(school.school_id)} onSelectSchool={onSelectSchool} />)}</div>
+          : <p>目前沒有初步符合本校條件的學校。</p>)}
 
         {ranking.unknown.length > 0 && <section className="exploration-unknown" aria-labelledby="exploration-unknown-heading">
-          <h3 id="exploration-unknown-heading">資料不足，需補充本校資格資訊</h3>
-          <p>這些學校尚無足夠資料判斷是否符合，不列入適配排名。</p>
-          <ul>{ranking.unknown.map((school) => <li key={school.school_id}>
-            <strong>{school.school_name}（{school.country}）</strong>
-            <ul>{(school.supplemental_prompts.length ? school.supplemental_prompts : school.unknown_reasons).map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul>
-          </li>)}</ul>
-          <button type="button" className="secondary-button" onClick={onSupplementHomeFacts}>補充本校資格資料</button>
+          <h3 id="exploration-unknown-heading">{homeRulesMissing ? `已選學校介紹（共 ${ranking.unknown.length} 所）` : `已選學校介紹（本校資格待核對，共 ${ranking.unknown.length} 所）`}</h3>
+          <p>仍可先查看已找到的學校資訊；本校資格尚未核對完成，這些學校不列入適配排名。</p>
+          <div className="exploration-school-list">{unknownSchools.map((school) => <RankedSchoolCard key={school.school_id} school={school} researchStatus={outcomesBySchool.get(school.school_id)} homeRulesMissing={homeRulesMissing} onSelectSchool={onSelectSchool} />)}</div>
+          {ranking.unknown.length > 10 && <button type="button" className="secondary-button" aria-expanded={showAllUnknown} onClick={() => setShowAllUnknown((value) => !value)}>
+            {showAllUnknown ? '收合學校介紹' : `查看全部待核對學校（${ranking.unknown.length}）`}
+          </button>}
+          {!homeRulesMissing && ranking.unknown.some((school) => school.supplemental_prompts.length > 0) &&
+            <button type="button" className="secondary-button" onClick={onSupplementHomeFacts}>補充本校資格資料</button>}
         </section>}
 
         {ranking.ineligible.length > 0 && <section className="exploration-ineligible" aria-labelledby="exploration-ineligible-heading">

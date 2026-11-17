@@ -101,6 +101,33 @@ def test_builds_full_ranking_and_top_ten_for_more_than_twenty_candidates():
     assert [school.rank for school in result.all] == list(range(1, 26))
 
 
+def test_bilingual_country_cell_matches_confirmed_destination():
+    item = candidate("fr-bilingual", "塞吉巴黎大學", "法國 France")
+    snapshot = build(
+        [home_result(item)],
+        [PreferenceFactor(key="destination", value="France", confirmed=True)],
+    )
+
+    result = rerank(snapshot, {})
+
+    assert result.all[0].preference_matches[0].status == "matched"
+    assert result.all[0].score == 1
+
+
+def test_missing_home_rules_explain_the_gap_without_internal_issue_codes():
+    item = candidate("unknown-1", "Unknown University", "France")
+    snapshot = build([CandidateHomeResult(
+        candidate=item,
+        result=HomeScreeningResult(status="unknown", issues=["home_rules_missing"]),
+    )])
+
+    result = rerank(snapshot, {})
+
+    assert len(result.unknown) == 1
+    assert any("本校公告" in reason for reason in result.unknown[0].unknown_reasons)
+    assert all("home_rules_missing" not in reason for reason in result.unknown[0].unknown_reasons)
+
+
 def test_same_school_programs_form_one_card_ranked_by_best_home_met_program():
     ai = candidate("program-ai", "Université Exemple", "France", "AI exchange")
     arts = candidate("program-arts", "Université Exemple", "France", "Fine Arts exchange")
@@ -119,6 +146,22 @@ def test_same_school_programs_form_one_card_ranked_by_best_home_met_program():
     assert school.best_program_id == ai.id
     assert school.programs[0].preference_matches[0].status == "matched"
     assert school.programs[1].preference_matches[0].status == "unknown"
+
+
+def test_conflicting_course_information_remains_visible_but_does_not_score():
+    item = candidate("conflicting-course", "Example University", "France")
+    preference = PreferenceFactor(key="course_interest", value="Robotics", confirmed=True)
+    conflicting = fact(item, "courses", "Robotics", status="conflict")
+    snapshot = build(
+        [home_result(item)], [preference],
+        {school_identity_key(item): SchoolRankingFacts(facts=[conflicting])},
+    )
+
+    result = rerank(snapshot, {})
+
+    assert result.all[0].preference_matches[0].status == "unknown"
+    assert result.all[0].coverage == 0
+    assert result.all[0].facts[0].status == "conflict"
 
 
 def test_same_name_in_different_countries_is_not_merged():

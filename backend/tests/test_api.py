@@ -1078,11 +1078,107 @@ def test_enabled_upload_attaches_rule_drafts_to_home_or_candidate_scope(
     assert len(model_calls) == 1
     assert model_calls[0][0] == text
     assert body["home_requirements"][0]["field"] == "grade"
+    assert body["home_requirements"][0]["home_rule_classification"] == "eligibility"
+    assert body["home_requirements"][0]["home_rule_classification_confirmed"] is True
     assert body["candidates"][0]["requirements"][0]["field"] == "unparsed"
     assert body["candidates"][0]["requirements"][0]["evidence"]["excerpt"] == (
         "B2 English or B2 French"
     )
     assert store.get_documents(session_id)[0]["extracted_text"] == text
+
+
+def test_school_catalog_does_not_draft_global_home_rules(session_client, make_pdf, monkeypatch):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    settings = _enabled_test_settings().model_copy(update={
+        "azure_openai_endpoint": "https://openai.example.test",
+        "azure_openai_key": "local-test-key",
+        "azure_chat_deployment": "chat-test",
+    })
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    language = "Recognized English test; TOEFL or IELTS"
+    cells = [
+        {"row_index": 0, "column_index": 0, "content": "Country", "kind": "columnHeader"},
+        {"row_index": 0, "column_index": 1, "content": "Partner University", "kind": "columnHeader"},
+        {"row_index": 0, "column_index": 2, "content": "Language requirement", "kind": "columnHeader"},
+    ]
+    for row, school in enumerate(("Example University", "Second University"), start=1):
+        for column, value in enumerate(("France", school, language)):
+            cells.append({"row_index": row, "column_index": column, "content": value,
+                          "bounding_regions": [{"page_number": 1}]})
+    monkeypatch.setattr(document_intelligence, "analyze_pdf", lambda _: {
+        "content": f"School list\n{language}\n{language}",
+        "tables": [{"row_count": 3, "column_count": 3, "cells": cells,
+                    "bounding_regions": [{"page_number": 1}]}],
+    })
+    monkeypatch.setattr(openai_client, "draft_requirement_proposals",
+                        lambda *_: (_ for _ in ()).throw(AssertionError("catalog must not draft rules")))
+
+    response = client.post(f"/api/sessions/{session_id}/documents",
+                           files={"file": ("school-list.pdf", make_pdf(), "application/pdf")})
+
+    assert response.status_code == 201
+    assert len(response.json()["candidates"]) == 2
+    assert response.json()["home_requirements"] == []
+    assert all(not row["requirements"] for row in response.json()["candidates"])
+    assert response.json()["rule_drafting_status"] == "not_applicable"
+    assert store.get_documents(session_id)[0]["home_requirements"] == []
+
+
+def test_legacy_catalog_rules_are_excluded_from_home_screening(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document = store.add_document(session_id, "school-list.pdf", b"legacy catalog", page_count=1)
+    rule = {
+        "side": "home", "field": "unparsed", "operator": "unparsed",
+        "value": "Recognized English test; TOEFL or IELTS",
+        "evidence": {"kind": "home_pdf", "title": "school-list.pdf", "page": 1,
+                     "excerpt": "Recognized English test; TOEFL or IELTS"},
+    }
+    candidates = []
+    for index, name in enumerate(("Example University", "Second University")):
+        candidate = _review_candidate(f"school-{index}", document["id"], page=1,
+                                      name=name, country="France", raw_cells={"School": name})
+        candidate.update(home_reviewed=True, requirements=[rule])
+        candidates.append(candidate)
+    store.save_candidates(session_id, document["id"], candidates)
+    store.set_document_analysis(session_id, document["id"], "reviewed", [],
+                                home_requirements=[rule], rule_drafting_status="reviewed")
+
+    context = store.get_candidate_eligibility_context(session_id, "school-0")
+
+    assert context["home_rules"] == []
+
+
+def test_school_row_clause_cannot_become_a_global_rule_in_a_mixed_document(session_client):
+    client, store = session_client
+    session_id = client.post("/api/sessions").json()["id"]
+    document = store.add_document(session_id, "partners.pdf", b"mixed document", page_count=1)
+    row_rule = {
+        "side": "home", "field": "unparsed", "operator": "unparsed", "value": "B2 French",
+        "evidence": {"kind": "home_pdf", "title": "partners.pdf", "page": 1,
+                     "excerpt": "B2 French"},
+    }
+    global_rule = {
+        "side": "home", "field": "year", "operator": "gte", "value": 3,
+        "evidence": {"kind": "home_pdf", "title": "partners.pdf", "page": 1,
+                     "excerpt": "Third-year students only (3)"},
+    }
+    candidates = []
+    for index, name in enumerate(("Example University", "Second University")):
+        candidate = _review_candidate(f"mixed-{index}", document["id"], page=1,
+                                      name=name, country="France",
+                                      raw_cells={"School": name, "Language": "B2  French"})
+        candidate.update(home_reviewed=True)
+        candidates.append(candidate)
+    store.save_candidates(session_id, document["id"], candidates)
+    store.set_document_analysis(session_id, document["id"], "reviewed", [],
+                                home_requirements=[row_rule, global_rule],
+                                rule_drafting_status="reviewed")
+
+    context = store.get_candidate_eligibility_context(session_id, "mixed-0")
+
+    assert [rule["field"] for rule in context["home_rules"]] == ["year"]
 
 
 def test_question_endpoint_returns_checked_citations(session_client):

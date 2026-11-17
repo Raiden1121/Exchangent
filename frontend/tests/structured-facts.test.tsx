@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AdvisorFactsPatchRequest, AdvisorResponse } from '../src/api/client'
+import type { AdvisorFactsPatchRequest, AdvisorResponse, LanguageTest } from '../src/api/client'
 import { AdvisorFactsForm } from '../src/components/AdvisorFactsForm'
 import { AdvisorInterview } from '../src/components/AdvisorInterview'
 
@@ -90,6 +90,22 @@ describe('structured Step 3', () => {
       degree: '學士', grade: 3.8, grade_scale: '4.3',
       language_tests: [expect.objectContaining({ exam: 'TOEIC', score: 855 })],
     }) }))
+  })
+
+  it('does not request a language preview for incomplete or invalid TOEIC scores', async () => {
+    const onPreview = vi.fn(async (_test: LanguageTest) => ({
+      status: 'mapped' as const, language: 'English', level: 'B2', basis: 'total_estimate',
+      source_url: 'https://www.ets.org/toeic', source_version: 'ETS 2025',
+      estimated: true, reason: null, section_levels: {},
+    }))
+    render(<AdvisorFactsForm state={state()} busy={false} onSave={vi.fn(async () => true)} onPreview={onPreview} onDirtyChange={vi.fn()} />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '新增語言檢定' }))
+    await user.selectOptions(screen.getByRole('combobox', { name: '檢定 1 考試名稱' }), 'TOEIC')
+    await user.type(screen.getByRole('spinbutton', { name: '檢定 1 總分' }), '855')
+
+    await waitFor(() => expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({ exam: 'TOEIC', score: 855 })))
+    expect(onPreview.mock.calls.map(([test]) => test.score)).toEqual([855])
   })
 
   it('offers the new TOEFL scale and report total as separate fields', async () => {

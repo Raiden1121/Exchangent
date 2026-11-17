@@ -1254,7 +1254,7 @@ def evaluate_home(
                     RequirementCheck(
                         requirement=rule,
                         status="unknown",
-                        reason="本校規則分類尚未核對。",
+                        reason="系統無法確認這項本校規則的類型，暫不納入初排。",
                     )
                 )
             continue
@@ -1270,7 +1270,7 @@ def evaluate_home(
                 RequirementCheck(
                     requirement=rule,
                     status="unknown",
-                    reason="請回 Step 2 核對這條是否為本校資格條件或行政待辦。",
+                    reason="系統尚無法可靠判定這項本校規則，需補充可信來源或由資料維護者處理。",
                 )
             )
             continue

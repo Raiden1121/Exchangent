@@ -250,6 +250,45 @@ def requirement_value_is_supported(requirement: Requirement, source_excerpt: str
     return False
 
 
+_ADMINISTRATIVE_CLAUSE = re.compile(
+    r"(?:導師|指導教授|系所主管).{0,16}(?:同意|簽章|簽名)"
+    r"|(?:繳交|繳件|提交|送交|上傳|檢附).{0,40}(?:申請|表單|文件|資料|證明)"
+    r"|(?:申請|繳件).{0,16}(?:期限|截止)"
+    r"|(?:advisor|supervisor).{0,24}(?:approval|signature)"
+    r"|submit.{0,40}(?:application|document|form)",
+    re.IGNORECASE,
+)
+
+
+def auto_classify_home_requirement(requirement: Requirement) -> Requirement:
+    """Classify source-backed home rules without applicant review controls.
+
+    Only a supported typed rule or a clearly procedural clause is confirmed.
+    Ambiguous prose remains unresolved even if an older session marked it so.
+    """
+    excerpt = requirement.evidence.excerpt
+    if (
+        requirement.side == "home"
+        and requirement.evidence.kind == "home_pdf"
+        and requirement.field != "unparsed"
+        and requirement_value_is_supported(requirement, excerpt)
+    ):
+        classification = "eligibility"
+    elif (
+        requirement.side == "home"
+        and requirement.evidence.kind == "home_pdf"
+        and requirement.field == "unparsed"
+        and _ADMINISTRATIVE_CLAUSE.search(excerpt)
+    ):
+        classification = "administrative"
+    else:
+        classification = "unresolved"
+    return requirement.model_copy(update={
+        "home_rule_classification": classification,
+        "home_rule_classification_confirmed": classification != "unresolved",
+    })
+
+
 def draft_rules(raw_text: str, evidence: Evidence) -> list[Requirement]:
     """Draft only supported rules whose verbatim quote exists in home-PDF text."""
     if evidence.kind != "home_pdf":

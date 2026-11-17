@@ -182,15 +182,21 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
     let active = true
     if (!onPreview) return () => { active = false }
     const rows = values.language_tests
-    void Promise.all(rows.map(async (row) => {
-      const test = testPayload(row)
-      if (!test) return null
-      try { return await onPreview(test) } catch { return null }
-    })).then((results) => {
-      if (active) setPreviews(Object.fromEntries(rows.map((row, index) => [JSON.stringify(row), results[index]])))
-    })
-    return () => { active = false }
-  }, [onPreview, values.language_tests])
+    const timer = setTimeout(() => {
+      void Promise.all(rows.map(async (row, index) => {
+        const test = testPayload(row)
+        if (!test) return null
+        const unchangedLegacy = row.choice === 'TOEFL iBT' && !row.score_scale && baseline.language_tests.some(
+          (previous) => JSON.stringify(previous) === JSON.stringify(row)
+        )
+        if (scoreProblem(row, index, test, unchangedLegacy)) return null
+        try { return await onPreview(test) } catch { return null }
+      })).then((results) => {
+        if (active) setPreviews(Object.fromEntries(rows.map((row, index) => [JSON.stringify(row), results[index]])))
+      })
+    }, 250)
+    return () => { active = false; clearTimeout(timer) }
+  }, [onPreview, values.language_tests, baseline.language_tests])
 
   function update<K extends keyof FormValues>(field: K, value: FormValues[K]) {
     setValues((previous) => ({ ...previous, [field]: value }))

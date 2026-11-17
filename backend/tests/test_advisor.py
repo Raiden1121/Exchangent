@@ -341,11 +341,12 @@ def _start(client: TestClient, session_id: str) -> dict:
     return response.json()
 
 
-def test_home_screening_missing_fact_is_queued_into_the_existing_step_three_follow_up(advisor_client):
+@pytest.mark.parametrize("confirmed_phase", ["ready", "review"])
+def test_home_screening_missing_fact_is_queued_into_the_existing_step_three_follow_up(advisor_client, confirmed_phase):
     client, store, session_id, _, _ = advisor_client
     _start(client, session_id)
     state = AdvisorState(
-        phase="ready",
+        phase=confirmed_phase,
         summary_revision=1,
         confirmed_revision=1,
         confirmed_facts=ProfileFacts(),

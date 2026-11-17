@@ -821,7 +821,11 @@ class AdvisorService:
             raise AdvisorRequestError(
                 "summary_not_confirmed", "請先確認 Step 3 摘要，再檢查本校資格。", 409
             )
-        if state.phase not in {"ready", "follow_up"}:
+        if (
+            state.phase not in {"review", "ready", "follow_up"}
+            or state.pending_confirmation
+            or state.confirmed_revision != state.summary_revision
+        ):
             raise AdvisorRequestError(
                 "advisor_not_ready_for_screening", "Step 3 尚未完成，請先回到摘要確認。", 409
             )

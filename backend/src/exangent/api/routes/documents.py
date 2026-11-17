@@ -14,6 +14,10 @@ from exangent.adapters.azure.document_intelligence import (
 )
 from exangent.adapters.store import DocumentQuotaError, Store
 from exangent.api.routes.sessions import get_store
+from exangent.domain.document_scope import (
+    is_candidate_row_requirement,
+    is_school_catalog,
+)
 from exangent.domain.models import (
     Candidate,
     DocumentReviewRequest,
@@ -25,6 +29,7 @@ from exangent.services.document_ingestion import (
     MAX_PDF_SIZE_BYTES,
     PdfValidationError,
     RuleDraftingError,
+    auto_classify_home_requirement,
     draft_rules,
     normalize_candidates,
     requirement_value_is_supported,
@@ -64,11 +69,10 @@ def _attach_requirement_drafts(
 ) -> list[Requirement]:
     home_requirements = []
     for draft in drafts:
-        excerpt = draft.evidence.excerpt
         matching_candidates = [
             candidate
             for candidate in candidates
-            if any(excerpt in cell for cell in candidate.raw_cells.values())
+            if is_candidate_row_requirement(draft, [candidate])
         ]
         if not matching_candidates:
             home_requirements.append(draft)
@@ -269,7 +273,9 @@ async def upload_document(
                 )
             home_requirements = []
             rule_drafting_status = "disabled"
-            if settings.azure_enabled:
+            if is_school_catalog(candidates, filename=document["filename"], extracted_text=analysis.markdown_content):
+                rule_drafting_status = "not_applicable"
+            elif settings.azure_enabled:
                 capability = readiness(settings).capabilities[
                     "azure_openai_chat_structured_outputs"
                 ]
@@ -289,9 +295,10 @@ async def upload_document(
                             analysis.markdown_content,
                             rule_evidence,
                         )
-                        home_requirements = _attach_requirement_drafts(
-                            candidates, proposed_rules
-                        )
+                        home_requirements = [
+                            auto_classify_home_requirement(rule)
+                            for rule in _attach_requirement_drafts(candidates, proposed_rules)
+                        ]
                         rule_drafting_status = "drafted"
                     except RuleDraftingError:
                         logger.warning(
@@ -466,13 +473,18 @@ def review_document(
         confirmed_candidates.append(updated.model_dump(mode="json"))
 
     home_requirements = []
-    for requirement in review.home_requirements:
-        _validate_review_requirement(
-            requirement,
-            document=document,
-            source_text=source_text,
-        )
-        home_requirements.append(requirement.model_dump(mode="json"))
+    if not is_school_catalog(review.candidates, filename=document["filename"], extracted_text=source_text):
+        for requirement in review.home_requirements:
+            if is_candidate_row_requirement(requirement, review.candidates):
+                continue
+            _validate_review_requirement(
+                requirement,
+                document=document,
+                source_text=source_text,
+            )
+            home_requirements.append(
+                auto_classify_home_requirement(requirement).model_dump(mode="json")
+            )
 
     try:
         revision = store.save_document_review(

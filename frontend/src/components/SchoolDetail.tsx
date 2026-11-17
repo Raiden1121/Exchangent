@@ -47,8 +47,8 @@ function factCitationLabel(fact: ExplorationSchoolFact): string {
 function FactCard({ fact }: { fact: ExplorationSchoolFact }) {
   return (
     <article className={`school-detail-fact school-detail-fact-${fact.status}`}>
-      {fact.status !== 'usable' && <p className="school-detail-fact-warning" role="note">
-        {fact.status === 'stale' ? '資料可能過期，請核對最新版本。' : '資料互相衝突，這項內容不參與排名。'}
+      {fact.status === 'conflict' && <p className="school-detail-fact-warning" role="note">
+        資料互相衝突，這項內容不參與排名。
       </p>}
       <p className="school-detail-fact-value">{fact.value}</p>
       <blockquote>{fact.excerpt}</blockquote>
@@ -93,7 +93,7 @@ function CostFactCard({ fact }: { fact: SchoolDetailCostFact }) {
 
 function researchStatusText(progress: SchoolDetailResearchProgress): string {
   if (progress.status === 'queued' || progress.status === 'running') return '正在補充這所學校的課程、住宿與生活資訊。'
-  if (progress.status === 'partial' || progress.status === 'failed') return '深入研究完成一部分，以下列出尚未找到的資料。'
+  if (progress.status === 'partial' || progress.status === 'failed') return '深入研究完成一部分，已找到的資料仍可查看。'
   if (progress.status === 'stale') return '已確認資料版本變更，請回到排名重新選擇學校。'
   if (progress.status === 'not_started') return '正在安排這所學校的深入資料整理。'
   return '學校資料已整理。'
@@ -105,7 +105,7 @@ function isResearchActive(status: string): boolean {
 
 function sourceName(kind: string): string {
   if (kind === 'home_pdf') return '本校提供 PDF'
-  if (kind === 'school_material') return '校方提供資料'
+  if (kind === 'school_material') return ''
   if (kind === 'school_information') return '學校介紹資料'
   if (kind === 'host_web') return '交換校網頁'
   if (kind === 'general_web') return '學校相關公開網頁'
@@ -252,7 +252,6 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking }: SchoolDet
   }, [schoolId])
 
   const hostMismatch = detail?.host_status.status === 'restriction_mismatch'
-  const researchGaps = progress?.gaps ?? []
   return (
     <section className="school-detail-panel" aria-labelledby="school-detail-heading">
       {loading && <p role="status">正在讀取所選學校資料…</p>}
@@ -278,10 +277,9 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking }: SchoolDet
         {progress && <div className={`school-research-progress school-research-${progress.status}`} aria-live="polite">
           <strong>{researchStatusText(progress)}</strong>
           {isResearchActive(progress.status) && <progress aria-label="單校深入研究進度" value={progress.processed_schools} max={Math.max(progress.total_schools, 1)} />}
-          {researchGaps.length > 0 && <ul>{researchGaps.map((gap, index) => <li key={`${index}-${typeof gap === 'string' ? gap : JSON.stringify(gap)}`}>{typeof gap === 'string' ? gap : JSON.stringify(gap)}</li>)}</ul>}
         </div>}
 
-        {detail.warnings.map((warning, index) => <p className="school-detail-warning" key={`${index}-${warning}`}>{warning}</p>)}
+        {detail.warnings.filter((warning) => !warning.includes('資料年份不明或已過期')).map((warning, index) => <p className="school-detail-warning" key={`${index}-${warning}`}>{warning}</p>)}
 
         <div className="school-detail-grid">
           <FactSection title="學校介紹" facts={detail.overview} />
@@ -311,13 +309,14 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking }: SchoolDet
         <section className="school-detail-section school-source-list" aria-label="資料來源">
           <h3>資料來源</h3>
           {detail.sources.length > 0 ? <ul>{detail.sources.map((source, index) => <li key={String(source.source_id ?? index)}>
-            <span>{sourceName(String(source.source_type ?? 'school_information'))}</span> · {String(source.title ?? '來源名稱待補')}
+            {sourceName(String(source.source_type ?? 'school_information')) &&
+              <><span>{sourceName(String(source.source_type ?? 'school_information'))}</span> · </>}
+            {String(source.title ?? '來源名稱待補')}
             {source.document_year ? ` · 資料年份：${source.document_year}` : ''}
             {source.page_number ? ` · 第 ${source.page_number} 頁` : ''}
             {source.observed_at ? ` · ${source.observed_at}` : ''}
             {typeof source.url === 'string' && <a href={source.url} target="_blank" rel="noreferrer"> 開啟來源</a>}
           </li>)}</ul> : <p className="school-detail-unknown">目前沒有可引用的來源索引。</p>}
-          {detail.gaps.length > 0 && <div className="school-detail-gaps"><strong>待補資料</strong><ul>{detail.gaps.map((gap, index) => <li key={`${index}-${gap}`}>{gap}</li>)}</ul></div>}
         </section>
 
         <section className="school-questions" aria-labelledby="school-question-heading">
@@ -336,7 +335,8 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking }: SchoolDet
                 const href = citation.url ?? (citation.kind === 'home_pdf' && citation.document_id && sessionId
                   ? documentFileUrl(sessionId, citation.document_id, citation.page)
                   : null)
-                const label = `${sourceName(citation.kind)}：${citation.title}${citation.page ? `，第 ${citation.page} 頁` : ''}`
+                const typeName = sourceName(citation.kind)
+                const label = `${typeName ? `${typeName}：` : ''}${citation.title}${citation.page ? `，第 ${citation.page} 頁` : ''}`
                 return <li key={citation.evidence_id}>
                   {href ? <a href={href} target={citation.url ? '_blank' : undefined} rel={citation.url ? 'noreferrer' : undefined}>{label}</a> : <strong>{label}</strong>}
                   <blockquote>{citation.excerpt}</blockquote>

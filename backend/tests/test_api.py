@@ -859,6 +859,8 @@ def test_document_review_edits_deletes_and_confirms_only_submitted_rows(
                 "field": "grade",
                 "operator": "gte",
                 "value": {"minimum": 2.8, "scale": "4.3"},
+                "home_rule_classification": "eligibility",
+                "home_rule_classification_confirmed": True,
                 "evidence": {
                     "kind": "home_pdf",
                     "title": "partners.pdf",
@@ -879,6 +881,8 @@ def test_document_review_edits_deletes_and_confirms_only_submitted_rows(
     assert body["status"] == "reviewed"
     assert body["review_revision"] == 1
     assert body["home_requirements"][0]["value"] == {"minimum": 2.8, "scale": "4.3"}
+    assert body["home_requirements"][0]["home_rule_classification"] == "eligibility"
+    assert body["home_requirements"][0]["home_rule_classification_confirmed"] is True
     assert [candidate["id"] for candidate in body["candidates"]] == [
         "candidate-a",
         "candidate-b",

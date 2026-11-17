@@ -90,52 +90,15 @@ class AnsweringService:
                 503,
             ) from exc
 
-        claims = _claims_from(generated)
-        if not claims:
-            return _insufficient_result()
-        evidence_by_id = {
-            str(item["evidence_id"]): item
-            for item in evidence
-            if isinstance(item.get("evidence_id"), str) and item["evidence_id"]
-        }
-        selected: dict[str, dict] = {}
-        rendered_claims: list[str] = []
-        for claim in claims:
-            text = claim.get("text")
-            ids = claim.get("evidence_ids")
-            if (
-                not isinstance(text, str)
-                or not text.strip()
-                or not isinstance(ids, list)
-                or not ids
-                or any(not isinstance(evidence_id, str) or evidence_id not in evidence_by_id for evidence_id in ids)
-            ):
-                # A single fabricated or uncited claim invalidates the whole draft.
-                return _insufficient_result(
-                    "證據不足：產生的回答未能通過引用核對，請重新提問。"
-                )
-            quote = text.strip()
-            if not any(
-                quote in evidence_by_id[evidence_id].get("excerpt", "")
-                for evidence_id in ids
-            ):
-                # Citation IDs alone do not prove a claim; only exact source text is rendered.
-                return _insufficient_result(
-                    "證據不足：回答內容無法在引用原文中逐字核對，請重新提問。"
-                )
-            labels = []
-            for evidence_id in ids:
-                if evidence_id not in selected:
-                    selected[evidence_id] = evidence_by_id[evidence_id]
-                labels.append(f"[{list(selected).index(evidence_id) + 1}]")
-            rendered_claims.append(f"{quote} {' '.join(labels)}")
-
+        validated, reason = validate_grounded_claims(generated, evidence)
+        if validated is None:
+            return _insufficient_result(reason or INSUFFICIENT_ANSWER)
         citations = [
             self._citation(evidence_id, index, item)
-            for index, (evidence_id, item) in enumerate(selected.items(), start=1)
+            for index, (evidence_id, item) in enumerate(validated["selected_evidence"].items(), start=1)
         ]
         return {
-            "answer": "\n".join(rendered_claims),
+            "answer": validated["answer"],
             "citations": citations,
             "insufficient_evidence": False,
         }
@@ -224,3 +187,40 @@ def _claims_from(generated: Any) -> list[dict]:
 
 def _insufficient_result(message: str = INSUFFICIENT_ANSWER) -> dict:
     return {"answer": message, "citations": [], "insufficient_evidence": True}
+
+
+def validate_grounded_claims(
+    generated: Any, evidence: list[dict]
+) -> tuple[dict | None, str | None]:
+    """Validate every generated claim against evidence in the caller's bounded scope."""
+    claims = _claims_from(generated)
+    if not claims:
+        return None, None
+    evidence_by_id = {
+        str(item["evidence_id"]): item
+        for item in evidence
+        if isinstance(item.get("evidence_id"), str) and item["evidence_id"]
+    }
+    selected: dict[str, dict] = {}
+    rendered_claims: list[str] = []
+    for claim in claims:
+        text = claim.get("text")
+        ids = claim.get("evidence_ids")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or not isinstance(ids, list)
+            or not ids
+            or any(not isinstance(evidence_id, str) or evidence_id not in evidence_by_id for evidence_id in ids)
+        ):
+            return None, "證據不足：產生的回答未能通過引用核對，請重新提問。"
+        quote = text.strip()
+        if not any(quote in evidence_by_id[evidence_id].get("excerpt", "") for evidence_id in ids):
+            return None, "證據不足：回答內容無法在引用原文中逐字核對，請重新提問。"
+        labels = []
+        for evidence_id in ids:
+            if evidence_id not in selected:
+                selected[evidence_id] = evidence_by_id[evidence_id]
+            labels.append(f"[{list(selected).index(evidence_id) + 1}]")
+        rendered_claims.append(f"{quote} {' '.join(labels)}")
+    return {"answer": "\n".join(rendered_claims), "selected_evidence": selected}, None

@@ -5,11 +5,13 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
+from exangent.adapters.school_store import SchoolStore
 from exangent.adapters.store import Store
 from exangent.api.routes.advisor import reference_router
 from exangent.api.routes.advisor import router as advisor_router
 from exangent.api.routes.chat import router as chat_router
 from exangent.api.routes.documents import router as documents_router
+from exangent.api.routes.exploration import router as exploration_router
 from exangent.api.routes.recommendations import router as recommendations_router
 from exangent.api.routes.sessions import router as sessions_router
 from exangent.config import ROOT, get_settings
@@ -36,6 +38,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         store = Store(local_dir / "exangent.sqlite", local_dir / "uploads")
     store.cleanup_expired()
     application.state.store = store
+    application.state.school_store = SchoolStore(store.db_path)
     cleanup_task = asyncio.create_task(_cleanup_expired_sessions(store))
     try:
         yield
@@ -53,6 +56,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         close = getattr(web_searcher, "close", None)
         if callable(close):
             close()
+        exploration_service = getattr(application.state, "exploration_service", None)
+        researcher = getattr(exploration_service, "researcher", None)
+        exploration_searcher = getattr(researcher, "web_searcher", None)
+        close = getattr(exploration_searcher, "close", None)
+        if callable(close):
+            close()
 
 
 app = FastAPI(title="Exchangent", version="0.1.0", lifespan=lifespan)
@@ -62,6 +71,7 @@ app.include_router(advisor_router)
 app.include_router(reference_router)
 app.include_router(chat_router)
 app.include_router(recommendations_router)
+app.include_router(exploration_router)
 
 
 @app.get("/api/health")

@@ -119,8 +119,13 @@ class _Outcome(BaseModel):
     citations: list[Evidence] = Field(default_factory=list)
 
 
-def _normalize(value: str) -> str:
+def normalize_preference_value(value: str) -> str:
+    """Normalize preference text without changing its underlying meaning."""
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _normalize(value: str) -> str:
+    return normalize_preference_value(value)
 
 
 def _ranking_evidence(
@@ -163,11 +168,12 @@ def _preference_factors(
     ]
 
 
-def _selected_factors(
+def confirmed_preference_factors(
     preferences: ConfirmedPreference
     | list[PreferenceFactor | dict[str, Any]]
     | dict[str, Any],
 ) -> list[PreferenceFactor]:
+    """Return the stable, deduplicated confirmed preferences used by ranking."""
     selected: list[PreferenceFactor] = []
     seen: set[tuple[str, str]] = set()
     for factor in _preference_factors(preferences):
@@ -186,6 +192,15 @@ def _selected_factors(
     return sorted(
         selected, key=lambda item: (_KEY_ORDER[item.key], _normalize(item.value))
     )
+
+
+def _selected_factors(
+    preferences: ConfirmedPreference
+    | list[PreferenceFactor | dict[str, Any]]
+    | dict[str, Any],
+) -> list[PreferenceFactor]:
+    """Compatibility wrapper for existing ranking internals."""
+    return confirmed_preference_factors(preferences)
 
 
 def _coverage_is_current(
@@ -351,6 +366,11 @@ def _parse_budget(value: str) -> tuple[_Budget | None, str]:
     except InvalidOperation:
         return None, "金額格式無法解析。"
     return _Budget(amount=amount, currency=currency, period=period), ""
+
+
+def parse_budget_preference(value: str) -> tuple[_Budget | None, str]:
+    """Expose the existing conservative budget parser to the new ranker."""
+    return _parse_budget(value)
 
 
 def _cost_cells(candidate: Candidate) -> list[tuple[str, str]]:

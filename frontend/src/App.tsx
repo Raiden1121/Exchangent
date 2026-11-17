@@ -25,18 +25,17 @@ import {
 } from './api/client'
 import { AdvisorInterview } from './components/AdvisorInterview'
 import { AdvisorFactsForm } from './components/AdvisorFactsForm'
-import { Chat } from './components/Chat'
 import { DocumentReview } from './components/DocumentReview'
-import { ResearchProgress } from './components/ResearchProgress'
-import { Recommendations } from './components/Recommendations'
+import { ExplorationRanking } from './components/ExplorationRanking'
+import { SchoolDetail } from './components/SchoolDetail'
 import { deriveWorkflow, documentRevisionSignature, workflowIds, type WorkflowDocument, type WorkflowId } from './workflow'
 
 const stepDetails = [
   { id: 'upload', label: '上傳資料', detail: '提供交換校與名額清單', icon: Upload },
   { id: 'review', label: '選擇學校', detail: '篩選並選擇有興趣的學校', icon: ClipboardCheck },
   { id: 'interview', label: '申請訪談', detail: '整理條件與偏好', icon: MessageCircle },
-  { id: 'research', label: '查找官網', detail: '檢查官方資格資訊', icon: Search },
-  { id: 'results', label: '推薦結果', detail: '比較原因與資料來源', icon: GraduationCap },
+  { id: 'research', label: '適配排名', detail: '初步符合本校條件的自動排名', icon: Search },
+  { id: 'results', label: '學校詳情', detail: '查看方案資訊、來源與單校問答', icon: GraduationCap },
 ] as const
 
 function readableError(error: ApiFailure): string {
@@ -73,6 +72,7 @@ export default function App() {
   const [activeStep, setActiveStep] = useState<WorkflowId>('upload')
   const [stepInitialized, setStepInitialized] = useState(false)
   const [researchDocumentKey, setResearchDocumentKey] = useState<string | null>(null)
+  const [selectedSchoolId, setSelectedSchoolId] = useState<string | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [busyAction, setBusyAction] = useState<'turn' | 'summary' | 'continue' | 'facts' | 'preference' | 'abandon' | null>(null)
@@ -99,6 +99,7 @@ export default function App() {
     reviewedCount: reviewedCandidates.length,
     advisor: advisorState,
     researchDocumentsMatch,
+    selectedSchoolId,
   })
   const activeStepStatus = steps.find((step) => step.id === activeStep) ?? steps[0]
   const firstPending = steps.find((step) => step.state === 'current') ?? steps[0]
@@ -128,6 +129,11 @@ export default function App() {
     window.sessionStorage.removeItem(`exangent.step.${oldSessionId}`)
     window.sessionStorage.removeItem(`exangent.researchDocuments.${oldSessionId}`)
     window.sessionStorage.removeItem(`exangent.researchJob.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.explorationDocuments.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.explorationJob.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.explorationWeights.${oldSessionId}`)
+    window.sessionStorage.removeItem(`exangent.explorationSchool.${oldSessionId}`)
+    setSelectedSchoolId(null)
   }
 
   const handleDocumentsChange = useCallback((items: WorkflowDocument[], loaded: boolean) => {
@@ -139,7 +145,8 @@ export default function App() {
     if (!sessionId || !documentsLoaded || !advisorState || stepInitialized) return
     const stored = window.sessionStorage.getItem(`exangent.step.${sessionId}`)
     const restoredStep = workflowIds.find((id) => id === stored)
-    setResearchDocumentKey(window.sessionStorage.getItem(`exangent.researchDocuments.${sessionId}`))
+    setSelectedSchoolId(window.sessionStorage.getItem(`exangent.explorationSchool.${sessionId}`))
+    setResearchDocumentKey(window.sessionStorage.getItem(`exangent.explorationDocuments.${sessionId}`))
     setActiveStep(restoredStep ?? firstPending.id)
     setStepInitialized(true)
   }, [advisorState, documentsLoaded, firstPending.id, sessionId, stepInitialized])
@@ -156,8 +163,28 @@ export default function App() {
 
   function rememberResearchDocuments() {
     setResearchDocumentKey(currentDocumentKey)
-    if (sessionId) window.sessionStorage.setItem(`exangent.researchDocuments.${sessionId}`, currentDocumentKey)
+    if (sessionId) window.sessionStorage.setItem(`exangent.explorationDocuments.${sessionId}`, currentDocumentKey)
   }
+
+  const selectExplorationSchool = useCallback((school: { schoolId: string; schoolName: string }) => {
+    setSelectedSchoolId(school.schoolId)
+    if (sessionId) window.sessionStorage.setItem(`exangent.explorationSchool.${sessionId}`, school.schoolId)
+    setActiveStep('results')
+    if (sessionId) window.sessionStorage.setItem(`exangent.step.${sessionId}`, 'results')
+    document.getElementById('workflow-content')?.focus()
+  }, [sessionId])
+
+  const returnToExplorationRanking = useCallback(() => {
+    setSelectedSchoolId(null)
+    if (sessionId) {
+      window.sessionStorage.removeItem(`exangent.explorationSchool.${sessionId}`)
+      window.sessionStorage.setItem(`exangent.step.${sessionId}`, 'research')
+    }
+    setActiveStep('research')
+    document.getElementById('workflow-content')?.focus()
+  }, [sessionId])
+
+  const openHomeSupplement = useCallback(() => openStep('interview'), [activeStep, factsDirty, sessionId])
 
   useEffect(() => {
     let active = true
@@ -315,6 +342,7 @@ export default function App() {
       setSummaryError(readableError(result.error))
       return false
     }
+    setFactsDirty(false)
     setAdvisorState(result.data)
     openStep('research')
     return true
@@ -494,7 +522,7 @@ export default function App() {
               </button>
             })}
           </nav>
-          <p className="sidebar-help">每一步都可以返回修改。資料變動後，系統會提醒你重新查找官網。</p>
+          <p className="sidebar-help">每一步都可以返回修改。選校或申請資料變動後，請重新查看適配排名。</p>
         </aside>
 
         <div className="workflow-main">
@@ -534,13 +562,20 @@ export default function App() {
               </>}
               <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} onRemovePreference={removePreference} onAbandon={abandonPendingTurn} factsDirty={factsDirty} />
             </div>
-            <div className="research-step" hidden={activeStep !== 'research' || activeStepStatus.state === 'locked'}>
-              {(advisorState?.phase === 'follow_up' || (advisorState?.phase === 'ready' && advisorState.pending_confirmation) || (advisorState?.phase === 'intake' && advisorState.confirmed_at && advisorState.pending_confirmation)) && <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} title="補充資格資料" />}
-              <ResearchProgress sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} onAdvisorStateRefresh={refreshAdvisorState} onResearchStart={rememberResearchDocuments} documentsChanged={!researchDocumentsMatch} />
-            </div>
+            {activeStep === 'research' && activeStepStatus.state !== 'locked' && <div className="research-step">
+              <ExplorationRanking
+                sessionId={sessionId}
+                onSelectSchool={selectExplorationSchool}
+                onSupplementHomeFacts={openHomeSupplement}
+                onExplorationStart={rememberResearchDocuments}
+              />
+            </div>}
             <div className="results-step" hidden={activeStep !== 'results' || activeStepStatus.state === 'locked'}>
-              <Recommendations sessionId={sessionId} advisorState={advisorState} reviewedCandidates={reviewedCandidates} blockedByDocumentChange={!researchDocumentsMatch} />
-              <Chat sessionId={sessionId} reviewedCandidates={reviewedCandidates} />
+              {activeStep === 'results' && activeStepStatus.state !== 'locked' && <SchoolDetail
+                sessionId={sessionId}
+                schoolId={selectedSchoolId}
+                onBackToRanking={returnToExplorationRanking}
+              />}
             </div>
           </div>
 

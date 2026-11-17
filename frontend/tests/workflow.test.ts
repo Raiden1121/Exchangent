@@ -40,9 +40,10 @@ describe('guided workflow', () => {
     expect(deriveWorkflow({ ...confirmed, advisor: { confirmed_at: '2026-11-16', confirmed_facts: {}, confirmed_preferences: {}, phase: 'review', research_status: 'not_started' } })[2].state).toBe('current')
 
     const ready = { ...confirmed, advisor: { ...confirmed.advisor, phase: 'ready', research_status: 'complete' } }
-    expect(deriveWorkflow(ready).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'complete', 'current'])
-    expect(deriveWorkflow({ ...ready, researchDocumentsMatch: false })[4].state).toBe('locked')
-    expect(deriveWorkflow({ ...ready, researchDocumentsMatch: false })[3].reason).toMatch(/重新查找/)
-    expect(deriveWorkflow({ ...ready, advisor: { ...ready.advisor, phase: 'review', research_status: 'stale' } })[3].reason).toMatch(/申請資料已變更/)
+    expect(deriveWorkflow(ready).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'current', 'locked'])
+    expect(deriveWorkflow({ ...ready, selectedSchoolId: 'school-1' }).map((step) => step.state)).toEqual(['complete', 'complete', 'complete', 'complete', 'current'])
+    expect(deriveWorkflow({ ...ready, selectedSchoolId: 'school-1', researchDocumentsMatch: false })[4].state).toBe('locked')
+    expect(deriveWorkflow({ ...ready, researchDocumentsMatch: false })[3].reason).toMatch(/學校或已確認資料已變更/)
+    expect(deriveWorkflow({ ...ready, advisor: { ...ready.advisor, phase: 'review', research_status: 'stale' } })[3].state).toBe('current')
   })
 })

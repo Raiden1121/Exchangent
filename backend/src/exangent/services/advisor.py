@@ -807,6 +807,75 @@ class AdvisorService:
             self.store.invalidate_research_jobs(session_id, revision)
         return self._response(revised)
 
+    def queue_home_screening_prompts(
+        self, session_id: str, prompts: list[MissingFieldPrompt | dict]
+    ) -> dict[str, Any]:
+        """Route missing, confirmed home-eligibility facts back through Step 3."""
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            raise AdvisorRequestError(
+                "advisor_state_missing", "請先完成 Step 3 摘要確認，再檢查本校資格。", 409
+            )
+        state = AdvisorState.model_validate(state_data)
+        if state.confirmed_facts is None or state.confirmed_at is None:
+            raise AdvisorRequestError(
+                "summary_not_confirmed", "請先確認 Step 3 摘要，再檢查本校資格。", 409
+            )
+        if state.phase not in {"ready", "follow_up"}:
+            raise AdvisorRequestError(
+                "advisor_not_ready_for_screening", "Step 3 尚未完成，請先回到摘要確認。", 409
+            )
+
+        refreshed = refresh_missing_requirement_prompts(
+            [MissingFieldPrompt.model_validate(prompt) for prompt in prompts],
+            state.confirmed_facts,
+        )
+        valid = [
+            prompt
+            for prompt in refreshed
+            if prompt.reason == "required_by_confirmed_eligibility_rule"
+            and prompt.requirement is not None
+            and prompt.requirement.side == "home"
+            and prompt.requirement.home_rule_classification == "eligibility"
+            and prompt.requirement.home_rule_classification_confirmed
+        ]
+        pending = list(state.pending_prompts)
+        deferred = list(state.deferred_prompts)
+        known = {self._requirement_prompt_key(prompt) for prompt in [*pending, *deferred]}
+        for prompt in valid:
+            prompt = prompt.model_copy(update={"candidate_id": "home_rules"})
+            key = self._requirement_prompt_key(prompt)
+            if key not in known:
+                pending.append(prompt)
+                known.add(key)
+
+        if not pending:
+            return self._response(state)
+        new_state = state.model_copy(
+            update={
+                "phase": "follow_up",
+                "pending_prompts": pending,
+                "pending_question": pending[0].question,
+                "pending_field": pending[0].field,
+                "follow_up_turn_count": state.follow_up_turn_count if state.phase == "follow_up" else 0,
+                "unresolved": sorted(set(state.unresolved) | {prompt.field for prompt in pending}),
+            },
+            deep=True,
+        )
+        try:
+            self.store.save_advisor_state(
+                session_id,
+                new_state.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_turn_count=state.turn_count,
+                expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        return self._response(new_state)
+
     def confirm_summary(self, session_id: str, request: AdvisorSummaryRequest) -> dict[str, Any]:
         state_data = self.store.get_advisor_state(session_id)
         if state_data is None:

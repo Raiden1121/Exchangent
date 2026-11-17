@@ -18,6 +18,7 @@ from exangent.domain.models import (
     MissingFieldPrompt,
     ResearchRequest,
 )
+from exangent.domain.source_trust import host_page_relevant, is_usable_host_url
 from exangent.domain.sources import (
     PAGE_TOPIC_CLASSES,
     SharedOfficialPage,
@@ -597,6 +598,11 @@ class WebResearchService:
                 known_url = canonicalize_https_url(known_url)
             except ValueError:
                 known_url = None
+        if known_url and (
+            not is_usable_host_url(known_url)
+            or not host_page_relevant(known_url, name, str(candidate.get("country") or ""))
+        ):
+            known_url = None
         if known_url:
             school_id = self._school_id(name, urlsplit(known_url).hostname or "")
             latest = self._latest_page_any(school_id, known_url)
@@ -690,7 +696,7 @@ class WebResearchService:
         failures: list[dict] = list(prior_errors or [])
         for lead in leads[:MAX_SEARCH_LEADS_PER_CANDIDATE]:
             url = lead.get("url") if isinstance(lead, dict) else None
-            title = str(lead.get("title") or "Official school page")[:300] if isinstance(lead, dict) else "Official school page"
+            title = str(lead.get("title") or "").strip()[:300] if isinstance(lead, dict) else ""
             if not isinstance(url, str):
                 continue
             try:
@@ -698,6 +704,10 @@ class WebResearchService:
             except ValueError:
                 failures.append({"code": "unsafe_url", "message": "搜尋結果不是有效的 HTTPS 網頁。"})
                 continue
+            if not is_usable_host_url(canonical_url):
+                failures.append({"code": "material_portal", "message": "搜尋結果是校方資料入口，不是交換校網頁。"})
+                continue
+            title = title or self._source_display_name(canonical_url)
             host = urlsplit(canonical_url).hostname or ""
             school_id = self._school_id(name, host)
             latest = self._latest_page_any(school_id, canonical_url)
@@ -754,6 +764,14 @@ class WebResearchService:
             return self._failed_outcome(candidate_id, "invalid_page_url", "讀取結果未提供有效的 HTTPS 網址。", school_id, errors=[self._attempt_error("invalid_page_url", "讀取結果未提供有效的 HTTPS 網址。", requested_url)]), []
         requested = urlsplit(requested_url)
         final = urlsplit(final_url)
+        if not is_usable_host_url(final_url):
+            return self._failed_outcome(
+                candidate_id,
+                "material_portal",
+                "校方提供資料入口不能作為交換校網頁。",
+                school_id,
+                errors=[self._attempt_error("material_portal", "校方提供資料入口不能作為交換校網頁。", final_url)],
+            ), []
         if requested.hostname != final.hostname or requested.port != final.port:
             return self._failed_outcome(candidate_id, "domain_mismatch", "網頁重新導向至不同網域，已丟棄其內容。", school_id, errors=[self._attempt_error("domain_mismatch", "網頁重新導向至不同網域，已丟棄其內容。", requested_url)]), []
         text = page_data.get("text")
@@ -775,11 +793,12 @@ class WebResearchService:
                 embedding_version="unindexed-v1",
             )
         )
-        # A source URL from the reviewed agreement list is already confirmed by
-        # the user's candidate review. Search citations always need explicit approval.
+        source_title = title or page_data.get("title") or self._source_display_name(final_url)
+        # A PDF URL is a lead only. It is auto-approved only after the caller
+        # has matched its domain to this school's name or country.
         if from_pdf and final_url == canonicalize_https_url(candidate.get("official_url", "")):
             self.store.approve_candidate_source_from_pdf_url(session_id, candidate_id, page["id"])
-            return self._ready_outcome(candidate_id, school_id, page, authorized=True), [page["public_text"]]
+            return self._ready_outcome(candidate_id, school_id, page, authorized=True, title=source_title), [page["public_text"]]
         self.store.link_candidate_source(
             {
                 "session_id": session_id,
@@ -788,7 +807,7 @@ class WebResearchService:
                 "approval_status": "pending",
             }
         )
-        return self._ready_outcome(candidate_id, school_id, page, authorized=False), []
+        return self._ready_outcome(candidate_id, school_id, page, authorized=False, title=source_title), []
 
     def _link_page(
         self,
@@ -802,7 +821,7 @@ class WebResearchService:
         candidate_id = candidate["id"]
         if from_pdf:
             self.store.approve_candidate_source_from_pdf_url(session_id, candidate_id, page["id"])
-            return self._ready_outcome(candidate_id, page["school_id"], page, authorized=True), [page["public_text"]]
+            return self._ready_outcome(candidate_id, page["school_id"], page, authorized=True, title=title), [page["public_text"]]
         self.store.link_candidate_source(
             {
                 "session_id": session_id,
@@ -811,7 +830,7 @@ class WebResearchService:
                 "approval_status": "pending",
             }
         )
-        return self._ready_outcome(candidate_id, page["school_id"], page, authorized=False), []
+        return self._ready_outcome(candidate_id, page["school_id"], page, authorized=False, title=title), []
 
     def _latest_page(self, school_id: str, url: str, topic: str) -> dict | None:
         versions = self.store.get_shared_official_page_versions(school_id, url, topic)
@@ -866,7 +885,14 @@ class WebResearchService:
         return "general"
 
     @staticmethod
-    def _ready_outcome(candidate_id: str, school_id: str, page: dict, *, authorized: bool) -> dict:
+    def _ready_outcome(
+        candidate_id: str,
+        school_id: str,
+        page: dict,
+        *,
+        authorized: bool,
+        title: str | None = None,
+    ) -> dict:
         canonical_url = page["canonical_url"]
         content_hash = page.get("content_hash") or ""
         fetched_at = page["fetched_at"]
@@ -883,7 +909,7 @@ class WebResearchService:
                     "canonical_url": canonical_url,
                     "topic_class": page["topic_class"],
                     "fetched_at": fetched_at,
-                    "title": "Official school page",
+                    "title": title or WebResearchService._source_display_name(canonical_url),
                     "approval_status": "approved" if authorized else "pending",
                     "source_read": True,
                     "readable": bool(page.get("public_text", "").strip()),
@@ -893,6 +919,12 @@ class WebResearchService:
             ],
             "errors": [],
         }
+
+    @staticmethod
+    def _source_display_name(url: str) -> str:
+        parsed = urlsplit(url)
+        path = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        return f"{parsed.hostname}{f'/{path}' if path else ''}"
 
     def _attempt_error(self, code: str, message: str, canonical_url: str | None = None) -> dict:
         error = {"code": code, "message": message, "observed_at": self.now().isoformat()}
@@ -926,7 +958,7 @@ class WebResearchService:
             {
                 "candidate_id": outcome["candidate_id"],
                 "canonical_url": source["canonical_url"],
-                "title": source.get("title", "Official school page"),
+                "title": source.get("title") or source["canonical_url"],
             }
             for outcome in outcomes
             for source in outcome.get("sources", [])
@@ -984,7 +1016,7 @@ class WebResearchService:
         source = eligible_sources[0]
         citation = Evidence(
             kind="host_web",
-            title=str(source.get("title") or "Official school page"),
+            title=str(source.get("title") or source.get("canonical_url") or "未命名來源"),
             excerpt=cls._missing_fact_excerpt(text),
             url=source.get("canonical_url"),
             observed_at=source.get("fetched_at"),

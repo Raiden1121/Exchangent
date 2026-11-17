@@ -16,6 +16,8 @@ class Evidence(BaseModel):
 
 
 class Requirement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     side: Literal["home", "host"]
     field: Literal[
         "home_institution",
@@ -33,6 +35,8 @@ class Requirement(BaseModel):
     evidence: Evidence
     mandatory: bool = True
     source_id: str | None = None
+    home_rule_classification: Literal["eligibility", "administrative", "unresolved"] = "unresolved"
+    home_rule_classification_confirmed: bool = False
     all_of: list["Requirement"] | None = None
     any_of: list["Requirement"] | None = None
 
@@ -548,6 +552,7 @@ class Candidate(BaseModel):
     home_reviewed: bool = False
     host_verified: bool = False
     official_url: str | None = None
+    material_url: str | None = None
     requirements: list[Requirement] = Field(default_factory=list)
 
 
@@ -570,6 +575,25 @@ class EligibilityResult(BaseModel):
     conflicts: list[EvidenceConflict] = Field(default_factory=list)
     staleness_reasons: list[str] = Field(default_factory=list)
     coverage: EligibilityCoverage | None = None
+
+
+class HomeAdministrativeTodo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requirement: Requirement
+    status: Literal["pending"] = "pending"
+    citation: Evidence
+
+
+class HomeScreeningResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["met", "unmet", "unknown"]
+    checks: list[RequirementCheck] = Field(default_factory=list)
+    supplemental_prompts: list[MissingFieldPrompt] = Field(default_factory=list)
+    administrative_todos: list[HomeAdministrativeTodo] = Field(default_factory=list)
+    citations: list[Evidence] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
 
 
 class GeoSignal(BaseModel):

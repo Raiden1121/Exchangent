@@ -28,6 +28,7 @@ export interface WorkflowInput {
     summary_revision?: number
   } | null
   researchDocumentsMatch?: boolean
+  selectedSchoolId?: string | null
 }
 
 export interface WorkflowStep {
@@ -56,37 +57,29 @@ export function deriveWorkflow(input: WorkflowInput): WorkflowStep[] {
       typeof input.advisor.confirmed_revision === 'number' &&
       input.advisor.confirmed_revision === input.advisor.summary_revision,
   )
-  const researchComplete = Boolean(
-    summaryConfirmed &&
-      !input.advisor?.pending_confirmation &&
-      typeof input.advisor?.confirmed_revision === 'number' &&
-      input.advisor.confirmed_revision === input.advisor.summary_revision &&
+  const selectionIsCurrent = Boolean(
+    input.selectedSchoolId &&
+      summaryConfirmed &&
       hasReviewedSchool &&
-      input.advisor?.phase === 'ready' &&
-      input.advisor.research_status === 'complete' &&
       input.researchDocumentsMatch !== false,
   )
-  const completed = [hasUpload, hasReviewedSchool, summaryConfirmed, researchComplete, false]
+  const completed = [hasUpload, hasReviewedSchool, summaryConfirmed, selectionIsCurrent, false]
   const reasons = [
     null,
     '請先上傳並完成交換校或名額清單 PDF 的分析。',
     '請先選擇並儲存至少一間有興趣的學校。',
     '請先完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false
-      ? '學校資料已變更，請重新查找官方資訊。'
-      : input.advisor?.research_status === 'stale'
-        ? '已確認的申請資料已變更，請重新查找官網。'
-        : '請先完成官方資料研究與必要的資格補問。',
+      ? '已選學校或申請資料已變更，請先重新查看適配排名。'
+      : '請先從適配排名選擇一所學校。',
   ]
   const currentReasons = [
     input.uploadRunning ? '請等待所有 PDF 完成分析。' : '請上傳並分析交換校或名額清單 PDF。',
     '請選擇並儲存至少一間有興趣的學校。',
     '請完成訪談並確認申請條件與偏好。',
     input.researchDocumentsMatch === false
-      ? '學校資料已變更，請重新查找官方資訊。'
-      : input.advisor?.research_status === 'stale'
-        ? '已確認的申請資料已變更，請重新查找官網。'
-        : '請完成官方資料研究與必要的資格補問。',
+      ? '學校或已確認資料已變更，排名正在重新整理。'
+      : '請先完成 Step 3 確認，再查看自動探索結果。',
     null,
   ]
 

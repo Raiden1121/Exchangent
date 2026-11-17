@@ -177,7 +177,7 @@ export function SchoolPicker({ documents, busy, onToggle, onSave }: {
                       {candidate.review_issues.length > 0 && <small className="school-issue">擷取結果有疑慮</small>}
                     </td>
                     <td data-label="洲別／國家">{row.region}<small>{row.country}</small></td>
-                    <td data-label={hasProgram ? '科系／其他說明' : '其他說明'}>{displayProgram(candidate.program)}{candidate.notes_text && <small>{candidate.notes_text}</small>}</td>
+                    <td data-label={hasProgram ? '科系／其他說明' : '其他說明'}>{displayProgram(candidate.program)}{candidate.notes_text && <small>{candidate.notes_text}</small>}{candidate.material_url && <small><a href={candidate.material_url} target="_blank" rel="noreferrer">校方提供資料</a></small>}</td>
                     <td data-label="名額">{candidate.quota || '—'}</td>
                     <td data-label="語言要求">{candidate.language_text || '—'}</td>
                   </tr>

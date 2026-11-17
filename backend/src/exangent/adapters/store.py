@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+from exangent.domain.source_trust import classify_candidate_link, is_usable_host_url
 from exangent.domain.sources import (
     PAGE_TOPIC_CLASSES,
     PageTopic,
@@ -797,7 +798,7 @@ class Store:
                     "SELECT data FROM candidates WHERE session_id=? AND document_id=? ORDER BY rowid",
                     (session_id, document_id),
                 ).fetchall()
-        return [json.loads(row["data"]) for row in rows]
+        return [self._normalize_candidate_url_fields(json.loads(row["data"])) for row in rows]
 
     def get_reviewed_candidates(self, session_id: str) -> list[dict]:
         """Return only candidate rows explicitly reviewed for this session."""
@@ -814,7 +815,7 @@ class Store:
             ).fetchall()
         candidates = []
         for row in rows:
-            data = json.loads(row["data"])
+            data = self._normalize_candidate_url_fields(json.loads(row["data"]))
             if data.get("home_reviewed") is not True:
                 continue
             data.setdefault("document_id", row["document_id"])
@@ -846,7 +847,7 @@ class Store:
             if row is None:
                 raise KeyError("candidate not found")
 
-            candidate = json.loads(row["data"])
+            candidate = self._normalize_candidate_url_fields(json.loads(row["data"]))
             candidate.update(
                 {
                     "document_id": row["document_id"],
@@ -877,6 +878,8 @@ class Store:
 
             host_sources = []
             for source in linked_sources:
+                if not is_usable_host_url(source["canonical_url"]):
+                    continue
                 latest = db.execute(
                     "SELECT content_hash, topic_class FROM shared_official_pages "
                     "WHERE school_id=? AND canonical_url=? "
@@ -1078,7 +1081,11 @@ class Store:
                 "AND vectors.embedding_version=? ORDER BY vectors.page_id, vectors.chunk_index",
                 (*page_ids, embedding_version),
             ).fetchall()
-        return [self._vector_dict(row) for row in rows]
+        return [
+            self._vector_dict(row)
+            for row in rows
+            if is_usable_host_url(row["canonical_url"])
+        ]
 
     def save_shared_page_vectors(self, vectors: list[dict]) -> None:
         """Save public page chunks atomically so a failed batch cannot be partial."""
@@ -1235,7 +1242,9 @@ class Store:
             row = db.execute(
                 "SELECT * FROM shared_official_pages WHERE id=?", (page_id,)
             ).fetchone()
-        return self._shared_page_dict(row) if row else None
+        if row is None or not is_usable_host_url(row["canonical_url"]):
+            return None
+        return self._shared_page_dict(row)
 
     def get_latest_shared_pages(self, school_id: str, topic_class: str | None = None) -> list[dict]:
         """Read public cache entries for proposal purposes; this grants no session access."""
@@ -1259,7 +1268,7 @@ class Store:
             if key not in seen:
                 seen.add(key)
                 pages.append(self._shared_page_dict(row))
-        return pages
+        return [page for page in pages if is_usable_host_url(page["canonical_url"])]
 
     def get_candidate_source_proposal(
         self, session_id: str, candidate_id: str, canonical_url: str
@@ -1267,6 +1276,8 @@ class Store:
         """Fetch one pending page proposal tied to this reviewed candidate and session."""
         self._require_session(session_id)
         canonical_url = canonicalize_https_url(canonical_url)
+        if not is_usable_host_url(canonical_url):
+            return None
         with self._db() as db:
             self._require_reviewed_candidate_for_source(db, session_id, candidate_id)
             row = db.execute(
@@ -1423,6 +1434,8 @@ class Store:
             ).fetchone()
             if page is None:
                 raise ValueError("shared official page does not exist")
+            if not is_usable_host_url(page["canonical_url"]):
+                raise ValueError("material portal URLs cannot be approved as host sources")
             if provenance == "reviewed_pdf_url":
                 pdf_url = candidate_data.get("official_url")
                 if not isinstance(pdf_url, str) or not pdf_url.strip():
@@ -1533,6 +1546,8 @@ class Store:
 
             current_pages = []
             for source in approved_sources:
+                if not is_usable_host_url(source["canonical_url"]):
+                    continue
                 if source["provenance"] == "reviewed_pdf_url":
                     pdf_url = candidate_data.get("official_url")
                     if not isinstance(pdf_url, str) or not pdf_url.strip():
@@ -1609,6 +1624,8 @@ class Store:
             ).fetchall()
             pages = {}
             for source in approved:
+                if not is_usable_host_url(source["canonical_url"]):
+                    continue
                 if source["provenance"] == "reviewed_pdf_url":
                     pdf_url = candidate_data.get("official_url")
                     try:
@@ -1652,7 +1669,11 @@ class Store:
                 "AND topic_class=? ORDER BY fetched_at, recorded_at, content_hash, embedding_version",
                 (school_id, canonical_url, topic_class),
             ).fetchall()
-        return [self._shared_page_dict(row) for row in rows]
+        return [
+            self._shared_page_dict(row)
+            for row in rows
+            if is_usable_host_url(row["canonical_url"])
+        ]
 
     def get_session_candidate_sources(
         self, session_id: str, candidate_id: str | None = None
@@ -1687,6 +1708,20 @@ class Store:
     @staticmethod
     def _candidate_source_dict(row: sqlite3.Row) -> dict:
         return SessionCandidateSource.model_validate(dict(row)).model_dump(mode="json")
+
+    @staticmethod
+    def _normalize_candidate_url_fields(candidate: dict) -> dict:
+        """Quarantine legacy material links stored in the official_url field."""
+        url = candidate.get("official_url")
+        if not isinstance(url, str) or not url.strip():
+            return candidate
+        link_kind = classify_candidate_link(url)
+        if link_kind == "material_portal":
+            candidate["material_url"] = candidate.get("material_url") or url
+            candidate["official_url"] = None
+        elif link_kind == "unsupported":
+            candidate["official_url"] = None
+        return candidate
 
     def _remove_session_uploads(self, session_id: str, paths: list[Path]) -> None:
         for path in paths:

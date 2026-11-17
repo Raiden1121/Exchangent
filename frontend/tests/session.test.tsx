@@ -125,33 +125,14 @@ function reviewedDocument() {
   }
 }
 
-function researchJob(status: 'awaiting_approval' | 'complete') {
+function selectedSchoolDetail() {
   return {
-    job_id: 'job-old',
-    status,
-    phase: 'research',
-    progress: 1,
-    total: 1,
-    message: '已找到官方來源',
-    source_coverage: { ready: 0, awaiting_approval: 1, failed: 0, stale: 0 },
-    outcomes: [
-      {
-        candidate_id: 'candidate-old',
-        status: status === 'awaiting_approval' ? 'awaiting_approval' : 'ready',
-        sources: [
-          {
-            canonical_url: 'https://example.edu/exchange',
-            title: 'Example University exchange',
-            fetched_at: '2026-11-15T00:00:00Z',
-            approval_status: status === 'awaiting_approval' ? 'pending' : 'approved',
-            freshness: 'fresh',
-          },
-        ],
-        errors: [],
-      },
-    ],
-    missing_fields: [],
-    approval_requests: [],
+    school_id: 'school-old', school_name: 'Example University', country: 'Canada', region: 'Toronto',
+    programs: [{ candidate_id: 'candidate-old', program: 'Exchange', quota: '2', language: '', notes: '', home_status: 'met', home_checks: [], supplemental_prompts: [], administrative_todos: [], source: { source_type: 'home_pdf', title: 'partner-schools.pdf', page: 1, document_id: 'document-old', content_hash: 'a'.repeat(64) } }],
+    facts: [], overview: [], courses: [], housing: [], living_cost: [], transport: [], student_life: [], other_facts: {},
+    sources: [], gaps: ['目前沒有可引用的學校介紹資料。'], warnings: [],
+    research_progress: { job_id: 'detail-job-old', school_id: 'school-old', status: 'complete', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [] },
+    host_status: { status: 'not_checked', label: '交換校限制尚未核對', reasons: [], sources: [] },
   }
 }
 
@@ -168,7 +149,7 @@ function mockSessionApi(options: { deleteStatus?: number } = {}) {
       if (options.deleteStatus) return jsonResponse({ detail: 'delete failed' }, options.deleteStatus)
       return new Response(null, { status: 204 })
     }
-    if (method === 'POST' && url === '/api/sessions/session-old/questions') {
+    if (method === 'POST' && url === '/api/sessions/session-old/exploration/schools/school-old/questions') {
       questionCount += 1
       if (questionCount === 2) {
         return new Promise<Response>((resolve) => {
@@ -185,6 +166,21 @@ function mockSessionApi(options: { deleteStatus?: number } = {}) {
     }
     if (url.endsWith('/documents')) {
       return jsonResponse(url.includes('session-old') ? [reviewedDocument()] : [])
+    }
+    if (url === '/api/sessions/session-old/exploration/schools/school-old') {
+      return jsonResponse(selectedSchoolDetail())
+    }
+    if (method === 'POST' && url === '/api/sessions/session-old/exploration/schools/school-old/research') {
+      return jsonResponse({ job_id: 'detail-job-old', school_id: 'school-old', status: 'complete', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [], reused: true }, 202)
+    }
+    if (method === 'POST' && url === '/api/sessions/session-old/exploration') {
+      return jsonResponse({ job_id: 'exploration-old', status: 'queued', total_schools: 1, processed_schools: 0, batch_size: 20 }, 202)
+    }
+    if (url === '/api/sessions/session-old/exploration/exploration-old') {
+      return jsonResponse({ job_id: 'exploration-old', status: 'complete', phase: 'complete', processed_schools: 1, total_schools: 1, batch_size: 20, batch_history: [], outcomes: [], gaps: [], created_at: '', updated_at: '' })
+    }
+    if (url === '/api/sessions/session-old/exploration/ranking') {
+      return jsonResponse({ snapshot_id: 'exploration-snapshot', revision: 1, job_id: 'exploration-old', status: 'complete', provisional: false, selection_version: 'selection-old', score_enabled: false, weights: {}, preferences: [], top10: [], all: [], unknown: [], ineligible: [] })
     }
     throw new Error(`Unexpected request: ${method} ${url}`)
   })
@@ -252,14 +248,15 @@ it('shows a visible error and keeps the current page when deletion fails', async
   const { requests } = mockSessionApi({ deleteStatus: 500 })
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
   window.sessionStorage.setItem('exangent.step.session-old', 'results')
+  window.sessionStorage.setItem('exangent.explorationSchool.session-old', 'school-old')
 
   render(<App />)
-  await screen.findByRole('heading', { name: '推薦結果', level: 1 })
+  await screen.findByRole('heading', { name: '學校詳情', level: 1 })
   await user.click(screen.getByRole('button', { name: '刪除本次資料' }))
   await user.click(screen.getByRole('button', { name: '確認刪除' }))
 
   await screen.findByRole('alert', { name: '刪除失敗' })
-  expect(screen.getByRole('heading', { name: '推薦結果', level: 1 })).toBeTruthy()
+  expect(screen.getByRole('heading', { name: '學校詳情', level: 1 })).toBeTruthy()
   expect(window.sessionStorage.getItem(SESSION_STORAGE_KEY)).toBe('session-old')
   expect(requests).toContainEqual({ url: '/api/sessions/session-old', method: 'DELETE' })
   expect(requests.some(({ url, method }) => url === '/api/sessions' && method === 'POST')).toBe(false)
@@ -269,15 +266,17 @@ it('clears prior-session Q&A drafts and ignores an in-flight private response af
   const user = userEvent.setup()
   const { requests, resolveDelayedQuestion } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
+  window.sessionStorage.setItem('exangent.step.session-old', 'results')
+  window.sessionStorage.setItem('exangent.explorationSchool.session-old', 'school-old')
 
   render(<App />)
 
-  await user.click(await screen.findByRole('button', { name: /05 · 推薦結果/ }))
+  await screen.findByRole('heading', { name: 'Example University', level: 2 })
   const question = screen.getByLabelText('問題') as HTMLTextAreaElement
   await user.type(question, '舊工作階段的私人問題')
   await user.click(screen.getByRole('button', { name: '送出問題' }))
 
-  const oldCitation = await screen.findByRole('link', { name: '私人校務.pdf，第 2 頁' })
+  const oldCitation = await screen.findByRole('link', { name: /私人校務.pdf，第 2 頁/ })
   expect(oldCitation.getAttribute('href')).toContain('/sessions/session-old/documents/private-document/file#page=2')
 
   await user.clear(question)
@@ -293,9 +292,9 @@ it('clears prior-session Q&A drafts and ignores an in-flight private response af
   await screen.findByRole('status', { name: '工作階段已重設' })
 
   expect(screen.queryByText('舊工作階段的私人回答')).toBeNull()
-  expect(screen.queryByRole('link', { name: '私人校務.pdf，第 2 頁' })).toBeNull()
+  expect(screen.queryByRole('link', { name: /私人校務.pdf，第 2 頁/ })).toBeNull()
   expect(screen.queryByLabelText('回答')).toBeNull()
-  expect((screen.getByLabelText('問題') as HTMLTextAreaElement).value).toBe('')
+  expect(screen.queryByLabelText('問題')).toBeNull()
 
   await act(async () => {
     resolveDelayedQuestion()
@@ -305,97 +304,23 @@ it('clears prior-session Q&A drafts and ignores an in-flight private response af
   expect(screen.getByText(/公開官方頁面快取會保留/)).toBeTruthy()
 })
 
-it('ignores a late old-session source decision refresh after reset', async () => {
+it('clears saved school selection, exploration job, and weight state when deleting the session', async () => {
   const user = userEvent.setup()
-  const requests: Array<{ url: string; method: string }> = []
-  let resolveApproval: ((response: Response) => void) | null = null
-  let oldJobReads = 0
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input)
-    const method = init?.method ?? 'GET'
-    requests.push({ url, method })
-
-    if (method === 'DELETE' && url === '/api/sessions/session-old') {
-      return new Response(null, { status: 204 })
-    }
-    if (method === 'POST' && url === '/api/sessions') {
-      return jsonResponse({ id: 'session-new', expires_at: '2027-01-01T00:00:00Z' }, 201)
-    }
-    if (url === '/api/sessions/session-old/advisor/turns') {
-      return jsonResponse(researchReadyAdvisorState())
-    }
-    if (url === '/api/sessions/session-new/advisor/turns') {
-      return jsonResponse(advisorState())
-    }
-    if (url === '/api/sessions/session-old/documents') {
-      return jsonResponse([reviewedDocument()])
-    }
-    if (url === '/api/sessions/session-new/documents') {
-      return jsonResponse([])
-    }
-    if (method === 'POST' && url === '/api/sessions/session-old/advisor/research') {
-      return jsonResponse({ status: 'queued', job_id: 'job-old' }, 202)
-    }
-    if (url === '/api/sessions/session-old/advisor/research/job-old') {
-      oldJobReads += 1
-      return jsonResponse(researchJob(oldJobReads === 1 ? 'awaiting_approval' : 'complete'))
-    }
-    if (method === 'PUT' && url === '/api/sessions/session-old/advisor/sources/candidate-old') {
-      return new Promise<Response>((resolve) => {
-        resolveApproval = resolve
-      })
-    }
-    throw new Error(`Unexpected request: ${method} ${url}`)
-  })
-  vi.stubGlobal('fetch', fetchMock)
+  const { requests } = mockSessionApi()
   window.sessionStorage.setItem(SESSION_STORAGE_KEY, 'session-old')
+  window.sessionStorage.setItem('exangent.step.session-old', 'results')
+  window.sessionStorage.setItem('exangent.explorationSchool.session-old', 'school-old')
+  window.sessionStorage.setItem('exangent.explorationJob.session-old', 'exploration-old')
+  window.sessionStorage.setItem('exangent.explorationWeights.session-old', '{"pref-old":4}')
 
   render(<App />)
-
-  await screen.findByRole('heading', { name: '推薦結果', level: 1 })
-  await user.click(await screen.findByRole('button', { name: /04 · 查找官網/ }))
-
-  const candidateToggle = await screen.findByRole('checkbox', {
-    name: 'Example University（Canada · Exchange）',
-  })
-  if (!(candidateToggle as HTMLInputElement).checked) {
-    await user.click(candidateToggle)
-  }
-  const startButton = await screen.findByRole('button', { name: '重新研究' })
-  await waitFor(() => expect((startButton as HTMLButtonElement).disabled).toBe(false))
-  await user.click(startButton)
-  const approveButton = await screen.findByRole('button', {
-    name: '核准此來源：Example University exchange',
-  })
-  await user.click(approveButton)
-  await waitFor(() => {
-    expect(requests).toContainEqual({
-      url: '/api/sessions/session-old/advisor/sources/candidate-old',
-      method: 'PUT',
-    })
-  })
-
+  await screen.findByRole('heading', { name: 'Example University', level: 2 })
   await user.click(screen.getByRole('button', { name: '刪除本次資料' }))
   await user.click(screen.getByRole('button', { name: '確認刪除' }))
   await screen.findByRole('status', { name: '工作階段已重設' })
-  const oldAdvisorReadsBeforeDecisionCompletes = requests.filter(
-    ({ url, method }) => url === '/api/sessions/session-old/advisor/turns' && method === 'POST',
-  ).length
-
-  await act(async () => {
-    if (!resolveApproval) {
-      throw new Error('The old-session source decision has not started.')
-    }
-    resolveApproval(jsonResponse({ status: 'approved' }))
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
-
-  expect(
-    requests.filter(
-      ({ url, method }) => url === '/api/sessions/session-old/advisor/turns' && method === 'POST',
-    ),
-  ).toHaveLength(oldAdvisorReadsBeforeDecisionCompletes)
-  expect(screen.queryByRole('alert')).toBeNull()
+  expect(window.sessionStorage.getItem('exangent.explorationSchool.session-old')).toBeNull()
+  expect(window.sessionStorage.getItem('exangent.explorationJob.session-old')).toBeNull()
+  expect(window.sessionStorage.getItem('exangent.explorationWeights.session-old')).toBeNull()
+  expect(requests).toContainEqual({ url: '/api/sessions/session-old', method: 'DELETE' })
   expect(screen.getByText(/公開官方頁面快取會保留/)).toBeTruthy()
 })

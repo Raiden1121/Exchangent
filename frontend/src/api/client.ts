@@ -177,6 +177,8 @@ export interface EligibilityRequirement {
   evidence: RequirementEvidence
   mandatory: boolean
   source_id?: string | null
+  home_rule_classification?: 'eligibility' | 'administrative' | 'unresolved'
+  home_rule_classification_confirmed?: boolean
   all_of?: EligibilityRequirement[] | null
   any_of?: EligibilityRequirement[] | null
 }
@@ -198,6 +200,7 @@ export interface DocumentCandidate {
   home_reviewed: boolean
   host_verified: boolean
   official_url: string | null
+  material_url: string | null
   requirements: EligibilityRequirement[]
 }
 
@@ -295,7 +298,7 @@ export interface ResearchJob {
 }
 
 export interface EvidenceCitation {
-  kind: 'home_pdf' | 'host_web' | 'geo_reference'
+  kind: 'home_pdf' | 'host_web' | 'geo_reference' | 'school_information'
   title: string
   excerpt: string
   page?: number | null
@@ -349,6 +352,7 @@ export interface RecommendationNeededEvidence {
 }
 
 export interface PreferenceMatch {
+  preference_id?: string
   key: string
   value: string
   status: 'matched' | 'not_matched' | 'unknown' | 'not_scored'
@@ -380,6 +384,186 @@ export interface RecommendationResponse {
   summary_revision: number
   partial: boolean
   warnings: Array<{ code: string; message: string; candidate_ids: string[] }>
+}
+
+export interface ExplorationPreference {
+  id: string
+  key: string
+  value: string
+  default_weight: number
+}
+
+export interface ExplorationProgram {
+  candidate: Pick<DocumentCandidate, 'id' | 'name' | 'country' | 'program' | 'source_page' | 'source_filename'>
+  home_status: 'met' | 'unmet' | 'unknown'
+  score: number | null
+  coverage: number | null
+  preference_matches: PreferenceMatch[]
+  home_checks: RecommendationCheck[]
+  home_issues: string[]
+  supplemental_prompts: string[]
+  administrative_todos: Array<{ requirement: EligibilityRequirement; status: 'pending'; citation: EvidenceCitation }>
+}
+
+export interface ExplorationSchoolFact {
+  id: string
+  school_id: string
+  field: string
+  value: string
+  excerpt: string
+  source_id: string
+  source_type: 'school_material' | 'general_web'
+  source_title: string
+  source_url: string | null
+  source_page: number | null
+  content_hash: string
+  observed_at: string | null
+  document_year: string | null
+  valid_period: string | null
+  status: 'usable' | 'stale' | 'conflict'
+}
+
+export interface ExplorationHostStatus {
+  status: 'not_checked' | 'restriction_mismatch' | 'verified' | 'unknown' | 'error' | string
+  label: string
+  reasons: Array<{ reason?: string; field?: string | null; value?: unknown; source?: Record<string, unknown> } | string>
+  sources: Array<{ title?: string; url?: string; observed_at?: string | null }>
+}
+
+export interface RankedExplorationSchool {
+  school_id: string
+  school_key: string
+  school_name: string
+  country: string
+  rank: number | null
+  home_status: 'met' | 'unmet' | 'unknown'
+  score: number | null
+  coverage: number | null
+  best_program_id: string | null
+  preference_matches: PreferenceMatch[]
+  mismatch_reasons: string[]
+  unknown_reasons: string[]
+  supplemental_prompts: string[]
+  administrative_todos: Array<{ requirement: EligibilityRequirement; status: 'pending'; citation: EvidenceCitation }>
+  programs: ExplorationProgram[]
+  facts: ExplorationSchoolFact[]
+  source_gaps: string[]
+  source_warnings: string[]
+  host_status: ExplorationHostStatus
+}
+
+export interface ExplorationRankingResponse {
+  snapshot_id: string
+  revision: number
+  job_id: string
+  status: 'queued' | 'running' | 'complete' | 'partial' | 'failed' | 'stale'
+  provisional: boolean
+  selection_version: string
+  score_enabled: boolean
+  weights: Record<string, number>
+  preferences: ExplorationPreference[]
+  top10: RankedExplorationSchool[]
+  all: RankedExplorationSchool[]
+  unknown: RankedExplorationSchool[]
+  ineligible: RankedExplorationSchool[]
+}
+
+export interface ExplorationStartResponse {
+  job_id: string
+  status: 'queued' | 'running' | 'complete' | 'partial' | 'failed' | 'stale'
+  total_schools: number
+  processed_schools: number
+  batch_size: number
+  snapshot_id: string | null
+  reused: boolean
+}
+
+export interface ExplorationJobResponse {
+  job_id: string
+  status: 'queued' | 'running' | 'complete' | 'partial' | 'failed' | 'stale'
+  phase: string
+  processed_schools: number
+  total_schools: number
+  batch_size: number
+  batch_history: unknown[]
+  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; fact_count?: number }>
+  gaps: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ExplorationWeightRequest {
+  snapshot_id: string
+  expected_revision: number
+  weights: Record<string, number>
+}
+
+export interface SchoolDetailProgram {
+  candidate_id: string
+  program: string
+  quota: string
+  language: string
+  notes: string
+  home_status: 'met' | 'unmet' | 'unknown'
+  home_checks: RecommendationCheck[]
+  supplemental_prompts: Array<{ question?: string; reason?: string }>
+  administrative_todos: Array<{ requirement: EligibilityRequirement; status: 'pending'; citation: EvidenceCitation }>
+  source: { source_type: string; title: string; page: number | null; document_id: string | null; content_hash: string | null }
+}
+
+export interface SchoolDetailCostEstimate {
+  status: 'known' | 'unknown'
+  original_amount: number | string | null
+  currency: string | null
+  period: string | null
+  approximate_twd: number | string | null
+  is_approximate: boolean
+  as_of: string
+  rates_used: Array<{ source: 'ecb' | 'bank_of_taiwan'; currency: string; observed_at: string; source_url: string; rate: number | string }>
+  unknown_reason: string | null
+}
+
+export interface SchoolDetailCostFact extends ExplorationSchoolFact {
+  estimate: SchoolDetailCostEstimate | null
+  unknown_reason: string | null
+}
+
+export interface SchoolDetailResearchProgress {
+  job_id?: string | null
+  school_id?: string | null
+  status: 'not_started' | 'queued' | 'running' | 'complete' | 'partial' | 'stale' | 'failed' | string
+  phase?: string
+  processed_schools: number
+  total_schools: number
+  gaps: Array<string | Record<string, unknown>>
+  reused?: boolean
+}
+
+export interface SchoolDetailResponse {
+  school_id: string
+  school_name: string
+  country: string
+  region: string | null
+  programs: SchoolDetailProgram[]
+  facts: ExplorationSchoolFact[]
+  overview: ExplorationSchoolFact[]
+  courses: ExplorationSchoolFact[]
+  housing: ExplorationSchoolFact[]
+  living_cost: SchoolDetailCostFact[]
+  transport: ExplorationSchoolFact[]
+  student_life: ExplorationSchoolFact[]
+  other_facts: Record<string, ExplorationSchoolFact[]>
+  sources: Array<Record<string, unknown> & { title?: string; url?: string | null; page_number?: number | null; document_year?: string | null; observed_at?: string | null; source_type?: string }>
+  gaps: string[]
+  warnings: string[]
+  research_progress: SchoolDetailResearchProgress
+  host_status: ExplorationHostStatus
+}
+
+export interface SchoolDetailResearchStartResponse extends SchoolDetailResearchProgress {
+  job_id: string
+  school_id: string
+  status: 'queued' | 'running' | 'complete' | 'partial' | 'stale' | 'failed'
 }
 
 export interface QuestionRequest {
@@ -604,6 +788,56 @@ export function getRecommendations(sessionId: string) {
     `sessions/${encodeURIComponent(sessionId)}/recommendations`,
     'POST',
     {},
+  )
+}
+
+/** Start session-scoped discovery from the saved Step 2 school list. */
+export function startExploration(sessionId: string) {
+  return requestJson<ExplorationStartResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration`,
+    { method: 'POST' },
+  )
+}
+
+export function getExplorationJob(sessionId: string, jobId: string) {
+  return requestJson<ExplorationJobResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/${encodeURIComponent(jobId)}`,
+  )
+}
+
+export function getExplorationRanking(sessionId: string) {
+  return requestJson<ExplorationRankingResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/ranking`,
+  )
+}
+
+export function updateExplorationWeights(sessionId: string, request: ExplorationWeightRequest) {
+  return jsonRequest<ExplorationRankingResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/weights`,
+    'PUT',
+    request,
+  )
+}
+
+export function getSchoolDetail(sessionId: string, schoolId: string) {
+  return requestJson<SchoolDetailResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}`,
+  )
+}
+
+export function startSchoolDetailResearch(sessionId: string, schoolId: string) {
+  return jsonRequest<SchoolDetailResearchStartResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}/research`,
+    'POST',
+    {},
+  )
+}
+
+export function askSchoolQuestion(sessionId: string, schoolId: string, question: string) {
+  return jsonRequest<QuestionResponse>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/schools/${encodeURIComponent(schoolId)}/questions`,
+    'POST',
+    { question },
   )
 }
 

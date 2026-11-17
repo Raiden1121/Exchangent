@@ -20,7 +20,9 @@ from exangent.domain.models import (
     EligibilityResult,
     Evidence,
     EvidenceConflict,
+    HomeAdministrativeTodo,
     HomeDocumentEvidenceState,
+    HomeScreeningResult,
     HostPageEvidenceState,
     LanguageTest,
     MissingFieldPrompt,
@@ -925,7 +927,16 @@ def _citation_for_host_source(source: HostPageEvidenceState) -> Evidence:
 def _dedupe_citations(citations: list[Evidence]) -> list[Evidence]:
     unique: dict[tuple[object, ...], Evidence] = {}
     for citation in citations:
-        key = (citation.kind, citation.title, citation.page, citation.url, citation.observed_at)
+        key = (
+            citation.kind,
+            citation.title,
+            citation.page,
+            citation.url,
+            citation.observed_at,
+            citation.excerpt,
+            citation.source_version,
+            citation.source_sha256,
+        )
         unique.setdefault(key, citation)
     return list(unique.values())
 
@@ -1062,6 +1073,18 @@ def evaluate(
     )
 
 
+def evaluate_requirement(
+    confirmed_facts: ProfileFacts | dict,
+    requirement: Requirement | dict,
+    evidence_state: EligibilityEvidenceState | dict,
+) -> RequirementCheck:
+    """Evaluate one traced requirement without combining it with other sources."""
+    facts = ProfileFacts.model_validate(confirmed_facts)
+    rule = Requirement.model_validate(requirement)
+    evidence = EligibilityEvidenceState.model_validate(evidence_state)
+    return _requirement_checks(rule, facts, evidence, [], required=rule.mandatory)
+
+
 def _dedupe_missing_fields(prompts: list[MissingFieldPrompt]) -> list[MissingFieldPrompt]:
     unique: dict[tuple[str, str, str], MissingFieldPrompt] = {}
     for prompt in prompts:
@@ -1190,4 +1213,105 @@ def evaluate_candidate(candidate: Candidate, profile: Profile) -> EligibilityRes
         home_rules,
         host_rules,
         evidence_state,
+    )
+
+
+def evaluate_home(
+    confirmed_facts: ProfileFacts | dict,
+    candidate: Candidate | dict,
+    home_rules: list[Requirement | dict],
+    evidence_state: EligibilityEvidenceState | dict,
+) -> HomeScreeningResult:
+    """Screen a selected school against reviewed home rules without host evidence."""
+    facts = ProfileFacts.model_validate(confirmed_facts)
+    candidate_model = Candidate.model_validate(candidate)
+    rules = [Requirement.model_validate(rule) for rule in home_rules]
+    if any(rule.side != "home" for rule in rules):
+        raise ValueError("evaluate_home only accepts home-side rules")
+    evidence = EligibilityEvidenceState.model_validate(evidence_state)
+
+    checks: list[RequirementCheck] = []
+    prompts: list[MissingFieldPrompt] = []
+    todos: list[HomeAdministrativeTodo] = []
+    citations = [rule.evidence for rule in rules]
+    issues: list[str] = []
+    has_unknown_classification = False
+
+    if not rules:
+        issues.append("home_rules_missing")
+
+    for rule in rules:
+        classification = rule.home_rule_classification
+        if classification == "administrative":
+            if rule.home_rule_classification_confirmed:
+                todos.append(
+                    HomeAdministrativeTodo(requirement=rule, citation=rule.evidence)
+                )
+            else:
+                has_unknown_classification = True
+                issues.append("home_rule_classification_unconfirmed")
+                checks.append(
+                    RequirementCheck(
+                        requirement=rule,
+                        status="unknown",
+                        reason="本校規則分類尚未核對。",
+                    )
+                )
+            continue
+
+        if classification != "eligibility" or not rule.home_rule_classification_confirmed:
+            has_unknown_classification = True
+            issues.append(
+                "home_rule_classification_unresolved"
+                if classification == "unresolved"
+                else "home_rule_classification_unconfirmed"
+            )
+            checks.append(
+                RequirementCheck(
+                    requirement=rule,
+                    status="unknown",
+                    reason="請回 Step 2 核對這條是否為本校資格條件或行政待辦。",
+                )
+            )
+            continue
+
+        rule_issues: list[str] = []
+        check = _requirement_checks(rule, facts, evidence, rule_issues, required=rule.mandatory)
+        checks.append(check)
+        issues.extend(rule_issues)
+        prompts.extend(
+            [
+                prompt.model_copy(update={"candidate_id": "home_rules"})
+                for prompt in _missing_prompts(rule, check, candidate_model.id, facts, evidence)
+            ]
+        )
+
+    prompts = _dedupe_missing_fields(prompts)
+    checks_by_mandatory = [
+        check
+        for rule, check in zip(
+            [rule for rule in rules if rule.home_rule_classification != "administrative" or not rule.home_rule_classification_confirmed],
+            checks,
+        )
+        if check.requirement.mandatory
+    ]
+    if any(check.status == "unmet" for check in checks_by_mandatory):
+        status = "unmet"
+    elif (
+        has_unknown_classification
+        or "home_rules_missing" in issues
+        or any(check.status == "unknown" for check in checks_by_mandatory)
+        or any(issue not in {""} for issue in issues)
+    ):
+        status = "unknown"
+    else:
+        status = "met"
+
+    return HomeScreeningResult(
+        status=status,
+        checks=checks,
+        supplemental_prompts=prompts,
+        administrative_todos=todos,
+        citations=_dedupe_citations(citations),
+        issues=list(dict.fromkeys(issues)),
     )

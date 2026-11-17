@@ -24,7 +24,7 @@ const stepLabels: Record<string, string> = {
   cache_hit: '使用快取',
   refetch: '重新讀取過期來源',
   search: '搜尋官方來源',
-  official_url_read: '讀取核對清單中的官方網址',
+  official_url_read: '讀取清單中的候選連結',
 }
 
 function fetchedDate(value: string): string {

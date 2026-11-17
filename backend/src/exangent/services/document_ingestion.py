@@ -24,6 +24,7 @@ from exangent.domain.models import (
     RequirementDraft,
     RequirementDraftBatch,
 )
+from exangent.domain.source_trust import classify_candidate_link
 
 MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024
 MAX_SESSION_PAGES = 50
@@ -540,7 +541,10 @@ def normalize_candidates(
             school_source_cell = (
                 sources.get((row_index, roles[name_role][0])) if name_role else None
             )
-            official_url, ambiguous_link = _school_hyperlink(analyzed, school_source_cell)
+            candidate_url, ambiguous_link = _school_hyperlink(analyzed, school_source_cell)
+            link_kind = classify_candidate_link(candidate_url) if candidate_url else "unsupported"
+            official_url = candidate_url if link_kind == "potential_host_page" else None
+            material_url = candidate_url if link_kind == "material_portal" else None
             if ambiguous_link:
                 issues.append("Multiple PDF hyperlinks overlap the school name; confirm manually.")
             program_digest = hashlib.sha256(program.encode("utf-8")).hexdigest()[:10]
@@ -565,6 +569,7 @@ def normalize_candidates(
                     review_issues=issues,
                     source_filename=filename,
                     official_url=official_url,
+                    material_url=material_url,
                 )
             )
     return candidates

@@ -1,6 +1,7 @@
 import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
 
@@ -338,6 +339,50 @@ def _start(client: TestClient, session_id: str) -> dict:
     response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
     assert response.status_code == 200
     return response.json()
+
+
+def test_home_screening_missing_fact_is_queued_into_the_existing_step_three_follow_up(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    _start(client, session_id)
+    state = AdvisorState(
+        phase="ready",
+        summary_revision=1,
+        confirmed_revision=1,
+        confirmed_facts=ProfileFacts(),
+        confirmed_preferences=ConfirmedPreference(factors=[]),
+        confirmed_at=datetime.now(UTC),
+    )
+    store.save_advisor_state(session_id, state.model_dump(mode="json"))
+    requirement = Requirement(
+        side="home",
+        field="grade",
+        operator="gte",
+        value={"minimum": 3.0, "scale": "4.0"},
+        evidence=Evidence(
+            kind="home_pdf", title="home rules.pdf", page=2, excerpt="GPA 至少 3.0"
+        ),
+        home_rule_classification="eligibility",
+        home_rule_classification_confirmed=True,
+    )
+    prompt = MissingFieldPrompt(
+        field="grade",
+        candidate_id="home_rules",
+        question="你目前可提供的 GPA 或平均成績是多少？",
+        reason="required_by_confirmed_eligibility_rule",
+        requirement=requirement,
+        citations=[requirement.evidence],
+    )
+
+    queued = app.state.advisor_service.queue_home_screening_prompts(session_id, [prompt])
+    repeated = app.state.advisor_service.queue_home_screening_prompts(session_id, [prompt])
+    persisted = store.get_advisor_state(session_id)
+
+    assert queued["phase"] == "follow_up"
+    assert queued["question_field"] == "grade"
+    assert queued["question"] == prompt.question
+    assert repeated["pending_prompts"] == queued["pending_prompts"]
+    assert len(persisted["pending_prompts"]) == 1
+    assert persisted["pending_prompts"][0]["candidate_id"] == "home_rules"
 
 
 def test_legacy_introduction_asks_for_departure_calendar_year(advisor_client):

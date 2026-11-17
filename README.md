@@ -1,10 +1,14 @@
 # Exchangent：交換學校推薦與證據問答
 
-Exchangent 協助交換申請者整理申請資料、核對母校 PDF 中的合作校列、查找主辦校官網條件，再以有來源的資格檢查、偏好排序和問答整理結果。它不是錄取判定，也不提供即時名額保證。
+Exchangent 協助交換申請者整理個人資料、核對母校 PDF 的合作校列，先依母校規則與已確認偏好瀏覽初步排名，再查看單校資料及主辦校條件來源。它不是錄取判定，也不提供即時名額保證。
 
 ## 目前狀態
 
-目前本機介面已串接 PDF 上傳與合作校選擇、Step 3 申請事實表格和排名偏好對話、使用者確認摘要、官網研究與來源審核、必要條件追問、資格結果與偏好排序、引用問答、刪除／到期清理工作階段。GPA、語言檢定與出發西元年份由表格明確儲存；偏好對話不會寫入申請事實。研究只接受已確認摘要與已核對的 PDF 學校列；官網資料必須由使用者在本次工作階段審核。資格依固定規則判定，偏好只排序符合資格的學校。生活方式與交通需求只有在該校本次核准、版本有效的官方頁面或已審查 PDF 列有明確敘述時才計分。
+目前本機介面已串接 PDF 上傳、逐校勾選與 Step 3 申請事實確認。Step 4 會自動處理 Step 2 已選學校，先按已核對的本校規則篩選，再顯示「初步符合本校條件的適配排名」、前 10 名介紹卡片及完整排名；偏好權重可用 0–5 滑桿調整。Step 4 是本校條件的初排，不代表交換校已核准；交換校官方限制若之後確認不符，原排名保留並顯示警示。選校後 Step 5 顯示方案、課程、住宿、生活費、交通及附來源的學校資料，問答只檢索該校資料。既有官方研究與推薦 API 仍保留供舊流程相容。
+
+學校介紹索引與事實快取使用本機 SQLite。管理者可匯入從 Drive 下載並解壓的國家／學校資料夾；索引不會擴大候選範圍，無法確認對應的檔案不會自動配校。缺少匯入資料時，探索流程可補查公開網頁；每項事實仍須保留來源、摘錄與日期。未找到或互相衝突的資料顯示缺口／提醒，不編造介紹。跨幣別生活費只提供有日期匯率估算的「約」新臺幣參考值。
+
+Step 3 的 GPA、語言檢定與出發西元年份由表格明確儲存；偏好對話不會寫入申請事實。本校資格判斷保留可追溯規則與逐項證據，必要資料不足時提供補充路徑；導師同意、繳件等行政事項列為待辦。真實 Azure 搜尋及學校資料品質尚須依[本次驗收紀錄](docs/acceptance/2026-11-17-step4-step5-fixtures.md)另行驗收。
 
 2026-11-16 對舊版自由自介流程曾用不含個資的合成文字呼叫真實 Azure Language 與 Foundry Agent；Agent 當次只擷取部分欄位，未達多欄擷取的完整驗收。新版表格與偏好對話已通過本機後端測試、前端測試和建置，尚未完成真實 Azure Agent 與瀏覽器端到端驗收。較早的 [2026-11-15 預檢記錄](docs/acceptance/2026-11-15-live-azure.md) 僅描述當時未設定 Azure 的狀態，後續完整驗收仍依 [Plan 05 Task 5](docs/superpowers/plans/2026-11-03-05-ui-demo.md) 執行。
 
@@ -76,7 +80,7 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 
 ## 資料流、費用與保留期限
 
-- Step 3 表格先填主修、學位與預計出發西元年份；GPA、語言檢定、語言級別及國籍可留空，按「儲存申請資料」才更新草稿。下方 Agent 對話只整理排名偏好，可按類別修改或移除；使用者可隨時確認目前資料並前往 Step 4。就讀學校、出發時年級與完整交換學期不作為一般必填項，已審查的官方資格規則若需要，Step 4 才指定補問。`departure_year` 與年級 `year`、完整學期 `term` 分開保存，舊 session 的年級不會轉成西元年份。舊 session 未完成題目與待重試回答會依模式安全處理。
+- Step 3 表格先填主修、學位與預計出發西元年份；GPA、語言檢定、語言級別及國籍可留空，按「儲存申請資料」才更新草稿。下方 Agent 對話只整理排名偏好，可按類別修改或移除；使用者可隨時確認目前資料並前往 Step 4。就讀學校、出發時年級與完整交換學期不作為一般必填項；已核對的本校資格規則若需要更多個人事實，Step 4 會提供回 Step 3 補充的路徑。`departure_year` 與年級 `year`、完整學期 `term` 分開保存，舊 session 的年級不會轉成西元年份。舊 session 未完成題目與待重試回答會依模式安全處理。
 - 表格資料由後端直接保存，不經 Azure Language 或 Foundry Agent。對話回答原文仍會送至 Azure Language 執行 PII 遮蔽與 NER；處理後文字送至 Foundry Agent 整理偏好。姓名、電話、證件號碼與聯絡方式等直接識別資訊會遮蔽，但 PII 偵測可能漏掉個資；若在對話中輸入 GPA 或考試分數，文字仍可能傳送給 Agent，卻不會寫入表格事實。展示時使用假姓名、假電話和假成績。
 - 啟用 PDF 分析時，PDF 內容會送至 Document Intelligence。PDF 片段與公開頁面片段的 embedding 會送至 Azure OpenAI；向量和工作階段資料保存在本機 SQLite。
 - Foundry Web Search 的查詢由核對過的學校名稱和固定的一般主題組成，不送入回答原句、成績、數字預算或 PDF 文字。Web Search 使用 Grounding with Bing，會依 Microsoft 文件所述產生額外費用，且傳送資料適用其獨立條款與隱私聲明；資料會流至 Azure 合規及地理邊界之外。啟用前先閱讀 [Web Search 費用與資料邊界](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-search) 和 [Web grounding 概覽](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/web-overview)，確認可用額度及資料政策。
@@ -94,7 +98,7 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 | `Install the backend azure extra ...` | 在 `backend/` 重新執行 `.venv/bin/python -m pip install -e '.[azure,dev]'`。 |
 | PDF 顯示解析失敗或人工核對狀態 | 檢查 PDF 格式及 Azure Document Intelligence 設定；原檔仍留在本機工作階段，可人工檢視或稍後重試。 |
 | 「本次工作階段已不存在或已逾期」 | 到期資料已清除；重新載入頁面建立新的分頁工作階段。 |
-| 問答顯示「證據不足」或推薦標為 unknown | 目前核准來源未支持該條件；檢查缺少欄位、來源日期，或先核對更多正式資料，不要把 unknown 當作符合。 |
+| Step 4 顯示資料不足，或 Step 5 問答顯示「證據不足」 | 目前沒有足夠的已核對本校資格事實或該校介紹來源；依卡片提示補充個人資料，或檢查學校資料來源與缺口。資料未知不等於明確不符。 |
 
 多數文件、研究和問答業務錯誤會使用 HTTP 狀態與 `detail.code`／`detail.message`；部分 session 404 使用純文字 `detail`。前端不呈現伺服器原始錯誤本文。請回報狀態碼與不含個資、PDF 文字或金鑰的錯誤摘要。
 
@@ -109,5 +113,7 @@ Foundry Agent 和 Foundry Web Search 使用 Azure Identity 的 `DefaultAzureCred
 - [出發西元年份訪談設計](docs/superpowers/specs/2026-11-16-departure-calendar-year-interview-design.md)
 - [Step 3 表格與排名偏好對話設計](docs/superpowers/specs/2026-11-16-structured-facts-preference-conversation-design.md)
 - [實作計畫索引](docs/superpowers/README.md)
+- [Step 4／5 設計規格與實作計畫](docs/superpowers/specs/2026-11-17-step4-ranking-step5-school-details-design.md)
+- [Step 4／5 固定資料驗收紀錄](docs/acceptance/2026-11-17-step4-step5-fixtures.md)
 
-資格只根據經核對的母校規則、主辦校官方來源與已確認的個人事實；偏好只影響符合資格學校的排序。「附近國家」是標示清楚的粗略地理鄰接訊號，不代表交通、簽證或旅費可行。
+Step 4 初排只根據經核對的母校規則與已確認個人事實；偏好只影響初步符合學校的順序。Step 5 的主辦校限制是後續獨立核查，不能倒改 Step 4 名次。舊正式資格推薦流程仍要求主辦校證據。「附近國家」是標示清楚的粗略地理鄰接訊號，不代表交通、簽證或旅費可行。

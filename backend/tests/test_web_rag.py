@@ -465,7 +465,7 @@ def test_second_session_must_confirm_a_shared_cache_proposal_before_use(research
         {
             "candidate_id": "candidate-second",
             "canonical_url": url,
-            "title": "Official school page",
+            "title": "Exchange",
         }
     ]
     assert second_result["outcomes"][0]["research_steps"] == ["search", "cache_hit"]
@@ -861,8 +861,14 @@ def test_research_discovered_restriction_creates_one_follow_up_question(research
     client, store = research_client
     session_id = _new_session(client)
     _confirm_summary(store, session_id)
-    url = "https://follow-up.example.edu/exchange"
-    _add_reviewed_candidates(store, session_id, ["candidate-follow-up"], official_url=url)
+    url = "https://follow-up-university.example.edu/exchange"
+    _add_reviewed_candidates(
+        store,
+        session_id,
+        ["candidate-follow-up"],
+        names=["Follow Up University"],
+        official_url=url,
+    )
     _install_research_service(
         research_client,
         FakeWebSearcher(),
@@ -1927,3 +1933,63 @@ def test_answer_propagates_sanitized_azure_failure(research_client):
 
     assert error.value.code == "azure_unavailable"
     assert "secret service response" not in str(error.value)
+
+
+def test_research_skips_drive_material_url_and_searches_for_host_page(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    _confirm_summary(store, session_id)
+    drive_url = "https://drive.google.com/drive/folders/school-materials"
+    host_url = "https://partner-university.example.edu/exchange"
+    _add_reviewed_candidates(
+        store,
+        session_id,
+        ["candidate-drive-material"],
+        names=["Partner University"],
+        official_url=drive_url,
+    )
+    reader = FakePageReader({host_url: _public_page(host_url, "Exchange course information.")})
+    _install_research_service(
+        research_client,
+        FakeWebSearcher([{"title": "Exchange programme", "url": host_url}]),
+        reader,
+    )
+
+    started = _start_research(client, session_id, ["candidate-drive-material"])
+    job = _get_job(client, session_id, started["job_id"])
+
+    assert job["outcomes"][0]["sources"][0]["canonical_url"] == host_url
+    assert drive_url not in reader.urls
+    assert reader.urls == [host_url]
+
+
+def test_retrieval_omits_legacy_approved_drive_material(research_client):
+    client, store = research_client
+    session_id = _new_session(client)
+    candidate = _add_indexable_candidate(store, session_id, "candidate-legacy-drive", "")
+    drive_url = "https://drive.google.com/file/d/old-school-facts/view"
+    page = _seed_shared_page(
+        store,
+        school_id="exampleland:example-university",
+        url=drive_url,
+        text="This Drive folder describes the school.",
+    )
+    store.link_candidate_source(
+        {
+            "session_id": session_id,
+            "candidate_id": candidate["id"],
+            "page_id": page["id"],
+            "approval_status": "pending",
+        }
+    )
+    with store._db() as db:
+        db.execute(
+            "UPDATE session_candidate_sources SET approval_status='approved', "
+            "provenance='session_user_confirmation', authorized_at=? "
+            "WHERE session_id=? AND candidate_id=? AND page_id=?",
+            (datetime.now(UTC).isoformat(), session_id, candidate["id"], page["id"]),
+        )
+    embeddings = FakeEmbeddingProvider()
+    service, _ = _retrieval(research_client, embeddings)
+
+    assert service.retrieve(session_id, "school information") == []

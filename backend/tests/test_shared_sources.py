@@ -471,3 +471,46 @@ def test_page_url_is_canonicalized_and_content_hash_is_verified(store):
         store.save_shared_official_page(
             {**_page(), "content_hash": "0" * 64}
         )
+
+
+def test_legacy_approved_drive_page_is_quarantined_from_host_context_and_preferences(store):
+    session_id = store.create_session()
+    drive_url = "https://drive.google.com/file/d/legacy-school-materials/view"
+    _candidate(
+        store,
+        session_id,
+        candidate_id="legacy-drive-school",
+        official_url=drive_url,
+    )
+    page = store.save_shared_official_page(
+        _page(canonical_url=drive_url, public_text="School partner document folder.")
+    )
+    store.link_candidate_source(
+        {
+            "session_id": session_id,
+            "candidate_id": "legacy-drive-school",
+            "page_id": page["id"],
+            "approval_status": "pending",
+        }
+    )
+    with pytest.raises(ValueError, match="material portal"):
+        store.confirm_candidate_source(session_id, "legacy-drive-school", page["id"])
+    with store._db() as db:
+        db.execute(
+            "UPDATE session_candidate_sources SET approval_status='approved', "
+            "provenance='session_user_confirmation', authorized_at=? "
+            "WHERE session_id=? AND candidate_id=? AND page_id=?",
+            (datetime.now(UTC).isoformat(), session_id, "legacy-drive-school", page["id"]),
+        )
+
+    context = store.get_candidate_eligibility_context(session_id, "legacy-drive-school")
+
+    read_candidate = store.get_reviewed_candidates(session_id)[0]
+    assert read_candidate["official_url"] is None
+    assert read_candidate["material_url"] == drive_url
+    assert context["candidate"]["official_url"] is None
+    assert context["candidate"]["material_url"] == drive_url
+    assert context["evidence_state"]["host_sources"] == []
+    assert store.get_usable_page(session_id, "legacy-drive-school", "general") is None
+    assert store.get_usable_preference_pages(session_id, "legacy-drive-school") == []
+    assert store.get_shared_official_page(page["id"]) is None

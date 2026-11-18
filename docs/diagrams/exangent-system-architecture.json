@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Exangent 系統架構",
+    "output": "exangent-system-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/Raiden1121/Exchangent.git",
+      "link_mode": "local-only",
+      "revision": "96879d1d3d28ca2d0890af0e576692af182c8f77"
+    },
+    "viewBox": [1380, 850],
+    "views": [
+      {
+        "id": "user-request",
+        "label": "使用者操作與 API",
+        "focus": ["applicant", "web", "api", "sqlite", "uploads"],
+        "note": "瀏覽器透過 FastAPI 操作本機工作階段，資料庫與上傳檔案分開保存。"
+      },
+      {
+        "id": "document-processing",
+        "label": "文件與申請資料處理",
+        "focus": ["pdf", "web", "api", "docintel", "language", "advisor_agent", "sqlite"],
+        "note": "文件由 Document Intelligence 擷取；偏好對話先做個資遮蔽，再交由 Agent 整理。"
+      },
+      {
+        "id": "school-research",
+        "label": "Step 4／5 學校研究",
+        "focus": ["api", "web_search", "schoolsites", "openai", "sqlite"],
+        "note": "後端搜尋校方公開資料、保存來源，並以 LLM 整理中文摘要與有來源回答。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "grid",
+    "origin": [60, 80],
+    "cols": 4,
+    "gapX": 50,
+    "gapY": 42,
+    "cellW": 260,
+    "cellH": 132
+  },
+  "components": [
+    {
+      "id": "applicant",
+      "type": "external",
+      "label": "申請者",
+      "sublabel": "上傳名單、填寫條件與偏好",
+      "row": 1,
+      "col": 0,
+      "size": [238, 104]
+    },
+    {
+      "id": "pdf",
+      "type": "external",
+      "label": "交換校名單 PDF",
+      "sublabel": "學校候選與本校初步申請條件",
+      "row": 0,
+      "col": 0,
+      "size": [238, 104]
+    },
+    {
+      "id": "web",
+      "type": "frontend",
+      "label": "React / Vite 前端",
+      "sublabel": "Step 1–5 表單、進度、比較與中文研究卡片",
+      "row": 1,
+      "col": 1,
+      "size": [238, 104],
+      "sources": [
+        { "path": "frontend/src/App.tsx", "label": "步驟流程" },
+        { "path": "frontend/src/components/ExplorationRanking.tsx", "label": "Step 4" },
+        { "path": "frontend/src/components/SchoolDetail.tsx", "label": "Step 5" }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "FastAPI 與研究服務",
+      "sublabel": "文件、顧問、探索、單校研究與問答 API",
+      "row": 1,
+      "col": 2,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/api/main.py", "label": "API 入口" },
+        { "path": "backend/src/exangent/api/routes/exploration.py", "label": "研究 API" },
+        { "path": "backend/src/exangent/services/exploration.py", "label": "Step 4" }
+      ]
+    },
+    {
+      "id": "sqlite",
+      "type": "database",
+      "label": "本機 SQLite",
+      "sublabel": "工作階段、候選校、來源、研究進度與摘要",
+      "row": 1,
+      "col": 3,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/store.py", "label": "Session 資料" },
+        { "path": "backend/src/exangent/adapters/school_store.py", "label": "學校研究資料" }
+      ]
+    },
+    {
+      "id": "uploads",
+      "type": "database",
+      "label": "本機上傳檔案",
+      "sublabel": "PDF 原檔與頁面資料；可依工作階段清除",
+      "row": 2,
+      "col": 0,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/api/routes/documents.py", "label": "文件 API" },
+        { "path": "backend/src/exangent/adapters/store.py", "label": "檔案保存" }
+      ]
+    },
+    {
+      "id": "docintel",
+      "type": "cloud",
+      "label": "Azure Document Intelligence",
+      "sublabel": "PDF 版面、表格與文字擷取",
+      "row": 0,
+      "col": 1,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/azure/document_intelligence.py", "label": "PDF adapter" }
+      ]
+    },
+    {
+      "id": "language",
+      "type": "cloud",
+      "label": "Azure Language",
+      "sublabel": "顧問對話的 PII 遮蔽與實體擷取",
+      "row": 0,
+      "col": 2,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/azure/language.py", "label": "個資處理" }
+      ]
+    },
+    {
+      "id": "openai",
+      "type": "cloud",
+      "label": "Azure OpenAI",
+      "sublabel": "偏好估計、向量、中文摘要與證據問答",
+      "row": 0,
+      "col": 3,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/azure/openai_client.py", "label": "LLM／向量" },
+        { "path": "backend/src/exangent/adapters/azure/school_summarizer.py", "label": "中文摘要" },
+        { "path": "backend/src/exangent/adapters/azure/preference_estimate.py", "label": "偏好估計" }
+      ]
+    },
+    {
+      "id": "advisor_agent",
+      "type": "cloud",
+      "label": "Foundry Agent",
+      "sublabel": "整理使用者已遮蔽的偏好對話",
+      "row": 2,
+      "col": 1,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/azure/foundry_agent.py", "label": "Agent adapter" },
+        { "path": "backend/src/exangent/services/advisor.py", "label": "顧問服務" }
+      ]
+    },
+    {
+      "id": "web_search",
+      "type": "cloud",
+      "label": "Foundry Web Search",
+      "sublabel": "Step 4／5 搜尋公開校方與城市資料",
+      "row": 2,
+      "col": 2,
+      "size": [238, 104],
+      "sources": [
+        { "path": "backend/src/exangent/adapters/azure/foundry_web.py", "label": "Web Search adapter" },
+        { "path": "backend/src/exangent/services/web_research.py", "label": "Step 4 搜尋" },
+        { "path": "backend/src/exangent/services/deep_school_research.py", "label": "Step 5 搜尋" }
+      ]
+    },
+    {
+      "id": "schoolsites",
+      "type": "external",
+      "label": "校方與公開網頁",
+      "sublabel": "學校介紹、交換方案、課程、住宿、生活與交通",
+      "row": 2,
+      "col": 3,
+      "size": [238, 104]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "本機應用與使用者資料",
+      "wraps": ["web", "api", "sqlite", "uploads"]
+    },
+    {
+      "kind": "region",
+      "label": "Azure／Foundry 外部服務",
+      "wraps": ["docintel", "language", "openai", "advisor_agent", "web_search"]
+    }
+  ],
+  "connections": [
+    { "id": "applicant-web", "from": "applicant", "to": "web", "variant": "emphasis" },
+    { "id": "pdf-web", "from": "pdf", "to": "web" },
+    { "id": "web-api", "from": "web", "to": "api", "label": "HTTP API", "variant": "emphasis" },
+    { "id": "api-web", "from": "api", "to": "web", "variant": "dashed", "fromSide": "top", "toSide": "top" },
+    { "id": "api-sqlite", "from": "api", "to": "sqlite", "variant": "emphasis" },
+    { "id": "api-uploads", "from": "api", "to": "uploads", "label": "保存 PDF 原檔", "fromSide": "bottom", "toSide": "right" },
+    { "id": "api-docintel", "from": "api", "to": "docintel", "fromSide": "top", "toSide": "right" },
+    { "id": "docintel-api", "from": "docintel", "to": "api", "variant": "dashed", "fromSide": "bottom", "toSide": "top" },
+    { "id": "api-language", "from": "api", "to": "language", "fromSide": "top", "toSide": "bottom" },
+    { "id": "api-advisor", "from": "api", "to": "advisor_agent", "fromSide": "bottom", "toSide": "top" },
+    { "id": "advisor-api", "from": "advisor_agent", "to": "api", "variant": "dashed", "fromSide": "right", "toSide": "bottom" },
+    { "id": "api-websearch", "from": "api", "to": "web_search", "fromSide": "bottom", "toSide": "top", "variant": "emphasis" },
+    { "id": "websearch-sites", "from": "web_search", "to": "schoolsites", "variant": "emphasis" },
+    { "id": "sites-websearch", "from": "schoolsites", "to": "web_search", "variant": "dashed", "fromSide": "bottom", "toSide": "bottom" },
+    { "id": "api-openai", "from": "api", "to": "openai", "fromSide": "top", "toSide": "bottom" },
+    { "id": "openai-api", "from": "openai", "to": "api", "variant": "dashed", "fromSide": "bottom", "toSide": "top" },
+    { "id": "search-store", "from": "web_search", "to": "sqlite", "fromSide": "right", "toSide": "bottom", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "前端與流程",
+      "items": [
+        "Step 4 顯示整批學校的探索進度，全部完成後呈現排序與缺口",
+        "Step 5 逐校顯示實際研究步驟，每校完成後解鎖該校資料",
+        "調整偏好權重會重新計算排序，不代表重新搜尋"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "保存與證據",
+      "items": [
+        "候選學校由使用者上傳並確認的名單建立",
+        "SQLite 保存工作階段、研究資料、來源與向量；PDF 原檔另外存在本機",
+        "工作階段 24 小時到期；共用公開校方資料可跨工作階段重用"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "雲端資料邊界",
+      "items": [
+        "文件分析、偏好對話及網路搜尋會依各自流程送往設定的 Azure／Foundry 服務",
+        "搜尋證據供 LLM 整理繁體中文摘要與有來源回答",
+        "資料不足時保留缺口；資格初判與估計不代表校方核准或保證"
+      ]
+    }
+  ]
+}

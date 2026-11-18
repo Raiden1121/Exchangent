@@ -1,0 +1,183 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Exangent 使用者流程",
+    "output": "exangent-user-flow.html",
+    "quality_profile": "showcase",
+    "viewBox": [1240, 850],
+    "views": [
+      {
+        "id": "prepare-application",
+        "label": "建立申請資料",
+        "focus": ["upload", "parse_review", "select_schools", "advisor"],
+        "note": "上傳並確認交換校名單，再選校和填寫申請條件與偏好。"
+      },
+      {
+        "id": "step-four",
+        "label": "Step 4 校際探索與排序",
+        "focus": ["advisor", "step4_research", "show_ranking"],
+        "note": "研究題目依已確認偏好規劃；逐校保存進度，整批完成後才顯示比較。"
+      },
+      {
+        "id": "step-five",
+        "label": "Step 5 深入探索",
+        "focus": ["show_ranking", "choose_five", "step5_research", "reveal_detail"],
+        "note": "最多選五校深入研究；每校完成後立即顯示中文摘要、來源和追問入口。"
+      }
+    ]
+  },
+  "lanes": [
+    { "id": "user", "label": "使用者" },
+    { "id": "frontend", "label": "Web 介面" },
+    { "id": "backend", "label": "後端 Agent" },
+    { "id": "school_detail", "label": "Step 5 校別研究畫面" }
+  ],
+  "phases": [
+    { "id": "prepare", "label": "上傳與申請資料", "fromCol": 0, "toCol": 3 },
+    { "id": "comparison", "label": "Step 4：完成整批研究後顯示", "fromCol": 4, "toCol": 4, "variant": "emphasis" },
+    { "id": "deep-research", "label": "Step 5：逐校深入探索", "fromCol": 5, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": [
+    "upload",
+    "parse_review",
+    "select_schools",
+    "advisor",
+    "step4_research",
+    "show_ranking",
+    "choose_five",
+    "step5_research",
+    "reveal_detail"
+  ],
+  "semanticChecks": {
+    "allowedRoots": ["upload"],
+    "allowedTerminals": ["reveal_detail"],
+    "requiredPaths": [
+      { "from": "upload", "to": "show_ranking" },
+      { "from": "show_ranking", "to": "choose_five" },
+      { "from": "choose_five", "to": "reveal_detail" }
+    ]
+  },
+  "nodes": [
+    {
+      "id": "upload",
+      "lane": "user",
+      "col": 0,
+      "type": "external",
+      "width": 190,
+      "label": "上傳交換校名單",
+      "sublabel": "PDF 與相關申請文件"
+    },
+    {
+      "id": "parse_review",
+      "lane": "frontend",
+      "col": 1,
+      "type": "frontend",
+      "width": 190,
+      "label": "分析文件並確認候選",
+      "sublabel": "檢視校名、名額與 PDF 初步條件"
+    },
+    {
+      "id": "select_schools",
+      "lane": "user",
+      "col": 2,
+      "type": "external",
+      "width": 190,
+      "label": "選擇感興趣的學校",
+      "sublabel": "Step 2；候選來自已確認名單"
+    },
+    {
+      "id": "advisor",
+      "lane": "user",
+      "col": 3,
+      "type": "external",
+      "width": 190,
+      "label": "填寫條件與偏好",
+      "sublabel": "Step 3：科系、語言、生活與其他需求"
+    },
+    {
+      "id": "step4_research",
+      "lane": "backend",
+      "col": 4,
+      "type": "backend",
+      "width": 190,
+      "label": "Agent 搜尋所有已選學校",
+      "sublabel": "依偏好搜尋；逐校記錄進度"
+    },
+    {
+      "id": "show_ranking",
+      "lane": "frontend",
+      "col": 4,
+      "type": "frontend",
+      "width": 190,
+      "label": "顯示比較、適配與排序",
+      "sublabel": "全部完成後顯示；缺口照實標示"
+    },
+    {
+      "id": "choose_five",
+      "lane": "user",
+      "col": 5,
+      "type": "external",
+      "width": 190,
+      "label": "選最多五所進入 Step 5",
+      "sublabel": "權重調整只重算排序，不會重新搜尋"
+    },
+    {
+      "id": "step5_research",
+      "lane": "backend",
+      "col": 5,
+      "type": "backend",
+      "width": 190,
+      "label": "Agent 逐校深入研究",
+      "sublabel": "搜尋、核對並整理中文摘要"
+    },
+    {
+      "id": "reveal_detail",
+      "lane": "school_detail",
+      "col": 5,
+      "type": "frontend",
+      "width": 190,
+      "label": "逐校解鎖研究內容",
+      "sublabel": "完成即顯示中文摘要與來源"
+    }
+  ],
+  "edges": [
+    { "from": "upload", "to": "parse_review", "label": "上傳 PDF", "role": "main", "variant": "emphasis" },
+    { "from": "parse_review", "to": "select_schools", "label": "確認候選清單", "role": "main" },
+    { "from": "select_schools", "to": "advisor", "label": "前往 Step 3", "role": "main" },
+    { "from": "advisor", "to": "step4_research", "label": "已確認事實與偏好", "role": "main", "variant": "emphasis" },
+    { "from": "step4_research", "to": "show_ranking", "label": "整批完成後顯示", "role": "main", "variant": "emphasis" },
+    { "from": "show_ranking", "to": "choose_five", "label": "閱讀比較後選校", "role": "main" },
+    { "from": "choose_five", "to": "step5_research", "label": "開始深入探索", "role": "main", "variant": "emphasis" },
+    { "from": "step5_research", "to": "reveal_detail", "label": "該校完成即解鎖摘要、來源與對話", "role": "main", "variant": "emphasis" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Step 4 整批探索",
+      "items": [
+        "候選校來自 Step 2 已確認的學校清單",
+        "研究題目依 Step 3 已確認偏好規劃，並重用已保存來源",
+        "全部完成後才顯示比較；調整權重只重新排序"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Step 5 逐校深入研究",
+      "items": [
+        "Agent 展示搜尋、來源核對與中文整理進度",
+        "每校完成後解鎖中文摘要、主題資料與原文來源",
+        "可以依該校研究資料繼續用中文追問 Agent"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "如何閱讀結果",
+      "items": [
+        "本校 PDF 是初步比對；校方限制仍需核對",
+        "資料缺口照實標示；推估與查證事實分開呈現",
+        "可回前一步修改資料，再重新檢視排序或研究結果"
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ExplorationRanking } from '../src/components/ExplorationRanking'
 
@@ -241,9 +241,128 @@ it('shows the active school, stage, checked sources and expandable activity', as
   expect(panel.textContent).toContain('目前保存的公開來源 2 個 · 本輪新取得 0 個')
   expect(within(panel).getByText(/搜尋學校頁面 · 處理中/)).toBeTruthy()
   expect(within(panel).getByText('University 1 的即時階段')).toBeTruthy()
-  const card = screen.getByRole('article', { name: /University 1，/ })
-  await userEvent.click(within(card).getByText('查看資料與探索紀錄'))
-  expect(card.textContent).toContain('正在搜尋學校公開頁面。')
+  expect(screen.getByText('全部學校研究結束後，會一起顯示排名與學校介紹。')).toBeTruthy()
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.queryByRole('group', { name: '調整已確認偏好的重要程度' })).toBeNull()
+  expect(screen.queryByLabelText('已選學校')).toBeNull()
+})
+
+it('keeps a queued job hidden even when an earlier ranking snapshot is available', async () => {
+  mockApi(ranking({ all: [school(1)], top10: [school(1)] }),
+    job({ status: 'queued', processed_schools: 0, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByLabelText('Agent 探索進度')
+  expect(screen.getByText('全部學校研究結束後，會一起顯示排名與學校介紹。')).toBeTruthy()
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.queryByLabelText('已選學校')).toBeNull()
+})
+
+it('waits for every school before showing a completed ranking', async () => {
+  mockApi(ranking({ all: [school(1)], top10: [school(1)] }),
+    job({ status: 'complete', processed_schools: 1, total_schools: 2 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByLabelText('Agent 探索進度')
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.getByText('正在整理最終排名，完成後會一起顯示學校介紹。')).toBeTruthy()
+})
+
+it('waits for the final ranking revision after every school has been processed', async () => {
+  mockApi(ranking({ all: [school(1)], top10: [school(1)], revision: 1 }),
+    job({ status: 'complete', processed_schools: 2, total_schools: 2, ranking_revision: 2 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByLabelText('Agent 探索進度')
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.getByText('正在整理最終排名，完成後會一起顯示學校介紹。')).toBeTruthy()
+})
+
+it('keeps polling until the final ranking revision becomes available', async () => {
+  let rankingRequests = 0
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST' && url.endsWith('/exploration')) return response({ job_id: 'job-1', status: 'complete' }, 202)
+    if (url.endsWith('/job-1')) return response(job({ processed_schools: 1, total_schools: 1, ranking_revision: 2 }))
+    if (url.endsWith('/ranking')) {
+      rankingRequests += 1
+      return response(ranking({ revision: rankingRequests === 1 ? 1 : 2,
+        all: [school(1)], top10: [school(1)] }))
+    }
+    throw new Error(`Unexpected ${url}`)
+  }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  expect(await screen.findByText('正在整理最終排名，完成後會一起顯示學校介紹。')).toBeTruthy()
+  await waitFor(() => expect(screen.getByRole('article', { name: /University 1，/ })).toBeTruthy(),
+    { timeout: 4500 })
+  expect(rankingRequests).toBeGreaterThanOrEqual(2)
+})
+
+it('does not show an older job ranking after the current job has completed', async () => {
+  mockApi(ranking({ job_id: 'older-job', all: [school(1)], top10: [school(1)] }),
+    job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByLabelText('Agent 探索進度')
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+})
+
+it('hides the previous job cards as soon as a new job starts in the same session', async () => {
+  let starts = 0
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST' && url.endsWith('/exploration')) {
+      starts += 1
+      return response({ job_id: starts === 1 ? 'job-1' : 'job-2', status: starts === 1 ? 'complete' : 'queued' }, 202)
+    }
+    if (url.endsWith('/job-1')) return response(job({ processed_schools: 1, total_schools: 1 }))
+    if (url.endsWith('/job-2')) return new Promise<Response>(() => {})
+    if (url.endsWith('/ranking')) return response(ranking({ all: [school(1)], top10: [school(1)] }))
+    if (init?.method === 'PUT' && url.endsWith('/weights')) return response({ detail: '暫時失敗' }, 500)
+    throw new Error(`Unexpected ${url}`)
+  }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  expect(await screen.findByRole('article', { name: /University 1，/ })).toBeTruthy()
+  fireEvent.change(screen.getByRole('slider'), { target: { value: '4' } })
+  await userEvent.click(await screen.findByRole('button', { name: '重新嘗試探索' }))
+  await waitFor(() => expect(window.sessionStorage.getItem('exangent.explorationJob.session-1')).toBe('job-2'))
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.queryByLabelText('Agent 探索進度')).toBeNull()
+  expect(screen.queryByText(/偏好探索排序 · 本校資格待核對/)).toBeNull()
+  expect(screen.getByText('正在載入新一輪探索進度…')).toBeTruthy()
+})
+
+it('reveals partial results together and hides them again when retry starts', async () => {
+  let currentJob = job({ status: 'partial', attempt: 1, processed_schools: 1, total_schools: 1,
+    outcomes: [{ school_id: 'school-1', school_name: 'University 1', research_status: 'research_failed' }] })
+  let finishRetry: (() => void) | undefined
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method === 'POST' && url.endsWith('/exploration')) return response({ job_id: 'job-1', status: 'partial' }, 202)
+    if (init?.method === 'POST' && url.endsWith('/job-1/retry')) return new Promise<Response>((resolve) => {
+      finishRetry = () => {
+        currentJob = job({ status: 'queued', attempt: 2, processed_schools: 0, total_schools: 1 })
+        resolve(response({ job_id: 'job-1', status: 'queued', attempt: 2 }, 202))
+      }
+    })
+    if (url.endsWith('/job-1')) return response(currentJob)
+    if (url.endsWith('/ranking')) return response(ranking({ all: [school(1)], top10: [school(1)] }))
+    throw new Error(`Unexpected ${url}`)
+  }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  expect(await screen.findByRole('article', { name: /University 1，/ })).toBeTruthy()
+  expect(screen.getByRole('button', { name: '重試未完成的研究' })).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: '重試未完成的研究' }))
+  expect(finishRetry).toBeTypeOf('function')
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  finishRetry!()
+  await waitFor(() => expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull())
+  expect(screen.queryByLabelText('已選學校')).toBeNull()
+})
+
+it('does not reveal an old ranking when the research job fails', async () => {
+  mockApi(ranking({ all: [school(1)], top10: [school(1)] }),
+    job({ status: 'failed', processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await screen.findByLabelText('Agent 探索進度')
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(screen.queryByLabelText('已選學校')).toBeNull()
 })
 
 it('keeps long summaries and activity details behind card disclosure while showing real stages', async () => {

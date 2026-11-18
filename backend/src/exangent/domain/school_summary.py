@@ -4,6 +4,20 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+SummaryFailureReason = Literal[
+    "azure_unavailable",
+    "generation_failed",
+    "validation_failed",
+    "no_summary",
+]
+SummaryIssue = Literal["not_generated", "validation_failed"]
+
+
+class SchoolSummaryGenerationError(RuntimeError):
+    def __init__(self, reason: SummaryFailureReason, message: str):
+        super().__init__(message)
+        self.reason = reason
+
 
 class SummarySentence(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -36,3 +50,5 @@ class SchoolSummaryResult(BaseModel):
     sentences: list[SummarySentence] = Field(default_factory=list, max_length=3)
     missing_fields: list[str] = Field(default_factory=list)
     sections: dict[str, SummarySentence] = Field(default_factory=dict)
+    failure_reason: SummaryFailureReason | None = None
+    issues: dict[str, SummaryIssue] = Field(default_factory=dict)

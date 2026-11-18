@@ -11,12 +11,13 @@ from exangent.domain.school_information import SchoolFact
 from exangent.domain.school_summary import (
     SchoolDetailSummaryDraft,
     SchoolSummaryDraft,
+    SchoolSummaryGenerationError,
     SchoolSummaryResult,
     SummarySentence,
 )
 
 SUMMARY_VERSION = 3
-DETAIL_SUMMARY_VERSION = 5
+DETAIL_SUMMARY_VERSION = 6
 _FIELDS = {
     "overview": "學校介紹", "programs": "交換方案", "courses": "課程", "housing": "住宿",
     "living_cost": "生活費", "transport": "交通", "student_life": "學生生活",
@@ -170,22 +171,43 @@ class SchoolSummaryService:
             )
             by_id = {fact.id: fact for fact in selected}
             sections: dict[str, SummarySentence] = {}
+            rejected_fields: set[str] = set()
             for section in draft.sections:
                 if section.field not in _FIELDS or section.field in sections:
                     continue
                 if any(by_id.get(fact_id) is None or by_id[fact_id].field != section.field
                        for fact_id in section.fact_ids):
+                    rejected_fields.add(section.field)
                     continue
                 if self._sentence_supported(section, school_name, by_id):
                     sections[section.field] = SummarySentence(
                         text=section.text, fact_ids=section.fact_ids
                     )
+                else:
+                    rejected_fields.add(section.field)
+        except SchoolSummaryGenerationError as exc:
+            return SchoolSummaryResult(
+                status="failed", fingerprint=fingerprint, missing_fields=missing,
+                failure_reason=exc.reason,
+            )
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
-            return SchoolSummaryResult(status="failed", fingerprint=fingerprint, missing_fields=missing)
+            return SchoolSummaryResult(
+                status="failed", fingerprint=fingerprint, missing_fields=missing,
+                failure_reason="generation_failed",
+            )
         if not sections:
-            return SchoolSummaryResult(status="failed", fingerprint=fingerprint, missing_fields=missing)
+            return SchoolSummaryResult(
+                status="failed", fingerprint=fingerprint, missing_fields=missing,
+                failure_reason="validation_failed" if rejected_fields or draft.sections else "no_summary",
+            )
+        issues = {
+            field: "validation_failed" if field in rejected_fields else "not_generated"
+            for field in {fact.field for fact in selected}
+            if field not in sections
+        }
         result = SchoolSummaryResult(
-            status="ready", fingerprint=fingerprint, sections=sections, missing_fields=missing
+            status="ready", fingerprint=fingerprint, sections=sections, missing_fields=missing,
+            issues=issues,
         )
         self.store.save_school_summary(school_id, DETAIL_SUMMARY_VERSION, result)
         return result

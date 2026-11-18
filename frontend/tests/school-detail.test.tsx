@@ -4,6 +4,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { SchoolDetail } from '../src/components/SchoolDetail'
 import { SchoolComparison } from '../src/components/SchoolComparison'
+import { SchoolResearchProgress } from '../src/components/SchoolResearchProgress'
 import type { SchoolComparisonResponse, SchoolDetailResearchProgress } from '../src/api/client'
 
 const source = { source_id: 'source-overview', source_type: 'general_web', title: 'University official page',
@@ -94,6 +95,62 @@ function comparisonRow(schoolId: string, status: SchoolDetailResearchProgress['s
     },
   }
 }
+
+it('opens the active school and shows actual research events in order', () => {
+  const row = comparisonRow('school-1', 'running')
+  row.research_progress = {
+    ...row.research_progress, job_id: 'job-current', updated_at: '2026-11-18T02:00:00Z',
+    activity: [
+      { stage: 'topic:courses:search', status: 'complete', detail: '課程搜尋回傳 3 個候選頁面。', created_at: '2026-11-18T01:00:00Z', updated_at: '2026-11-18T01:00:01Z' },
+      { stage: 'topic:courses:review', status: 'running', detail: '正在核對課程候選來源。', created_at: '2026-11-18T01:00:02Z', updated_at: '2026-11-18T01:00:02Z' },
+    ],
+    current_activity: { stage: 'topic:courses:review', status: 'running', detail: '正在核對課程候選來源。', created_at: '2026-11-18T01:00:02Z', updated_at: '2026-11-18T01:00:02Z' },
+  }
+  render(<SchoolResearchProgress selectedSchools={[{ school_id: 'school-1', school_name: '哥白尼大學' }]}
+    comparison={{ selection_version: 'selection-1', schools: [row] }} selectedSchoolId="school-1"
+    selectedProgress={null} onRetry={vi.fn()} />)
+  const card = screen.getByText(/哥白尼大學：/).closest('details')!
+  expect(card.open).toBe(true)
+  expect(screen.getByText('正在核對課程候選來源。')).toBeTruthy()
+  const steps = within(card).getAllByRole('listitem')
+  expect(steps[0].textContent).toContain('課程搜尋回傳 3 個候選頁面')
+  expect(steps[1].textContent).toContain('正在核對課程候選來源')
+})
+
+it('uses current comparison activity instead of an older selected detail poll', () => {
+  const row = comparisonRow('school-1', 'running')
+  row.research_progress = { ...row.research_progress, job_id: 'job-new', updated_at: '2026-11-18T02:00:00Z',
+    current_activity: { stage: 'summary', status: 'running', detail: '正在整理中文摘要。', created_at: '2026-11-18T02:00:00Z', updated_at: '2026-11-18T02:00:00Z' } }
+  render(<SchoolResearchProgress selectedSchools={[{ school_id: 'school-1', school_name: '哥白尼大學' }]}
+    comparison={{ selection_version: 'selection-1', schools: [row] }} selectedSchoolId="school-1"
+    selectedProgress={{ status: 'running', phase: 'courses', processed_schools: 0, total_schools: 1, gaps: [],
+      job_id: 'job-old', updated_at: '2026-11-18T01:00:00Z',
+      current_activity: { stage: 'topic:courses:search', status: 'running', detail: '舊校搜尋。', created_at: '2026-11-18T01:00:00Z', updated_at: '2026-11-18T01:00:00Z' } }}
+    onRetry={vi.fn()} />)
+  expect(screen.getByText(/正在整理中文摘要。/)).toBeTruthy()
+  expect(screen.queryByText('舊校搜尋。')).toBeNull()
+})
+
+it('keeps completed activity collapsed and old jobs readable from topic outcomes', async () => {
+  const completed = comparisonRow('school-1', 'complete')
+  completed.research_progress = { ...completed.research_progress, activity: [{
+    stage: 'result', status: 'complete', detail: '已完成學校資料整理。', created_at: '2026-11-18T01:00:00Z', updated_at: '2026-11-18T01:00:00Z',
+  }] }
+  const legacy = comparisonRow('school-2', 'running')
+  legacy.research_progress = { ...legacy.research_progress, topic_outcomes: { courses: {
+    field: 'courses', status: 'usable', accepted_source_ids: ['source-1'], usable_fact_ids: ['fact-1'], updated_at: '2026-11-18',
+  } } }
+  render(<SchoolResearchProgress selectedSchools={[{ school_id: 'school-1', school_name: '哥白尼大學' },
+    { school_id: 'school-2', school_name: '第二所大學' }]}
+    comparison={{ selection_version: 'selection-1', schools: [completed, legacy] }} selectedSchoolId="school-1"
+    selectedProgress={null} onRetry={vi.fn()} />)
+  const cards = screen.getAllByText(/大學：/).map((item) => item.closest('details')!)
+  expect(cards[0].open).toBe(false)
+  expect(cards[1].open).toBe(true)
+  expect(within(cards[1]).getByText(/1 個來源/)).toBeTruthy()
+  await userEvent.click(within(cards[0]).getByText(/哥白尼大學：/))
+  expect(within(cards[0]).getByText('已完成學校資料整理。')).toBeTruthy()
+})
 
 it('keeps unfinished comparison rows as status only, including rows not yet returned by the API', () => {
   const comparison: SchoolComparisonResponse = { selection_version: 'selection-1', schools: [

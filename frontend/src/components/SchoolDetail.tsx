@@ -40,27 +40,49 @@ function sourceLink(detail: SchoolDetailResponse, fact: ExplorationSchoolFact) {
   return number > 0 ? <a href={`#${schoolSourceAnchor(detail.school_id, fact.source_id)}`} aria-label={`查看來源 ${number}`}>[{number}]</a> : null
 }
 
+function conciseChineseSummary(value: string): boolean {
+  const chinese = (value.match(/[\u3400-\u9fff]/gu) ?? []).length
+  const latin = (value.match(/[A-Za-z]/g) ?? []).length
+  return chinese >= 4 && chinese * 5 >= latin && value.length <= 240
+}
+
+const summaryIssueMessages: Record<string, string> = {
+  azure_unavailable: 'Azure LLM 尚未設定或暫時無法使用，因此沒有產生中文說明。',
+  generation_failed: 'LLM 摘要生成失敗，尚未產生可引用的中文說明。',
+  validation_failed: 'LLM 已回覆，但內容未通過來源核對，所以暫不顯示。',
+  no_summary: 'LLM 沒有產生可用的中文摘要。',
+  not_generated: 'LLM 未產生這個主題的中文摘要。',
+}
+
+function summaryIssueMessage(detail: SchoolDetailResponse, field: string): string {
+  const issue = detail.detail_summary?.issues?.[field] ?? detail.detail_summary?.failure_reason
+  if (issue && summaryIssueMessages[issue]) return summaryIssueMessages[issue]
+  const activity = [...(detail.research_progress.activity ?? [])]
+    .reverse()
+    .find((item) => item.stage === 'summary')
+  if (activity && ['failed', 'missing'].includes(activity.status)) return activity.detail
+  return 'LLM 尚未產生可引用的繁體中文說明；可展開查看來源原文。'
+}
+
 function TopicSection({ detail, field, title, facts, supplementalSummary }: { detail: SchoolDetailResponse; field: string; title: string; facts: ExplorationSchoolFact[]; supplementalSummary?: { text: string; fact_ids: string[] } | null }) {
   const summary = detail.detail_summary?.sections[field] ?? supplementalSummary
   const cited = summary?.fact_ids.map((id) => detail.facts.find((fact) => fact.id === id)).filter((fact): fact is ExplorationSchoolFact => Boolean(fact)) ?? []
-  const available = facts.filter((fact) => fact.status === 'usable' || fact.status === 'stale')
-  const fallback = available.find((fact) => fact.status === 'usable' && /[\u3400-\u9fff]/u.test(fact.value))
-    ?? available.find((fact) => fact.status === 'usable' && /[.!。]/u.test(fact.value) && fact.value.length > 55)
-    ?? available.find((fact) => /[.!。]/u.test(fact.value) && fact.value.length > 45)
-    ?? available[0]
-  const conciseChinese = (value: string) => {
-    const chinese = (value.match(/[\u3400-\u9fff]/gu) ?? []).length
-    const latin = (value.match(/[A-Za-z]/g) ?? []).length
-    return chinese >= 4 && chinese * 5 >= latin && value.length <= 220
-  }
+  const hasChineseSummary = Boolean(summary?.text && cited.length && conciseChineseSummary(summary.text))
+  const originalFacts = facts.filter((fact) => fact.excerpt || fact.value)
   return <section className="school-detail-section school-detail-topic" aria-label={title}>
     <h3>{title}</h3>
-    {summary?.text && conciseChinese(summary.text) ? <p>{summary.text} {cited.map((fact) => <span key={fact.id}>{sourceLink(detail, fact)} </span>)}</p>
-      : fallback && conciseChinese(fallback.value) ? <p>{fallback.value} {sourceLink(detail, fallback)}</p>
-        : fallback ? <p>已找到{title}來源，中文說明暫時未完成；請查看來源。 {sourceLink(detail, fallback)}</p>
+    {hasChineseSummary ? <p>{summary?.text} {cited.map((fact) => <span key={fact.id}>{sourceLink(detail, fact)} </span>)}</p>
+      : originalFacts.length ? <p className="school-detail-summary-status"><strong>中文說明尚未完成</strong>：{summaryIssueMessage(detail, field)}</p>
         : <p className="school-detail-unknown">尚無可核對的{title}資料。</p>}
-    {fallback?.status === 'stale' && <p className="school-detail-fact-warning">來源年份未明或較早，僅供參考；實際資訊請以來源頁面為準。</p>}
+    {facts.some((fact) => fact.status === 'stale') && <p className="school-detail-fact-warning">部分來源年份未明或較早，僅供參考；實際資訊請以來源頁面為準。</p>}
     {facts.some((fact) => fact.status === 'conflict') && <p className="school-detail-fact-warning">來源有衝突，請查看頁尾原文。</p>}
+    {originalFacts.length > 0 && <details className="school-topic-originals">
+      <summary>查看{title}來源原文（{originalFacts.length}）</summary>
+      <ul>{originalFacts.map((fact) => <li key={fact.id}>
+        <strong>{sourceLink(detail, fact)}</strong>
+        <blockquote>{fact.excerpt || fact.value}</blockquote>
+      </li>)}</ul>
+    </details>}
   </section>
 }
 
@@ -250,6 +272,12 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
   const partialCosts = detail?.living_cost.filter((fact) => fact.status !== 'conflict' && !fact.monthly_range) ?? []
   const programFacts = detail?.facts.filter((fact) => fact.field === 'programs' && fact.status === 'usable') ?? []
   const programSummary = detail?.detail_summary?.sections.programs
+  const programSummaryFacts = programSummary?.fact_ids
+    .map((id) => detail?.facts.find((fact) => fact.id === id))
+    .filter((fact): fact is ExplorationSchoolFact => Boolean(fact)) ?? []
+  const hasChineseProgramSummary = Boolean(
+    programSummary?.text && conciseChineseSummary(programSummary.text) && programSummaryFacts.length,
+  )
   const cityFact = detail?.other_facts.campus_city?.find((fact) => fact.status === 'usable')
   const groupedSources = detail ? Object.entries(detail.sources.reduce<Record<string, SchoolDetailResponse['sources']>>((groups, source) => {
     const matching = detail.facts.filter((item) => item.source_id === source.source_id)
@@ -349,10 +377,9 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
         <TopicSection detail={detail} {...topics[0]} facts={topics[0].facts(detail)} supplementalSummary={overviewSummary} />
         <section className="school-detail-section" aria-label="交換方案">
           <h3>交換方案</h3>
-          {programSummary?.text ? <p>{programSummary.text} {programSummary.fact_ids.map((id) => {
-            const fact = detail.facts.find((item) => item.id === id)
-            return fact ? <span key={id}>{sourceLink(detail, fact)} </span> : null
-          })}</p> : programFacts[0] ? <p>已找到交換方案來源，中文說明暫時未完成；請查看來源。 {sourceLink(detail, programFacts[0])}</p> : null}
+          {hasChineseProgramSummary ? <p>{programSummary?.text} {programSummaryFacts.map((fact) =>
+            <span key={fact.id}>{sourceLink(detail, fact)} </span>,
+          )}</p> : programFacts.length ? <p className="school-detail-summary-status"><strong>中文說明尚未完成</strong>：{summaryIssueMessage(detail, 'programs')}</p> : <p className="school-detail-unknown">尚無可核對的交換方案資料。</p>}
           {detail.programs.length ? <div className="school-detail-program-list">{detail.programs.map((program) => <article className="school-detail-program" key={program.candidate_id}>
             <h4>{program.program || '交換方案'}</h4>
             <dl><div><dt>名額</dt><dd>{program.quota || '尚無資料'}</dd></div>
@@ -368,6 +395,13 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
               return number > 0 ? <a href={`#${schoolSourceAnchor(detail.school_id, detail.sources[number - 1].source_id as string)}`}>[{number}]</a> : null
             })()}</small>}
           </article>)}</div> : <p className="school-detail-unknown">目前沒有方案資料。</p>}
+          {programFacts.length > 0 && <details className="school-topic-originals">
+            <summary>查看交換方案來源原文（{programFacts.length}）</summary>
+            <ul>{programFacts.map((fact) => <li key={fact.id}>
+              <strong>{sourceLink(detail, fact)}</strong>
+              <blockquote>{fact.excerpt || fact.value}</blockquote>
+            </li>)}</ul>
+          </details>}
         </section>
         {topics.slice(1, 3).map((topic) => <TopicSection key={topic.field} detail={detail} {...topic} facts={topic.facts(detail)} />)}
         <section className="school-detail-section" aria-label="生活費"><h3>生活費</h3>
@@ -412,8 +446,8 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
           {message.insufficient_evidence && <span>證據不足</span>}
           {message.citations?.length ? <ul>{message.citations.map((citation) => {
             const number = referenceForCitation(detail, citation)
-            return <li key={citation.evidence_id}>{number > 0 ? <a href={`#${schoolSourceAnchor(detail.school_id, detail.sources[number - 1].source_id as string)}`}>來源 [{number}]</a>
-              : citation.url ? <a href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : citation.title}</li>
+            return <li key={citation.evidence_id}>{number > 0 ? <a href={'#' + schoolSourceAnchor(detail.school_id, detail.sources[number - 1].source_id as string)}>來源 [{citation.label}] · {citation.title}</a>
+              : citation.url ? <a href={citation.url} target="_blank" rel="noreferrer">來源 [{citation.label}] · {citation.title}</a> : <span>來源 [{citation.label}] · {citation.title}</span>}</li>
           })}</ul> : null}
         </article>) : <p>可先問課程、住宿、生活費或交換方案。</p>}</div>
         <form onSubmit={(event) => void submitQuestion(event)}><label htmlFor="school-question">訊息</label>

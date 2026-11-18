@@ -22,6 +22,7 @@ from exangent.domain.school_information import (
     SchoolSource,
     city_identity_key,
 )
+from exangent.domain.school_summary import SchoolSummaryResult
 from exangent.domain.sources import SharedOfficialPage
 from exangent.services.deep_school_research import DeepSchoolResearcher
 from exangent.services.exploration import ExplorationService
@@ -213,6 +214,10 @@ def test_research_summarizes_saved_reference_facts_shown_in_detail(tmp_path):
 
     assert detail["housing"][0]["status"] == "stale"
     assert detail["detail_summary"]["sections"]["housing"]["text"] == "來源提到住宿辦公室提供合租選項。"
+    events = detail["research_progress"]["activity"]
+    assert [event["stage"] for event in events] == ["prepare", "summary", "result"]
+    assert events[1]["status"] == "complete"
+    assert detail["research_progress"]["current_activity"] == events[-1]
 
 
 def test_detail_uses_home_pdf_language_in_cited_chinese_program_explanation(tmp_path):
@@ -383,6 +388,42 @@ def test_deep_topic_does_not_claim_courses_from_an_overview_page(tmp_path):
         candidates[0], school_id, lambda field, status, data: outcomes.append((field, status, data)))
     assert any(field == "courses" and status == "missing" and data["usable_fact_ids"] == []
                for field, status, data in outcomes if data)
+
+
+def test_deep_research_reports_actual_topic_search_review_and_reuse(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+
+    class Search:
+        calls = 0
+
+        def search(self, _query):
+            self.calls += 1
+            return [{"url": "https://lille.example.edu/courses", "title": "University of Lille courses"}]
+
+    search = Search()
+    researcher = DeepSchoolResearcher(
+        school_store, introduction=lambda *_args: SchoolRankingFacts(),
+        web_searcher=search, today=date(2026, 11, 18),
+    )
+    events = []
+    researcher(candidates[0], school_id, activity=lambda *event: events.append(event))
+    assert ("topic:overview:search", "running", "正在搜尋學校介紹公開頁面。") in events
+    assert any(stage == "topic:overview:review" and status == "running" for stage, status, _ in events)
+    assert any(stage == "topic:overview:result" and "尚無可核對" in detail
+               for stage, _status, detail in events)
+    assert any(stage == "topic:overview:review" and "採用 0 個" in detail
+               for stage, _status, detail in events)
+
+    school_store.record_public_search_attempt(
+        f"detail:3:{school_id}:courses", date(2026, 11, 18), pipeline_version=3,
+    )
+    events.clear()
+    researcher(candidates[0], school_id, activity=lambda *event: events.append(event))
+    assert ("topic:courses:search", "skipped", "重用今日已查找的課程資料，未重新搜尋。") in events
+    assert not any(stage == "topic:courses:search" and status == "running" for stage, status, _ in events)
 
 
 def test_deep_topic_accepts_official_pdf_with_exact_page_citation(tmp_path):
@@ -926,10 +967,13 @@ def test_failed_detail_job_retries_without_restarting_complete_school(tmp_path):
     ])
     school_store.update_detail_research_job(session_id, school_ids[0], jobs[0][0]["job_id"], {
         "status": "complete", "phase": "complete",
+        "activity": [{"stage": "result", "status": "complete", "detail": "第一校已完成"}],
     })
     school_store.update_detail_research_job(session_id, school_ids[1], jobs[1][0]["job_id"], {
         "status": "failed", "phase": "complete", "gaps": ["previous error"],
         "topic_outcomes": {"courses": {"status": "failed"}},
+        "activity": [{"stage": "search", "status": "failed", "detail": "舊失敗"}],
+        "current_activity": {"stage": "search", "status": "failed", "detail": "舊失敗"},
     })
 
     retried = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
@@ -939,10 +983,13 @@ def test_failed_detail_job_retries_without_restarting_complete_school(tmp_path):
 
     assert retried[0][0]["job_id"] == jobs[0][0]["job_id"]
     assert retried[0][0]["status"] == "complete" and retried[0][1] is False
+    assert retried[0][0]["activity"][0]["detail"] == "第一校已完成"
     assert retried[1][0]["job_id"] == jobs[1][0]["job_id"]
     assert retried[1][0]["status"] == "queued" and retried[1][1] is True
     assert retried[1][0]["gaps"] == []
     assert retried[1][0].get("topic_outcomes") == {}
+    assert retried[1][0].get("activity") == []
+    assert retried[1][0].get("current_activity") is None
 
 
 def test_unhandled_research_error_marks_school_failed_instead_of_partial(tmp_path):
@@ -962,6 +1009,32 @@ def test_unhandled_research_error_marks_school_failed_instead_of_partial(tmp_pat
 
     assert result["status"] == "failed"
     assert service.get_detail(session_id, school_id)["research_progress"]["status"] == "failed"
+    assert result["activity"][-1]["status"] == "failed"
+    assert result["activity"][-1]["stage"] == "result"
+    assert service.get_detail(session_id, school_id)["research_progress"]["current_activity"]["stage"] == "result"
+
+
+def test_failed_chinese_summary_is_reported_as_a_research_gap(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+
+    class Researcher:
+        def __call__(self, _candidate, _school_id):
+            return SchoolRankingFacts()
+
+    class Summary:
+        def summarize_detail(self, *_args):
+            return SchoolSummaryResult(status="failed", fingerprint="failed")
+
+    service = SchoolDetailService(store, school_store, researcher=Researcher(), summary_service=Summary())
+    job = service.start_research(session_id, school_id)
+    result = service.run_research(session_id, school_id, job["job_id"])
+    assert result["status"] == "partial"
+    assert any("中文摘要" in gap for gap in result["gaps"])
+    assert any(event["stage"] == "summary" and event["status"] == "failed"
+               for event in result["activity"])
 
 
 def test_post_claim_school_change_marks_detail_job_stale(tmp_path, monkeypatch):

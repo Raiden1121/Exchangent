@@ -8,7 +8,11 @@ from exangent.adapters.azure.school_extractor import (
     _create_client,
 )
 from exangent.domain.school_information import SchoolFact
-from exangent.domain.school_summary import SchoolDetailSummaryDraft, SchoolSummaryDraft
+from exangent.domain.school_summary import (
+    SchoolDetailSummaryDraft,
+    SchoolSummaryDraft,
+    SchoolSummaryGenerationError,
+)
 
 
 class AzureSchoolSummarizer:
@@ -66,18 +70,23 @@ class AzureSchoolSummarizer:
         if not settings.azure_enabled or not all((
             settings.azure_openai_endpoint, settings.azure_openai_key, settings.azure_chat_deployment
         )):
-            raise SchoolExtractorError("Azure school summary is not configured.")
+            raise SchoolSummaryGenerationError(
+                "azure_unavailable", "Azure school summary is not configured."
+            )
         client = self.client_factory(settings)
         try:
             response = client.beta.chat.completions.parse(
                 model=settings.azure_chat_deployment,
                 messages=[
                     {"role": "system", "content": (
-                        "Write one short Traditional Chinese sentence for each supplied field with informative evidence. "
+                        "Write one short, natural Traditional Chinese (Taiwan) explanation for each supplied field "
+                        "with informative evidence, even when the evidence is in English or French. Translate the "
+                        "meaning; do not return an English sentence or merely repeat the source. "
                         "Return sections with field, text, and supporting fact_ids. Prefer useful details for "
                         "an exchange student. Never copy the source passage verbatim or produce long paragraphs. "
                         "Use only the cited facts. Never claim application eligibility or admission. "
-                        "Do not add a location, number, currency, course, cost, or date absent from cited facts. "
+                        "Preserve cited numbers, dates, currency codes, and units exactly as written. Do not add "
+                        "or calculate a location, number, currency, course, cost, or date absent from cited facts. "
                         "A stale fact is an undated or older reference, not a confirmed current offering; "
                         "explain it in Traditional Chinese as what the source describes without claiming it is current. "
                         "For a programs fact from a school list PDF, explain its language condition in Chinese "
@@ -98,12 +107,20 @@ class AzureSchoolSummarizer:
             )
             message = response.choices[0].message
             if message.refusal or message.parsed is None:
-                raise SchoolExtractorError("Azure returned no detail summary.")
+                raise SchoolSummaryGenerationError(
+                    "generation_failed", "Azure returned no detail summary."
+                )
             return SchoolDetailSummaryDraft.model_validate(message.parsed)
-        except SchoolExtractorError:
+        except SchoolSummaryGenerationError:
             raise
+        except SchoolExtractorError:
+            raise SchoolSummaryGenerationError(
+                "generation_failed", "Azure school detail summary failed."
+            )
         except Exception as exc:
-            raise SchoolExtractorError("Azure structured detail summary failed.") from exc
+            raise SchoolSummaryGenerationError(
+                "generation_failed", "Azure structured detail summary failed."
+            ) from exc
         finally:
             close = getattr(client, "close", None)
             if callable(close):

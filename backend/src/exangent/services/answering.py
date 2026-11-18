@@ -1,5 +1,6 @@
 """Generate answers grounded in session-authorized evidence and checked citations."""
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
@@ -10,6 +11,17 @@ from exangent.services.retrieval import RetrievalError, RetrievalService
 
 ANSWER_LIMIT = 8
 INSUFFICIENT_ANSWER = "證據不足：目前核准的文件與學校資料沒有足夠資訊回答這個問題。"
+_HAN_CHARACTER = re.compile(r"[\u3400-\u9fff]")
+_LATIN_CHARACTER = re.compile(r"[A-Za-z]")
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_CURRENCY_CODE = re.compile(r"\b(?:CAD|USD|EUR|GBP|TWD|NTD|JPY|CNY|CHF|AUD|NZD)\b", re.IGNORECASE)
+_FORBIDDEN_AFFIRMATIVE_CLAIM = re.compile(
+    r"符合[^。；，,]{0,12}資格|具備[^。；，,]{0,12}資格|"
+    r"保證[^。；，,]{0,8}(?:錄取|入學)|(?:已|將|一定)錄取|"
+    r"(?:可|能夠)(?:取得|獲得|申請)[^。；，,]{0,8}簽證|簽證(?:已)?(?:核准|通過)|"
+    r"\b(?:eligible for admission|admission guaranteed|visa approved)\b",
+    re.IGNORECASE,
+)
 
 
 class AnswerGenerator(Protocol):
@@ -210,14 +222,28 @@ def validate_grounded_claims(
         if (
             not isinstance(text, str)
             or not text.strip()
+            or len(text) > 1200
             or not isinstance(ids, list)
             or not ids
             or any(not isinstance(evidence_id, str) or evidence_id not in evidence_by_id for evidence_id in ids)
         ):
             return None, "證據不足：產生的回答未能通過引用核對，請重新提問。"
         quote = text.strip()
-        if not any(quote in evidence_by_id[evidence_id].get("excerpt", "") for evidence_id in ids):
-            return None, "證據不足：回答內容無法在引用原文中逐字核對，請重新提問。"
+        cited_text = " ".join(
+            str(evidence_by_id[evidence_id].get("excerpt", "")) for evidence_id in ids
+        )
+        han_count = len(_HAN_CHARACTER.findall(quote))
+        latin_count = len(_LATIN_CHARACTER.findall(quote))
+        if han_count < 4 or han_count * 5 < latin_count:
+            return None, "證據不足：回答未以繁體中文說明，請重新提問。"
+        if _FORBIDDEN_AFFIRMATIVE_CLAIM.search(quote):
+            return None, "證據不足：回答包含無法由來源確認的資格或結果主張。"
+        if any(value not in cited_text for value in _NUMBER.findall(quote)):
+            return None, "證據不足：回答中的數字無法在引用來源中核對。"
+        if any(code.casefold() not in cited_text.casefold() for code in _CURRENCY_CODE.findall(quote)):
+            return None, "證據不足：回答中的幣別無法在引用來源中核對。"
+        if any(symbol in quote and symbol not in cited_text for symbol in ("€", "£", "¥", "$", "%")):
+            return None, "證據不足：回答中的幣別或比例符號無法在引用來源中核對。"
         labels = []
         for evidence_id in ids:
             if evidence_id not in selected:

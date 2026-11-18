@@ -70,8 +70,19 @@ class DeepSchoolResearcher:
         self.today = today or date.today()
 
     def __call__(self, candidate: Candidate, school_id: str,
-                 progress: Callable[[str, str, dict | None], None] | None = None) -> SchoolRankingFacts:
-        intro = self.introduction(candidate, school_id)
+                 progress: Callable[[str, str, dict | None], None] | None = None,
+                 activity: Callable[[str, str, str], None] | None = None) -> SchoolRankingFacts:
+        def report(stage: str, status: str, detail: str) -> None:
+            if activity:
+                activity(stage, status, detail)
+
+        report("material", "running", "正在整理已保存的學校資料。")
+        if isinstance(self.introduction, SelectedSchoolResearcher):
+            intro = self.introduction(candidate, school_id,
+                                      progress=lambda stage, status, detail: report(f"intro:{stage}", status, detail))
+        else:
+            intro = self.introduction(candidate, school_id)
+        report("material", "complete", "已整理已保存的學校資料。")
         aliases = self._search_aliases(SelectedSchoolResearcher._candidate_aliases(candidate))
         search_name = aliases[1] if len(aliases) > 1 else candidate.name
         search_name = re.sub(r"\s*\(\s*[A-Z]{2,8}\s*\)\s*$", "", search_name).strip()
@@ -87,25 +98,38 @@ class DeepSchoolResearcher:
                 progress(outcome.field, outcome.status, outcome.model_dump(mode="json"))
 
         for field, search_terms in TOPIC_QUERIES:
+            label = {"overview": "學校介紹", "courses": "課程", "programs": "交換方案",
+                     "housing": "住宿", "living_cost": "生活費", "transport": "交通",
+                     "support_services": "學生支援", "student_life": "學生生活"}[field]
             if progress:
                 progress(field, "running", None)
             attempt_key = f"detail:{DETAIL_RESEARCH_VERSION}:{school_id}:{field}"
             if self.school_store.last_public_search_attempt(attempt_key, pipeline_version=DETAIL_RESEARCH_VERSION) == self.today:
+                report(f"topic:{field}:search", "skipped", f"重用今日已查找的{label}資料，未重新搜尋。")
                 existing = self.information_service.get_intro_facts(school_id)
                 usable = [fact for fact in existing.facts if fact.field == field and fact.status == "usable"]
+                report(f"topic:{field}:result", "complete" if usable else "missing",
+                       f"{label}重用資料；採用 {len({fact.source_id for fact in usable})} 個來源。"
+                       if usable else f"{label}今日已查找，仍缺少可核對資料。")
                 emit(TopicResearchOutcome(field=field, status="reused" if usable else "missing",
                      accepted_source_ids=sorted({fact.source_id for fact in usable}),
                      usable_fact_ids=[fact.id for fact in usable],
                      gap_reason=None if usable else "已查找過，仍缺少可核對的本主題資料。", updated_at=self.today))
                 continue
             query = f'"{search_name}" {candidate.country} official university {search_terms}'
+            report(f"topic:{field}:search", "running", f"正在搜尋{label}公開頁面。")
             try:
                 results = self.web_searcher.search(query)
             except FoundryWebSearchUnavailable:
+                report(f"topic:{field}:search", "failed", f"{label}公開搜尋暫時無法使用。")
+                report(f"topic:{field}:result", "failed", f"{label}查找失敗：公開搜尋暫時無法使用。")
                 gaps.append(f"{field}：公開搜尋暫時無法使用。")
                 emit(TopicResearchOutcome(field=field, status="failed",
                     gap_reason="公開搜尋暫時無法使用。", updated_at=self.today))
                 continue
+            report(f"topic:{field}:search", "complete", f"{label}搜尋回傳 {len(results or [])} 個候選頁面。")
+            report(f"topic:{field}:review", "running" if results else "skipped",
+                   f"正在核對{label}候選來源。" if results else f"{label}沒有候選來源可核對。")
             accepted_ids: set[str] = set()
             usable_ids: set[str] = set()
             source_errors: list[str] = []
@@ -182,11 +206,18 @@ class DeepSchoolResearcher:
             gap_reason = None if all_usable else "只找到過期資料。" if stale else source_errors[0] if source_errors else "尚無可核對的本主題資料。"
             if source_errors:
                 gaps.append(f"{field}：{source_errors[0]}")
-            emit(TopicResearchOutcome(field=field, status=status,
+            outcome = TopicResearchOutcome(field=field, status=status,
                 accepted_source_ids=sorted(accepted_ids or {fact.source_id for fact in all_usable}),
                 usable_fact_ids=sorted(usable_ids or {fact.id for fact in all_usable}),
                 gap_reason=gap_reason,
-                updated_at=self.today))
+                updated_at=self.today)
+            if results:
+                report(f"topic:{field}:review", "complete" if outcome.accepted_source_ids else "missing",
+                       f"{label}採用 {len(outcome.accepted_source_ids)} 個可核對來源。")
+            report(f"topic:{field}:result", "complete" if status == "usable" else status,
+                   f"{label}已整理；採用 {len(outcome.accepted_source_ids)} 個來源。"
+                   if status == "usable" else f"{label}：{gap_reason}")
+            emit(outcome)
         current = self.information_service.get_intro_facts(school_id)
         fields = {fact.field for fact in current.facts if fact.status == "usable"}
         for field, _query in TOPIC_QUERIES:

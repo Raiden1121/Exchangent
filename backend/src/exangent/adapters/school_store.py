@@ -1016,7 +1016,8 @@ class SchoolStore:
                     previous = json.loads(existing["data"])
                     if is_failed_detail_research_job(previous) or previous.get("status") == "stale":
                         restarted = {**previous, **data, "topic_status": None,
-                                     "topic_outcomes": {}, "updated_at": now}
+                                     "topic_outcomes": {}, "activity": [],
+                                     "current_activity": None, "updated_at": now}
                         db.execute(
                             "UPDATE school_detail_research_jobs SET status='queued',data=?,updated_at=? "
                             "WHERE session_id=? AND school_id=? AND job_id=?",

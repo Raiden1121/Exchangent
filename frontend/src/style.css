@@ -557,8 +557,15 @@ a:hover { color: #0c405f; }
 .school-research-school p { margin: 8px 0 0; color: #52677a; }
 .school-research-school .school-topic-outcomes { display: grid; gap: 5px; margin-top: 9px; }
 .school-research-stage-count { color: #52677a; font-size: .85rem; font-weight: 500; }
+.school-research-school .school-research-current { color: #17466b; font-weight: 700; }
+.school-research-activity { display: grid; gap: 7px; margin: 10px 0 0; padding-left: 22px; }
+.school-research-event { padding: 5px 0; color: #344b60; line-height: 1.5; }
+.school-research-event-status { display: inline-block; margin-right: 8px; padding: 1px 7px; border-radius: 5px; background: #eaf1f4; color: #30536a; font-size: .8rem; font-weight: 750; }
+.school-research-event-running .school-research-event-status { background: #fff0e5; color: #a2491b; }
+.school-research-event-failed .school-research-event-status, .school-research-event-missing .school-research-event-status { background: #fff3e1; color: #865509; }
+.school-research-event-complete .school-research-event-status { background: #dff4eb; color: #14634e; }
 .school-comparison-pending { color: #5d7081; background: #f7f9fb; }
-.school-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px; min-width: 0; }
+.school-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 14px; min-width: 0; }
 .school-detail-section, .school-questions { display: grid; gap: 10px; min-width: 0; padding: 15px; border: 1px solid #d7deea; border-radius: 13px; background: white; overflow-wrap: anywhere; }
 .school-detail-section h3, .school-questions h3 { margin: 0; }
 .school-detail-section > p, .school-questions > p { margin: 0; }
@@ -566,6 +573,11 @@ a:hover { color: #0c405f; }
 .school-detail-preferences small { display: block; color: #52677a; }
 .school-detail-highlight { align-content: start; background: #fbfdff; }
 .school-detail-highlight > p { color: #203c55; font-size: 1rem; line-height: 1.7; }
+.school-detail-summary-status { padding: 11px 13px; border-left: 4px solid #d28a35; border-radius: 7px; background: #fff8eb; color: #644914; line-height: 1.65; }
+.school-topic-originals { padding-top: 8px; border-top: 1px solid #e1e8ef; }
+.school-topic-originals > summary { cursor: pointer; color: #174665; font-weight: 750; }
+.school-topic-originals ul { display: grid; gap: 8px; margin: 9px 0 0; padding-left: 22px; }
+.school-topic-originals blockquote { margin: 6px 0; padding: 8px 11px; border-left: 3px solid #c5cedf; background: #f4f6fa; color: #35445b; white-space: pre-wrap; line-height: 1.6; }
 .school-detail-citations { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: .82rem; color: #5c6d83; overflow-wrap: anywhere; }
 .school-detail-citations a { max-width: 100%; }
 .school-detail-missing { margin: 0; padding: 11px 14px; border-radius: 10px; background: #f4f7fa; color: #52677a; }
@@ -657,10 +669,10 @@ a:hover { color: #0c405f; }
 .school-source-list details { margin-top: 6px; }
 .school-source-list blockquote { margin: 6px 0; white-space: pre-wrap; color: #40566c; }
 .school-chat-log { display: grid; gap: 12px; max-height: 520px; overflow: auto; padding: 14px; border: 1px solid #d6e2e8; border-radius: 10px; background: #f5f9fb; }
-.school-chat-message { max-width: 88%; padding: 12px 15px; border-radius: 12px; background: #fff; box-shadow: 0 2px 8px #173c5b0d; }
+.school-chat-message { width: min(100%, 880px); max-width: 100%; padding: 14px 17px; border-radius: 12px; background: #fff; box-shadow: 0 2px 8px #173c5b0d; }
 .school-chat-user { justify-self: end; background: #dff1eb; }
 .school-chat-assistant { justify-self: start; }
-.school-chat-message p { margin: 7px 0; white-space: pre-wrap; line-height: 1.6; }
+.school-chat-message p { margin: 8px 0; white-space: pre-wrap; font-size: 1rem; line-height: 1.75; }
 .school-chat-message ul { margin: 4px 0 0; padding-left: 20px; }
 @media (max-width: 760px) {
   .exploration-school-list { grid-template-columns: minmax(0, 1fr); }

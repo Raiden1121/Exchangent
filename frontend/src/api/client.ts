@@ -637,7 +637,18 @@ export interface SchoolDetailResearchProgress {
   total_schools: number
   gaps: Array<string | Record<string, unknown>>
   reused?: boolean
+  updated_at?: string | null
+  activity?: SchoolResearchActivity[]
+  current_activity?: SchoolResearchActivity | null
   topic_outcomes?: Record<string, { field: string; status: string; accepted_source_ids: string[]; usable_fact_ids: string[]; gap_reason?: string | null; updated_at: string }>
+}
+
+export interface SchoolResearchActivity {
+  stage: string
+  status: string
+  detail: string
+  created_at: string
+  updated_at: string
 }
 
 export interface SchoolComparisonTopic {
@@ -669,7 +680,14 @@ export interface SchoolDetailResponse {
   country: string
   region: string | null
   city?: string | null
-  detail_summary?: { status: 'ready' | 'insufficient' | 'failed'; fingerprint: string; sections: Record<string, { text: string; fact_ids: string[] }>; missing_fields: string[] } | null
+  detail_summary?: {
+    status: 'ready' | 'insufficient' | 'failed'
+    fingerprint: string
+    sections: Record<string, { text: string; fact_ids: string[] }>
+    missing_fields: string[]
+    failure_reason?: 'azure_unavailable' | 'generation_failed' | 'validation_failed' | 'no_summary' | null
+    issues?: Record<string, 'not_generated' | 'validation_failed'>
+  } | null
   programs: SchoolDetailProgram[]
   facts: ExplorationSchoolFact[]
   overview: ExplorationSchoolFact[]

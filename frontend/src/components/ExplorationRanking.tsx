@@ -67,6 +67,14 @@ const activeJobStatuses = new Set(['queued', 'running'])
 const POLL_INTERVAL_MS = 3000
 const pendingStarts = new Map<string, ReturnType<typeof startExploration>>()
 
+function canShowSchoolResults(job: ExplorationJobResponse | null, ranking: ExplorationRankingResponse | null,
+  activeJobId: string | null): boolean {
+  return Boolean(activeJobId && job && ranking && job.job_id === activeJobId &&
+    (job.status === 'complete' || job.status === 'partial') &&
+    job.processed_schools >= job.total_schools && ranking.job_id === job.job_id &&
+    ranking.revision >= (job.ranking_revision ?? 0))
+}
+
 function startExplorationOnce(sessionId: string): ReturnType<typeof startExploration> {
   const pending = pendingStarts.get(sessionId)
   if (pending) return pending
@@ -434,7 +442,9 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
           setError(responseError(result.error.kind === 'http' ? result.error.status : null))
         }
       }
-      if (activeJobStatuses.has(progress.data.status)) {
+      if (activeJobStatuses.has(progress.data.status) ||
+        ((progress.data.status === 'complete' || progress.data.status === 'partial') &&
+          !canShowSchoolResults(progress.data, rankingRef.current, activeJobId))) {
         timeout = setTimeout(() => void poll(), POLL_INTERVAL_MS)
       }
     }
@@ -514,7 +524,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
   }
 
   async function confirmSelection() {
-    if (!sessionId || !ranking || !selectedIds.length || savingSelection) return
+    if (!sessionId || retrying || !canShowSchoolResults(job, ranking, jobId) || !ranking || !selectedIds.length || savingSelection) return
     setSavingSelection(true)
     const result = await saveSchoolSelection(sessionId, ranking.selection_version, selectionRevision, selectedIds)
     setSavingSelection(false)
@@ -532,33 +542,42 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
   const rankedSchools = ranking ? (showAll ? ranking.all : ranking.top10) : []
   const unknownSchools = ranking ? (showAllUnknown ? ranking.unknown : ranking.unknown.slice(0, 10)) : []
   const hasAdditionalSchools = Boolean(ranking && ranking.all.length > ranking.top10.length)
-  const isProvisional = Boolean(ranking?.provisional || (job && activeJobStatuses.has(job.status)))
-  const homeRulesMissing = ranking?.ranking_mode === 'preference_exploration' || Boolean(ranking?.home_rules_missing)
-  const outcomesBySchool = new Map(job?.outcomes.map((outcome) => [outcome.school_id, outcome]) ?? [])
+  const currentJob = job?.job_id === jobId ? job : null
+  const currentRanking = ranking?.job_id === jobId ? ranking : null
+  const showSchoolResults = !retrying && canShowSchoolResults(job, ranking, jobId)
+  const isResearching = retrying || Boolean(currentJob && activeJobStatuses.has(currentJob.status))
+  const waitingForFinalRanking = Boolean(!retrying && currentJob &&
+    (currentJob.status === 'complete' || currentJob.status === 'partial') && !showSchoolResults)
+  const homeRulesMissing = currentRanking?.ranking_mode === 'preference_exploration' || Boolean(currentRanking?.home_rules_missing)
+  const outcomesBySchool = new Map(currentJob?.outcomes.map((outcome) => [outcome.school_id, outcome]) ?? [])
 
   return (
     <section className="exploration-ranking-panel" aria-labelledby="exploration-ranking-heading">
       <h2 id="exploration-ranking-heading">學校簡介與選校比較</h2>
-      <p className="exploration-disclaimer">{homeRulesMissing
-        ? ranking?.score_enabled
+      <p className="exploration-disclaimer">{!currentRanking
+        ? '正在整理學校資料，完成後會顯示比較結果。'
+        : homeRulesMissing
+        ? currentRanking.score_enabled
           ? '依 Step 3 已確認偏好整理探索順序；每所學校的本校申請資格仍待公告核對。'
-          : ranking?.preferences.length
+          : currentRanking.preferences.length
             ? '已記錄偏好，但目前沒有足夠資料可比較；先依穩定順序列出學校，本校申請資格仍待核對。'
             : '目前沒有已確認偏好，先依穩定順序列出學校；本校申請資格仍待公告核對。'
-        : ranking?.estimated
+        : currentRanking.estimated
           ? '依學校清單 PDF 初判申請條件，再以 Step 3 已確認偏好估計相對適配程度；估計名次仍需核對實際申請條件。'
           : '先依本校條件初篩，再依已確認偏好比較；仍須核對交換校限制。'}</p>
-      {isProvisional && <p className="provisional-ranking" role="status">探索正在進行，資料與排序會逐校更新。</p>}
+      {isResearching && <p className="provisional-ranking" role="status">全部學校研究結束後，會一起顯示排名與學校介紹。</p>}
+      {waitingForFinalRanking && <p className="provisional-ranking" role="status">正在整理最終排名，完成後會一起顯示學校介紹。</p>}
       {homeRulesMissing && <div className="exploration-home-rules-callout" role="status">
-        <strong>{ranking?.score_enabled ? '偏好探索排序' : '學校清單'} · 本校資格待核對</strong>
-        <p>{ranking?.home_rules_missing
+        <strong>{currentRanking?.score_enabled ? '偏好探索排序' : '學校清單'} · 本校資格待核對</strong>
+        <p>{currentRanking?.home_rules_missing
           ? '缺少申請者所屬大學的交換甄選公告。此順序只比較偏好，不能視為符合申請資格；補充公告後會改為本校條件初排。'
           : '本校交換甄選公告已上傳，但資格條款尚未完成核對。此順序只比較偏好，不能視為符合申請資格；確認條款後會改為本校條件初排。'}</p>
         <button type="button" onClick={onSupplementHomeRules ?? onSupplementHomeFacts}>補充本校資格公告</button>
       </div>}
-      {job && <ProgressSummary job={job} homeRulesMissing={homeRulesMissing} />}
-      {(job?.status === 'partial' || job?.status === 'failed') &&
-        (job.attempt ?? 1) < 5 && <button type="button" className="secondary-button" disabled={retrying}
+      {currentJob && <ProgressSummary job={currentJob} homeRulesMissing={homeRulesMissing} />}
+      {jobId && !currentJob && !starting && <p role="status">正在載入新一輪探索進度…</p>}
+      {(currentJob?.status === 'partial' || currentJob?.status === 'failed') &&
+        (currentJob.attempt ?? 1) < 5 && <button type="button" className="secondary-button" disabled={retrying}
           onClick={() => void retryIncomplete()}>{retrying ? '正在重試…' : '重試未完成的研究'}</button>}
       {starting && <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>}
       {error && <p className="exploration-error" role="alert">{error}</p>}
@@ -580,7 +599,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         })
       }}>{startConflict ? '重新載入排名' : '重新嘗試探索'}</button>}
 
-      {ranking && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
+      {showSchoolResults && ranking && ranking.preferences.length > 0 && <fieldset className="exploration-weights">
         <legend>調整已確認偏好的重要程度</legend>
         <p>使用鍵盤方向鍵或滑桿設定 0–5；調整只重算此排名，不會重新搜尋資料。</p>
         {ranking.preferences.map((preference) => <label key={preference.id}>
@@ -600,7 +619,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         <span className="weight-save-status" role="status">{savingWeights ? '正在保存偏好權重…' : '偏好權重已保存於本次工作階段。'}</span>
       </fieldset>}
 
-      {ranking && <div className="exploration-results">
+      {showSchoolResults && ranking && <div className="exploration-results">
         <div className="exploration-list-heading">
           <h3>{showAll ? `完整清單（${ranking.all.length} 所）` : ranking.score_enabled ? `${ranking.estimated ? '預估' : ''}前 10 名（${ranking.top10.length} 所）` : `學校清單（${ranking.top10.length} 所）`}</h3>
           {hasAdditionalSchools && <button className="secondary-button" type="button" aria-expanded={showAll} onClick={() => setShowAll((value) => !value)}>
@@ -635,7 +654,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
           </li>)}</ul>
         </section>}
       </div>}
-      {ranking && <aside className="exploration-selection-tray" aria-label="已選學校">
+      {showSchoolResults && ranking && <aside className="exploration-selection-tray" aria-label="已選學校">
         <strong>已選 {selectedIds.length}／5</strong>
         <div className="exploration-selected-pills">{selectedIds.map((id) => {
           const school = [...ranking.all, ...ranking.unknown].find((item) => item.school_id === id)

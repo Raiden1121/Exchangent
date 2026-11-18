@@ -11,7 +11,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 
-from exangent.adapters.school_store import SchoolSelectionError, SchoolStore, is_failed_detail_research_job
+from exangent.adapters.school_store import (
+    SchoolSelectionError,
+    SchoolStore,
+    is_failed_detail_research_job,
+)
 from exangent.adapters.store import Store
 from exangent.domain import eligibility
 from exangent.domain.exploration_ranking import SchoolRankingFacts, school_identity_key
@@ -344,7 +348,7 @@ class SchoolDetailService:
     @staticmethod
     def _queued_job_data() -> dict:
         return {"status": "queued", "phase": "queued", "processed_schools": 0,
-                "total_schools": 1, "gaps": []}
+                "total_schools": 1, "gaps": [], "activity": [], "current_activity": None}
 
     def get_selection(self, session_id: str) -> dict:
         candidates = [Candidate.model_validate(row) for row in self.store.get_reviewed_candidates(session_id)]
@@ -411,6 +415,22 @@ class SchoolDetailService:
     def run_research(self, session_id: str, school_id: str, job_id: str) -> dict:
         job = self.school_store.get_detail_research_job(session_id, school_id, job_id)
 
+        def record_activity(stage: str, status: str, detail: str) -> None:
+            current = self.school_store.get_detail_research_job(session_id, school_id, job_id)
+            now = datetime.now(UTC).isoformat()
+            history = list(current.get("activity") or [])
+            event = {"stage": stage, "status": status, "detail": detail,
+                     "created_at": now, "updated_at": now}
+            if history and history[-1].get("stage") == stage:
+                event["created_at"] = history[-1].get("created_at", now)
+                history[-1] = event
+            else:
+                history.append(event)
+            self.school_store.update_detail_research_job(
+                session_id, school_id, job_id,
+                {"activity": history[-80:], "current_activity": event},
+            )
+
         def current_candidates() -> list[Candidate]:
             try:
                 candidates = self._selected_school(session_id, school_id)[1]
@@ -428,6 +448,7 @@ class SchoolDetailService:
             representative = candidates[0]
             identity = make_school_identity(representative.country, representative.name)
             research_id = identity.identity_key or school_id
+            record_activity("prepare", "complete", "已確認選校版本，開始整理學校資料。")
 
             def update_topic(field: str, status: str, outcome: dict | None = None) -> None:
                 current = self.school_store.get_detail_research_job(session_id, school_id, job_id)
@@ -439,19 +460,55 @@ class SchoolDetailService:
                     {"phase": field, "topic_status": status, "topic_outcomes": topic_outcomes},
                 )
 
-            result = (self.researcher(representative, research_id, update_topic)
+            result = (self.researcher(representative, research_id, update_topic, record_activity)
                       if isinstance(self.researcher, DeepSchoolResearcher)
                       else self.researcher(representative, research_id))
             researched = SchoolRankingFacts.model_validate(result)
             current_candidates()
             self._persist_research_result(researched)
             _, _, _, summary_facts = self._information_for_school(representative, candidates)
-            self.summary_service.summarize_detail(
+            record_activity("summary", "running", "正在依已核對資料整理中文摘要。")
+            summary = self.summary_service.summarize_detail(
                 school_id, representative.name, summary_facts
             )
+            summary_messages = {
+                "azure_unavailable": "Azure LLM 尚未設定或暫時無法使用，未產生中文摘要。",
+                "generation_failed": "LLM 摘要生成失敗，尚未產生中文說明。",
+                "validation_failed": "LLM 已回覆，但摘要未通過來源核對，暫不顯示。",
+                "no_summary": "LLM 未產生可用的中文摘要。",
+            }
+            issue_labels = {
+                "overview": "學校介紹", "programs": "交換方案", "courses": "課程",
+                "housing": "住宿", "living_cost": "生活費", "transport": "交通",
+                "student_life": "學生生活", "support_services": "學生支援",
+            }
+            if summary.status == "insufficient":
+                summary_status = "missing"
+                summary_message = "目前沒有足夠可引用的來源，尚無法產生中文摘要。"
+            elif summary.status == "failed":
+                summary_status = "failed"
+                summary_message = summary_messages.get(
+                    summary.failure_reason, "LLM 中文摘要整理失敗，尚未產生可引用的說明。"
+                )
+            elif summary.issues:
+                summary_status = "missing"
+                missing_topics = "、".join(
+                    issue_labels.get(field, field) for field in summary.issues
+                )
+                summary_message = (
+                    f"已找到來源，但以下主題未產生通過核對的中文摘要：{missing_topics}。"
+                )
+            else:
+                summary_status = "complete"
+                summary_message = "已依核對來源整理中文摘要。"
+            record_activity("summary", summary_status, summary_message)
             gaps = list(getattr(researched, "gaps", []))
+            if summary.status != "ready" or summary.issues:
+                gaps.append(summary_message)
             if not getattr(researched, "facts", []):
                 gaps.append("目前沒有可引用的深入介紹資料。")
+            record_activity("result", "partial" if gaps else "complete",
+                            "已整理學校資料，部分主題仍有缺口。" if gaps else "已完成學校資料整理。")
             return self.school_store.update_detail_research_job(
                 session_id,
                 school_id,
@@ -465,11 +522,13 @@ class SchoolDetailService:
             )
         except _DetailSelectionChanged:
             logger.info("Detail research selection changed for school %s", school_id)
+            record_activity("result", "failed", "選校或資料版本已變更，本輪研究已停止。")
             return self.school_store.update_detail_research_job(
                 session_id, school_id, job_id, {"status": "stale", "phase": "stale"}
             )
         except Exception as exc:
             logger.exception("Detail research failed for school %s", school_id)
+            record_activity("result", "failed", f"深入研究失敗：{type(exc).__name__}。")
             return self.school_store.update_detail_research_job(
                 session_id,
                 school_id,
@@ -618,7 +677,7 @@ class SchoolDetailService:
             return self._job_response(job)
         job = self.school_store.latest_detail_research_job(session_id, school_id)
         if job is not None:
-            if version_key != job["version_key"]:
+            if version_key != job["version_key"] and job.get("status") != "stale":
                 job = self.school_store.update_detail_research_job(
                     session_id, school_id, job["job_id"], {"status": "stale", "phase": "stale"}
                 )
@@ -739,7 +798,7 @@ class SchoolDetailService:
             key: job.get(key)
             for key in (
                 "job_id", "school_id", "status", "phase", "topic_status", "topic_outcomes",
-                "processed_schools", "total_schools", "gaps"
+                "processed_schools", "total_schools", "gaps", "activity", "current_activity", "updated_at"
             )
         } | {"reused": reused}
         if is_failed_detail_research_job(job):

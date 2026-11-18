@@ -3,10 +3,6 @@ from hashlib import sha256
 from io import BytesIO
 
 import pytest
-from fastapi.testclient import TestClient
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-
 from exangent.adapters.official_pdf_reader import OfficialPdfDocument, OfficialPdfPage
 from exangent.adapters.page_reader import PageReadError
 from exangent.adapters.school_store import SchoolSelectionError, SchoolStore
@@ -33,6 +29,10 @@ from exangent.services.retrieval import RetrievalService
 from exangent.services.school_answering import SchoolAnsweringService
 from exangent.services.school_detail import SchoolDetailError, SchoolDetailService
 from exangent.services.school_information import SchoolInformationService
+from exangent.services.school_summary import SchoolSummaryService
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 
 def _home_rule() -> Requirement:
@@ -75,6 +75,7 @@ def seed_session(
     names: list[str],
     *,
     host_requirement: Requirement | None = None,
+    language_text: str = "",
 ) -> tuple[str, list[Candidate]]:
     session_id = store.create_session()
     state = AdvisorState(
@@ -92,6 +93,7 @@ def seed_session(
             name=name,
             country="France",
             program=f"Exchange program {index}",
+            language_text=language_text,
             document_id=document["id"],
             source_page=index + 1,
             source_filename="partners.pdf",
@@ -141,6 +143,104 @@ def save_fact(school_store: SchoolStore, country: str, name: str, value: str) ->
     school_store.save_school_information(source, [fact])
 
 
+def test_detail_uses_still_cited_step4_introduction_when_detail_summary_is_missing(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    canonical = make_school_identity("France", candidates[0].name).identity_key
+    assert canonical
+    source = SchoolSource(
+        source_id="campus-source", source_type="general_web", school_id=canonical,
+        school_name=candidates[0].name, country="France", url="https://lille.example.edu/campus",
+        title="Campus", content_hash="a" * 64, observed_at=date(2026, 11, 17),
+    )
+    overview = SchoolFact(
+        id="campus-fact", school_id=canonical, field="overview",
+        value="University of Lille has a city campus.", excerpt="University of Lille has a city campus.",
+        source_id=source.source_id, source_type="general_web", source_title=source.title,
+        source_url=source.url, content_hash=source.content_hash or "",
+        observed_at=date(2026, 11, 17),
+    )
+    school_store.save_school_information(source, [overview])
+
+    class Generator:
+        def summarize(self, _school_name, _facts):
+            return {"sentences": [{"text": "該校設有市區校園。", "fact_ids": [overview.id]}]}
+
+    summaries = SchoolSummaryService(school_store, generator=Generator())
+    summaries.summarize(canonical, candidates[0].name, [overview])
+    detail = SchoolDetailService(store, school_store, researcher=EmptyResearcher(),
+                                 summary_service=summaries).get_detail(session_id, school_id)
+
+    assert detail["detail_summary"]["sections"]["overview"]["text"] == "該校設有市區校園。"
+
+
+def test_research_summarizes_saved_reference_facts_shown_in_detail(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    canonical = make_school_identity("France", candidates[0].name).identity_key
+    assert canonical
+    source = SchoolSource(
+        source_id="housing-source", source_type="general_web", school_id=canonical,
+        school_name=candidates[0].name, country="France", url="https://lille.example.edu/housing",
+        title="Housing", content_hash="a" * 64, observed_at=date(2026, 11, 17),
+    )
+    housing = SchoolFact(
+        id="housing-fact", school_id=canonical, field="housing",
+        value="The housing office lists roommate options.",
+        excerpt="The housing office lists roommate options.",
+        source_id=source.source_id, source_type="general_web", source_title=source.title,
+        source_url=source.url, content_hash=source.content_hash or "",
+        observed_at=date(2026, 11, 17),
+    )
+    school_store.save_school_information(source, [housing])
+
+    class Generator:
+        def summarize_detail(self, _school_name, facts):
+            assert [item.id for item in facts] == [housing.id]
+            return {"sections": [{"field": "housing", "text": "來源提到住宿辦公室提供合租選項。", "fact_ids": [housing.id]}]}
+
+    service = SchoolDetailService(store, school_store, researcher=EmptyResearcher(),
+                                  summary_service=SchoolSummaryService(school_store, generator=Generator()))
+    job = service.start_research(session_id, school_id)
+    service.run_research(session_id, school_id, job["job_id"])
+    detail = service.get_detail(session_id, school_id)
+
+    assert detail["housing"][0]["status"] == "stale"
+    assert detail["detail_summary"]["sections"]["housing"]["text"] == "來源提到住宿辦公室提供合租選項。"
+
+
+def test_detail_uses_home_pdf_language_in_cited_chinese_program_explanation(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    language = "Minimum of B1 level of French, B2 and above recommended. Some units may require a higher level."
+    session_id, candidates = seed_session(store, ["University of Lille"], language_text=language)
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+
+    class Generator:
+        def summarize_detail(self, _school_name, facts):
+            program = next(item for item in facts if item.field == "programs")
+            assert program.value.find(language) >= 0
+            return {"sections": [{"field": "programs", "text": "交換方案的法語條件至少為 B1，建議達 B2；部分單位可能要求更高程度。",
+                                  "fact_ids": [program.id]}]}
+
+    service = SchoolDetailService(store, school_store, researcher=EmptyResearcher(),
+                                  summary_service=SchoolSummaryService(school_store, generator=Generator()))
+    job = service.start_research(session_id, school_id)
+    service.run_research(session_id, school_id, job["job_id"])
+    detail = service.get_detail(session_id, school_id)
+
+    program_fact = next(item for item in detail["facts"] if item["field"] == "programs")
+    assert program_fact["source_id"].startswith("home-row:")
+    assert detail["detail_summary"]["sections"]["programs"]["fact_ids"] == [program_fact["id"]]
+
+
 class EmptyResearcher:
     def __call__(self, _candidate: Candidate, _school_id: str) -> SchoolRankingFacts:
         return SchoolRankingFacts(gaps=["No additional school facts in this fixed fixture."])
@@ -186,7 +286,7 @@ def test_new_exploration_version_can_replace_old_shortlist_without_resetting_use
         school_store.save_detail_selection(session_id, "selection-v2", 1, keys[2:6])
 
 
-def test_deep_research_uses_separate_topic_queries_and_reuses_same_day_attempts(tmp_path):
+def test_deep_research_uses_separate_topic_queries_and_retries_missing_topics(tmp_path):
     store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
     school_store = SchoolStore(store.db_path)
     _session_id, candidates = seed_session(store, ["University of Lille"])
@@ -208,10 +308,55 @@ def test_deep_research_uses_separate_topic_queries_and_reuses_same_day_attempts(
     assert school_id
     researcher(candidates[0], school_id)
     researcher(candidates[0], school_id)
-    assert len(search.calls) == 6
+    assert len(search.calls) == 16
+    assert any("exchange university overview" in query for query in search.calls)
+    assert any("student life clubs campus" in query for query in search.calls)
     assert any("course catalogue" in query for query in search.calls)
     assert any("accommodation" in query for query in search.calls)
     assert any("student support" in query for query in search.calls)
+
+
+@pytest.mark.parametrize(("candidate_name", "english_name", "site_name"), [
+    ("紐約州立大學奧斯威格分校 ( 自費 )", "State University of New York Oswego", "SUNY Oswego"),
+    ("亞利桑那大學(自費)", "University of Arizona ( UA )", "University of Arizona"),
+])
+def test_deep_research_accepts_verified_official_short_name_and_parenthetical_alias(
+    tmp_path, candidate_name, english_name, site_name,
+):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    _session_id, candidates = seed_session(store, ["SUNY example"])
+    candidate = candidates[0].model_copy(update={
+        "name": candidate_name,
+        "raw_cells": {"學校(英文)": english_name},
+    })
+    class Search:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query):
+            self.queries.append(query)
+            return ([{"url": "https://school.example.edu/about", "title": site_name}]
+                    if "overview" in query else [])
+    class Reader:
+        def read(self, url):
+            return {"final_url": url, "title": site_name,
+                    "text": f"{site_name} is a public university with an exchange program."}
+    class Extractor:
+        def extract_topic(self, text, _name, _source, field):
+            return [{"field": "overview", "value": "public university",
+                     "excerpt": f"{site_name} is a public university with an exchange program."}] if field == "overview" else []
+    info = SchoolInformationService(school_store, extractor=Extractor(), page_reader=Reader(),
+                                    today=date(2026, 11, 18))
+    school_id = school_identity_key(candidate)
+    search = Search()
+    DeepSchoolResearcher(school_store, introduction=lambda *_args: SchoolRankingFacts(),
+                         information_service=info, web_searcher=search, today=date(2026, 11, 18))(
+        candidate, school_id)
+    assert any(fact.field == "overview" and fact.status == "usable"
+               for fact in info.get_intro_facts(school_id).facts)
+    if site_name == "University of Arizona":
+        assert all("( UA )" not in query for query in search.queries)
 
 
 def test_deep_topic_does_not_claim_courses_from_an_overview_page(tmp_path):
@@ -731,6 +876,222 @@ def test_detail_research_is_idempotent_and_exposes_partial_progress(tmp_path):
     assert researcher.calls == 1
 
 
+def test_step_four_completion_does_not_mark_unstarted_detail_research_complete(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.create_exploration_job(session_id, "step-four-version", {
+        "status": "complete", "phase": "complete", "processed_schools": 1,
+        "total_schools": 1, "outcomes": [{"school_id": school_id, "status": "complete"}],
+    })
+
+    progress = SchoolDetailService(store, school_store).get_detail(session_id, school_id)["research_progress"]
+
+    assert progress["status"] == "not_started"
+    assert progress.get("job_id") is None
+
+
+def test_detail_progress_exposes_saved_topic_outcomes(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    service = SchoolDetailService(store, school_store)
+    job = service.start_research(session_id, school_id)
+    school_store.update_detail_research_job(session_id, school_id, job["job_id"], {
+        "status": "running", "phase": "courses", "topic_status": "usable",
+        "topic_outcomes": {"courses": {
+            "field": "courses", "status": "usable", "accepted_source_ids": ["course-source"],
+            "usable_fact_ids": ["course-fact"], "gap_reason": None,
+            "updated_at": "2026-11-18T00:00:00Z",
+        }},
+    })
+
+    progress = service.get_detail(session_id, school_id)["research_progress"]
+
+    assert progress["status"] == "running"
+    assert progress["topic_outcomes"]["courses"]["accepted_source_ids"] == ["course-source"]
+
+
+def test_failed_detail_job_retries_without_restarting_complete_school(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon"])
+    school_ids = [school_identity_key(candidate) for candidate in candidates]
+    school_store.save_detail_selection(session_id, "selection-v1", 0, school_ids)
+    jobs = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, "detail-v1", {"status": "queued", "phase": "queued", "gaps": []})
+        for school_id in school_ids
+    ])
+    school_store.update_detail_research_job(session_id, school_ids[0], jobs[0][0]["job_id"], {
+        "status": "complete", "phase": "complete",
+    })
+    school_store.update_detail_research_job(session_id, school_ids[1], jobs[1][0]["job_id"], {
+        "status": "failed", "phase": "complete", "gaps": ["previous error"],
+        "topic_outcomes": {"courses": {"status": "failed"}},
+    })
+
+    retried = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, "detail-v1", {"status": "queued", "phase": "queued", "gaps": []})
+        for school_id in school_ids
+    ])
+
+    assert retried[0][0]["job_id"] == jobs[0][0]["job_id"]
+    assert retried[0][0]["status"] == "complete" and retried[0][1] is False
+    assert retried[1][0]["job_id"] == jobs[1][0]["job_id"]
+    assert retried[1][0]["status"] == "queued" and retried[1][1] is True
+    assert retried[1][0]["gaps"] == []
+    assert retried[1][0].get("topic_outcomes") == {}
+
+
+def test_unhandled_research_error_marks_school_failed_instead_of_partial(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+
+    class FailingResearcher:
+        def __call__(self, _candidate, _school_id):
+            raise RuntimeError("search unavailable")
+
+    service = SchoolDetailService(store, school_store, researcher=FailingResearcher())
+    job = service.start_research(session_id, school_id)
+
+    result = service.run_research(session_id, school_id, job["job_id"])
+
+    assert result["status"] == "failed"
+    assert service.get_detail(session_id, school_id)["research_progress"]["status"] == "failed"
+
+
+def test_post_claim_school_change_marks_detail_job_stale(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    service = SchoolDetailService(store, school_store)
+    job = service.start_research(session_id, school_id)
+    original = service._selected_school
+    calls = 0
+
+    def changed_selection(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise SchoolDetailError("school is not selected in this session", 404)
+        return original(*args)
+
+    monkeypatch.setattr(service, "_selected_school", changed_selection)
+    result = service.run_research(session_id, school_id, job["job_id"])
+
+    assert result["status"] == "stale"
+    assert school_store.get_detail_research_job(session_id, school_id, job["job_id"])["status"] == "stale"
+
+
+def test_unexpected_research_exception_does_not_leave_detail_job_running(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+
+    class FailingResearcher:
+        def __call__(self, _candidate, _school_id):
+            raise KeyError("unexpected research shape")
+
+    service = SchoolDetailService(store, school_store, researcher=FailingResearcher())
+    job = service.start_research(session_id, school_id)
+    result = service.run_research(session_id, school_id, job["job_id"])
+
+    assert result["status"] == "failed"
+    assert school_store.get_detail_research_job(session_id, school_id, job["job_id"])["status"] == "failed"
+
+
+def test_version_change_during_research_marks_detail_job_stale(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    service = SchoolDetailService(store, school_store, researcher=lambda *_args: SchoolRankingFacts())
+    job = service.start_research(session_id, school_id)
+    original = service._version_key
+    calls = 0
+
+    def changing_version(*args):
+        nonlocal calls
+        calls += 1
+        return original(*args) if calls < 3 else "changed-version"
+
+    monkeypatch.setattr(service, "_version_key", changing_version)
+    result = service.run_research(session_id, school_id, job["job_id"])
+
+    assert result["status"] == "stale"
+    assert school_store.get_detail_research_job(session_id, school_id, job["job_id"])["status"] == "stale"
+
+
+def test_detail_progress_uses_current_version_when_an_older_version_is_restored(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    service = SchoolDetailService(store, school_store)
+    first = service.start_research(session_id, school_id)
+    school_store.update_detail_research_job(session_id, school_id, first["job_id"], {"status": "complete"})
+
+    monkeypatch.setattr("exangent.services.school_detail.DETAIL_SUMMARY_VERSION", 999)
+    second = service.start_research(session_id, school_id)
+    school_store.update_detail_research_job(session_id, school_id, second["job_id"], {"status": "complete"})
+    monkeypatch.undo()
+
+    progress = service.get_detail(session_id, school_id)["research_progress"]
+
+    assert progress["job_id"] == first["job_id"]
+    assert progress["status"] == "complete"
+
+
+def test_batch_requeues_stale_job_for_the_same_version(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    first = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, "detail-v1", {"status": "queued", "phase": "queued", "gaps": []}),
+    ])[0][0]
+    school_store.update_detail_research_job(session_id, school_id, first["job_id"], {"status": "stale"})
+
+    retried, created = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, "detail-v1", {"status": "queued", "phase": "queued", "gaps": []}),
+    ])[0]
+
+    assert retried["job_id"] == first["job_id"]
+    assert retried["status"] == "queued"
+    assert created is True
+
+
+def test_legacy_partial_exception_is_treated_as_failed_and_retried(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    service = SchoolDetailService(store, school_store)
+    version_key = service._version_key(session_id, school_id, candidates)
+    job = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, version_key, {"status": "queued", "phase": "queued", "gaps": []}),
+    ])[0][0]
+    school_store.update_detail_research_job(session_id, school_id, job["job_id"], {
+        "status": "partial", "phase": "complete", "gaps": ["深入研究失敗：RuntimeError。"],
+    })
+
+    progress = service.get_detail(session_id, school_id)["research_progress"]
+    retried, created = school_store.create_detail_research_jobs_batch(session_id, "selection-v1", [
+        (school_id, version_key, {"status": "queued", "phase": "queued", "gaps": []}),
+    ])[0]
+
+    assert progress["status"] == "failed"
+    assert retried["status"] == "queued" and created is True
+
+
 def test_comparison_uses_only_started_shortlist_and_tracks_evidence_version(tmp_path):
     store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
     school_store = SchoolStore(store.db_path)
@@ -761,7 +1122,7 @@ def test_comparison_uses_only_started_shortlist_and_tracks_evidence_version(tmp_
     after = service.get_comparison(session_id)
     assert after["schools"][0]["topics"]["courses"]["status"] == "available"
     assert after["schools"][0]["topics"]["courses"]["source_ids"] == ["new-course"]
-    assert after["schools"][0]["topics"]["courses"]["summary"] == "已找到可核對的課程資料；中文摘要待補。"
+    assert after["schools"][0]["topics"]["courses"]["summary"] == "已找到課程來源，中文說明暫時未完成；請查看來源。"
     assert after["schools"][0]["data_version"] != original_version
     assert after["schools"][1]["data_version"] == before["schools"][1]["data_version"]
 

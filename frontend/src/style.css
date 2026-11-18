@@ -548,10 +548,22 @@ a:hover { color: #0c405f; }
 .school-research-progress progress { width: 100%; height: 12px; accent-color: #3455a5; }
 .school-research-partial, .school-research-failed { border-color: #e7d39e; background: #fffaf0; }
 .school-topic-outcomes { display: flex; flex-wrap: wrap; gap: 6px 15px; margin: 0; padding-left: 22px; font-size: .9rem; }
+.school-research-overview-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.school-research-overview-heading h2 { margin: 0; font-size: 1.1rem; }
+.school-research-schools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.school-research-school { min-width: 0; padding: 10px 12px; border: 1px solid #c6dbe4; border-radius: 9px; background: #fff; }
+.school-research-school summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; cursor: pointer; font-weight: 750; }
+.school-research-school summary:focus-visible { outline: 3px solid #de793d; outline-offset: 3px; }
+.school-research-school p { margin: 8px 0 0; color: #52677a; }
+.school-research-school .school-topic-outcomes { display: grid; gap: 5px; margin-top: 9px; }
+.school-research-stage-count { color: #52677a; font-size: .85rem; font-weight: 500; }
+.school-comparison-pending { color: #5d7081; background: #f7f9fb; }
 .school-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 14px; min-width: 0; }
 .school-detail-section, .school-questions { display: grid; gap: 10px; min-width: 0; padding: 15px; border: 1px solid #d7deea; border-radius: 13px; background: white; overflow-wrap: anywhere; }
 .school-detail-section h3, .school-questions h3 { margin: 0; }
 .school-detail-section > p, .school-questions > p { margin: 0; }
+.school-detail-preferences ul { display: grid; gap: 9px; margin: 0; padding-left: 22px; }
+.school-detail-preferences small { display: block; color: #52677a; }
 .school-detail-highlight { align-content: start; background: #fbfdff; }
 .school-detail-highlight > p { color: #203c55; font-size: 1rem; line-height: 1.7; }
 .school-detail-citations { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: .82rem; color: #5c6d83; overflow-wrap: anywhere; }
@@ -664,6 +676,7 @@ a:hover { color: #0c405f; }
 .school-answer-citations li { min-width: 0; }
 @media (max-width: 700px) {
   .school-detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .school-research-schools { grid-template-columns: minmax(0, 1fr); }
   .school-detail-evidence .school-detail-fact-list { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 480px) {

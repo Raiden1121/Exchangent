@@ -24,22 +24,26 @@ from exangent.domain.source_trust import host_page_relevant, is_usable_host_url
 from exangent.services.exploration import SelectedSchoolResearcher
 from exangent.services.school_information import SchoolInformationService
 
-DETAIL_RESEARCH_VERSION = 2
+DETAIL_RESEARCH_VERSION = 3
 TOPIC_QUERIES = (
+    ("overview", "exchange university overview campus academic profile"),
     ("courses", "incoming exchange course catalogue ECTS language"),
     ("programs", "international exchange application requirements semester"),
     ("housing", "international student dormitory accommodation rent"),
     ("living_cost", "student monthly living budget rent food transport"),
     ("transport", "campus public transport student travel"),
     ("support_services", "international student support orientation visa"),
+    ("student_life", "student life clubs campus activities"),
 )
 TOPIC_PAGE_HINTS = {
+    "overview": r"(?i)\b(?:university|campus|history|about us)\b|大學|校園|簡介",
     "courses": r"(?i)\b(?:courses?|modules?|ects|curriculum)\b|課程|學分",
     "programs": r"(?i)\b(?:exchange|erasmus|mobility|application)\b|交換|申請",
     "housing": r"(?i)\b(?:housing|dorm|accommodation|rent)\b|住宿|宿舍|房租",
     "living_cost": r"(?i)\b(?:budget|living cost|expenses|rent)\b|生活費|預算|房租",
     "transport": r"(?i)\b(?:transport|transit|bus|train)\b|交通|公車|火車",
     "support_services": r"(?i)\b(?:support|orientation|visa|counselling)\b|支援|輔導|簽證",
+    "student_life": r"(?i)\b(?:student life|clubs?|activities|societies)\b|學生生活|社團|活動",
 }
 
 
@@ -68,8 +72,9 @@ class DeepSchoolResearcher:
     def __call__(self, candidate: Candidate, school_id: str,
                  progress: Callable[[str, str, dict | None], None] | None = None) -> SchoolRankingFacts:
         intro = self.introduction(candidate, school_id)
-        aliases = SelectedSchoolResearcher._candidate_aliases(candidate)
+        aliases = self._search_aliases(SelectedSchoolResearcher._candidate_aliases(candidate))
         search_name = aliases[1] if len(aliases) > 1 else candidate.name
+        search_name = re.sub(r"\s*\(\s*[A-Z]{2,8}\s*\)\s*$", "", search_name).strip()
         gaps = list(intro.gaps)
         verified_hosts = {
             (urlsplit(source.url).hostname or "").casefold()
@@ -166,13 +171,13 @@ class DeepSchoolResearcher:
                     continue
                 if len(accepted_ids) >= 2:
                     break
-            if not source_errors and not self.school_store.has_retryable_school_information_gap(school_id):
-                self.school_store.record_public_search_attempt(
-                    attempt_key, self.today, pipeline_version=DETAIL_RESEARCH_VERSION
-                )
             latest = self.information_service.get_intro_facts(school_id)
             all_usable = [fact for fact in latest.facts if fact.field == field and fact.status == "usable"]
             stale = [fact for fact in latest.facts if fact.field == field and fact.status == "stale"]
+            if all_usable and not source_errors and not self.school_store.has_retryable_school_information_gap(school_id):
+                self.school_store.record_public_search_attempt(
+                    attempt_key, self.today, pipeline_version=DETAIL_RESEARCH_VERSION
+                )
             status = "usable" if all_usable else "partial" if stale else "failed" if source_errors else "missing"
             gap_reason = None if all_usable else "只找到過期資料。" if stale else source_errors[0] if source_errors else "尚無可核對的本主題資料。"
             if source_errors:
@@ -193,3 +198,22 @@ class DeepSchoolResearcher:
             exchange_rates=intro.exchange_rates, city=intro.city,
             gaps=list(dict.fromkeys(gaps)), warnings=list(dict.fromkeys([*intro.warnings, *current.warnings])),
         )
+
+    @staticmethod
+    def _search_aliases(aliases: list[str]) -> list[str]:
+        """Add name forms printed on official sites without dropping the reviewed name."""
+        expanded = list(aliases)
+        for alias in aliases:
+            if not re.search(r"[A-Za-z]", alias):
+                continue
+            plain = re.sub(r"\s*\(\s*[A-Z]{2,8}\s*\)\s*$", "", alias).strip()
+            if plain != alias and len(plain.split()) >= 2:
+                expanded.append(plain)
+            words = re.findall(r"[A-Za-z]+", plain)
+            if (len(words) >= 5 and len(words[-1]) >= 5
+                    and any(word.casefold() in {"university", "college", "institute"} for word in words[:-1])):
+                acronym = "".join(word[0].upper() for word in words[:-1]
+                                  if word.casefold() not in {"of", "the", "and", "for", "at"})
+                if 3 <= len(acronym) <= 6:
+                    expanded.append(f"{acronym} {words[-1]}")
+        return list(dict.fromkeys(expanded))

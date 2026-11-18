@@ -735,8 +735,10 @@ class ExplorationService:
                 summary_school_id = make_school_identity(
                     representative.candidate.country, representative.candidate.name
                 ).identity_key or school_id
-                reused = self.summary_service.lookup(
-                    summary_school_id, facts_by_school[school_id].facts
+                reused = self.school_store.get_school_summary(
+                    summary_school_id,
+                    self.summary_service.fingerprint(facts_by_school[school_id].facts),
+                    SUMMARY_VERSION,
                 ) is not None
                 summary = self.summary_service.summarize(
                     summary_school_id, representative.candidate.name, facts_by_school[school_id].facts
@@ -1571,7 +1573,7 @@ class ExplorationService:
                 outcome = outcomes.get(school["school_id"], {})
                 school["summary_status"] = outcome.get("summary_status", "pending")
                 school["summary"] = None
-                if outcome.get("summary_status") in {"ready", "insufficient"}:
+                if outcome.get("summary_status") in {"ready", "insufficient", "failed"}:
                     try:
                         summary_school_id = make_school_identity(
                             school["country"], school["school_name"]
@@ -1579,9 +1581,11 @@ class ExplorationService:
                         summary = self.summary_service.lookup(
                             summary_school_id,
                             [SchoolFact.model_validate(fact) for fact in school.get("facts", [])],
+                            school_name=school["school_name"],
                         )
                         if summary is not None:
                             school["summary"] = summary.model_dump(mode="json")
+                            school["summary_status"] = summary.status
                     except (ValueError, sqlite3.Error):
                         school["summary_status"] = "failed"
         return ranking

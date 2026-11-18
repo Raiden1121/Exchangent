@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { SchoolDetail } from '../src/components/SchoolDetail'
+import { SchoolComparison } from '../src/components/SchoolComparison'
+import type { SchoolComparisonResponse, SchoolDetailResearchProgress } from '../src/api/client'
 
 const source = { source_id: 'source-overview', source_type: 'general_web', title: 'University official page',
   url: 'https://university.example.edu/about', page_number: null, observed_at: '2026-11-17', document_year: '2026' }
@@ -31,16 +33,26 @@ function detail(schoolId = 'school-1', overrides: Record<string, unknown> = {}) 
 function response(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
-function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: Record<string, unknown[]> = {}) {
+function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: Record<string, unknown[]> = {}, options: { batchFailures?: number; selectionFailures?: number; delayedMessageSchoolId?: string; delayedMessageResponse?: Promise<Response>; rankingSchools?: unknown[]; rankingVersion?: string } = {}) {
   const calls: Array<{ url: string; method: string; body: unknown }> = []
+  let remainingBatchFailures = options.batchFailures ?? 0
+  let remainingSelectionFailures = options.selectionFailures ?? 0
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input), method = init?.method ?? 'GET'
     const body = init?.body ? JSON.parse(String(init.body)) : null
     calls.push({ url, method, body })
-    if (url.endsWith('/selection')) return response({ selection_version: 'selection-1', revision: 1,
+    if (url.endsWith('/ranking')) return response({ selection_version: options.rankingVersion ?? 'selection-1', status: 'complete',
+      all: options.rankingSchools ?? [], unknown: [], ineligible: [] })
+    if (url.endsWith('/selection')) {
+      if (remainingSelectionFailures > 0) { remainingSelectionFailures--; return response({ detail: 'temporarily unavailable' }, 503) }
+      return response({ selection_version: 'selection-1', revision: 1,
       school_ids: Object.keys(details), schools: Object.entries(details).map(([school_id, item]) => ({ school_id, school_name: item.school_name })),
       researched_school_ids: Object.keys(details), remaining_slots: 5 - Object.keys(details).length })
-    if (url.endsWith('/research-batch')) return response({ selection: {}, jobs: Object.keys(details).map((id) => ({ job_id: `job-${id}`, school_id: id, status: 'complete' })), max_concurrency: 2 }, 202)
+    }
+    if (url.endsWith('/research-batch')) {
+      if (remainingBatchFailures > 0) { remainingBatchFailures--; return response({ detail: 'temporarily unavailable' }, 503) }
+      return response({ selection: {}, jobs: Object.keys(details).map((id) => ({ job_id: `job-${id}`, school_id: id, status: 'complete' })), max_concurrency: 2 }, 202)
+    }
     if (url.endsWith('/comparison')) return response({ selection_version: 'selection-1', schools: Object.entries(details).map(([school_id, item]) => ({
       school_id, school_name: item.school_name, country: item.country, city: item.city, data_version: `version-${school_id}`,
       home_status: 'unknown', host_status: 'not_checked', research_progress: item.research_progress,
@@ -56,6 +68,7 @@ function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: 
     const id = Object.keys(details).find((item) => url.includes(`/schools/${item}`))
     if (!id) throw new Error(`Unexpected ${method} ${url}`)
     if (url.endsWith('/messages') && method === 'GET') return response({ school_id: id, data_version: 'version-1', messages: histories[id] ?? [] })
+    if (url.endsWith('/messages') && method === 'POST' && id === options.delayedMessageSchoolId) return options.delayedMessageResponse!
     if (url.endsWith('/messages') && method === 'POST') return response({ school_id: id, data_version: 'version-1', messages: [
       { id: `${id}-q`, role: 'user', text: body.question, created_at: '2026-11-17T00:00:00Z' },
       { id: `${id}-a`, role: 'assistant', text: '已核對該校資料。[1]', citations: [{ evidence_id: 'evidence-1', label: 1, source_id: 'source-overview', title: source.title, excerpt: 'Original', kind: 'school_information' }], created_at: '2026-11-17T00:00:01Z' },
@@ -67,11 +80,235 @@ function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: 
 }
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
+function comparisonRow(schoolId: string, status: SchoolDetailResearchProgress['status']): SchoolComparisonResponse['schools'][number] {
+  return {
+    school_id: schoolId, school_name: schoolId, country: 'France', city: 'Lille',
+    data_version: 'version-1', home_status: 'pass', host_status: 'not_checked',
+    source_index: { 'private-source': 1 },
+    research_progress: { status, phase: 'courses', processed_schools: 0, total_schools: 1, gaps: [] },
+    topics: {
+      courses: { status: 'available', summary: 'Private course detail', reason: null, source_ids: ['private-source'] },
+      housing: { status: 'missing', summary: null, reason: '尚無住宿資料', source_ids: [] },
+      living_cost: { status: 'available', summary: 'EUR 900–1200／月', reason: null, source_ids: ['private-source'],
+        monthly_budget: { status: 'comparable', currency: 'EUR', lower: '900', upper: '1200', reason: 'school estimate', source_id: 'private-source', document_year: null } },
+    },
+  }
+}
+
+it('keeps unfinished comparison rows as status only, including rows not yet returned by the API', () => {
+  const comparison: SchoolComparisonResponse = { selection_version: 'selection-1', schools: [
+    comparisonRow('finished-school', 'complete'), comparisonRow('running-school', 'running'),
+    comparisonRow('stale-school', 'stale'), comparisonRow('failed-school', 'failed'),
+  ] }
+  const selectedSchools = ['finished-school', 'running-school', 'stale-school', 'failed-school', 'waiting-school']
+    .map((school_id) => ({ school_id, school_name: school_id }))
+  render(<SchoolComparison comparison={comparison} selectedSchools={selectedSchools}
+    selectedSchoolId="running-school" onSelect={vi.fn()} onSourceSelect={vi.fn()} />)
+
+  const table = screen.getByRole('table')
+  expect(within(table).getAllByRole('row')).toHaveLength(6)
+  expect(within(table).getByRole('row', { name: /finished-school/ }).textContent).toContain('Private course detail')
+  for (const schoolId of ['running-school', 'stale-school', 'failed-school', 'waiting-school']) {
+    const row = within(table).getByRole('row', { name: new RegExp(schoolId) })
+    expect(row.textContent).not.toContain('Private course detail')
+    expect(row.textContent).not.toContain('EUR 900')
+    expect(row.textContent).not.toContain('本校條件初步符合')
+    expect(within(row).queryByRole('link')).toBeNull()
+  }
+})
+
+it('shows the completed parts of a partial comparison row', () => {
+  const comparison: SchoolComparisonResponse = { selection_version: 'selection-1', schools: [comparisonRow('partial-school', 'partial')] }
+  render(<SchoolComparison comparison={comparison} selectedSchools={[{ school_id: 'partial-school', school_name: 'partial-school' }]}
+    selectedSchoolId="partial-school" onSelect={vi.fn()} onSourceSelect={vi.fn()} />)
+
+  const row = screen.getByRole('row', { name: /partial-school/ })
+  expect(row.textContent).toContain('Private course detail')
+  expect(row.textContent).toContain('尚無住宿資料')
+  expect(within(row).getAllByRole('link', { name: '來源 [1]' }).length).toBeGreaterThan(0)
+})
+
+it('shows real per-school progress while keeping an unfinished school locked', async () => {
+  const running = detail('school-1', { research_progress: {
+    status: 'running', phase: 'housing', topic_status: 'running', processed_schools: 0, total_schools: 1, gaps: [],
+    topic_outcomes: { courses: { field: 'courses', status: 'usable', accepted_source_ids: ['source-overview'],
+      usable_fact_ids: ['fact-courses'], updated_at: '2026-11-18T00:00:00Z' } },
+  } })
+  mockApi({ 'school-1': running, 'school-2': detail('school-2') })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  expect(await screen.findByText(/已整理 1／2 校/)).toBeTruthy()
+  expect(screen.getByText(/哥白尼大學.*住宿/)).toBeTruthy()
+  expect(screen.getByText(/1 個來源/)).toBeTruthy()
+  expect(screen.getByRole('heading', { name: '哥白尼大學', level: 2 })).toBeTruthy()
+  expect(screen.queryByRole('region', { name: '學校介紹' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '資料來源' })).toBeNull()
+  expect(screen.queryByRole('region', { name: /研究 Agent 對話/ })).toBeNull()
+  expect(screen.queryByText(/本校資格待核對：缺少本校甄選公告/)).toBeNull()
+})
+
+it('reveals one school after it finishes without waiting for another school', async () => {
+  const details = {
+    'school-1': detail('school-1', { research_progress: { status: 'running', phase: 'overview', processed_schools: 0, total_schools: 1, gaps: [] } }),
+    'school-2': detail('school-2', { research_progress: { status: 'queued', phase: 'queued', processed_schools: 0, total_schools: 1, gaps: [] } }),
+  }
+  mockApi(details)
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  expect(await screen.findByText(/已整理 0／2 校/)).toBeTruthy()
+  expect(screen.queryByRole('region', { name: '學校介紹' })).toBeNull()
+  details['school-1'] = detail('school-1')
+
+  await waitFor(() => expect(screen.getByRole('region', { name: '學校介紹' })).toBeTruthy(), { timeout: 5000 })
+  expect(screen.getByText(/已整理 1／2 校/)).toBeTruthy()
+  const waitingRow = within(screen.getByRole('table')).getByRole('row', { name: /第二所大學/ })
+  expect(waitingRow.textContent).not.toContain('秋季交換')
+  expect(within(waitingRow).queryByRole('link')).toBeNull()
+})
+
+it('offers a working retry after the batch cannot start', async () => {
+  const calls = mockApi({ 'school-1': detail('school-1', { research_progress: {
+    status: 'not_started', phase: 'queued', processed_schools: 0, total_schools: 1, gaps: [],
+  } }) }, {}, { batchFailures: 1 })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  expect(await screen.findByRole('alert')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: '重試研究' }))
+  await waitFor(() => expect(calls.filter((call) => call.url.endsWith('/research-batch'))).toHaveLength(2))
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('does not reveal a completed detail before confirming the current school selection', async () => {
+  mockApi({ 'school-1': detail() }, {}, { selectionFailures: 1 })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  expect(await screen.findByRole('alert')).toBeTruthy()
+  expect(screen.queryByRole('region', { name: '學校介紹' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '資料來源' })).toBeNull()
+  expect(screen.queryByRole('region', { name: /研究 Agent 對話/ })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: '重試研究' }))
+  expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
+})
+
+it('keeps the target source jump when switching to another researched school', async () => {
+  const scroll = vi.fn()
+  const originalScroll = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = scroll
+  try {
+    const onSelect = vi.fn()
+    mockApi({ 'school-1': detail(), 'school-2': detail('school-2') })
+    const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+    const row = within(await screen.findByRole('table')).getByRole('row', { name: /第二所大學/ })
+    await userEvent.click(within(row).getByRole('link', { name: '來源 [1]' }))
+    expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
+    view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+    await screen.findByRole('region', { name: '資料來源' })
+    await waitFor(() => expect(scroll).toHaveBeenCalled())
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScroll
+  }
+})
+
+it('lets a new school ask while an old school response is still pending', async () => {
+  let resolveOld!: (value: Response) => void
+  const delayed = new Promise<Response>((resolve) => { resolveOld = resolve })
+  mockApi({ 'school-1': detail(), 'school-2': detail('school-2') }, {}, {
+    delayedMessageSchoolId: 'school-1', delayedMessageResponse: delayed,
+  })
+  const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  await screen.findByRole('region', { name: /研究 Agent 對話/ })
+  await userEvent.type(screen.getByLabelText('訊息'), '舊校問題')
+  await userEvent.click(screen.getByRole('button', { name: '傳送訊息' }))
+  expect(screen.getByRole('button', { name: '正在核對來源…' })).toBeTruthy()
+  view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} />)
+  await screen.findByRole('heading', { name: '第二所大學', level: 2 })
+  await userEvent.type(screen.getByLabelText('訊息'), '新校問題')
+  expect(screen.getByRole('button', { name: '傳送訊息' }).hasAttribute('disabled')).toBe(false)
+  await userEvent.click(screen.getByRole('button', { name: '傳送訊息' }))
+  expect(await screen.findByText('新校問題')).toBeTruthy()
+  resolveOld(response({ school_id: 'school-1', data_version: 'version-1', messages: [] }))
+  expect(screen.queryByText('舊校問題')).toBeNull()
+})
+
+it('hides old school details during the first render after switching schools', async () => {
+  mockApi({ 'school-1': detail(), 'school-2': detail('school-2', { research_progress: {
+    status: 'running', phase: 'overview', processed_schools: 0, total_schools: 1, gaps: [],
+  } }) })
+  const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
+  view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} />)
+  expect(screen.queryByRole('region', { name: '學校介紹' })).toBeNull()
+  expect(screen.queryByRole('region', { name: '資料來源' })).toBeNull()
+  expect(screen.queryByRole('region', { name: /研究 Agent 對話/ })).toBeNull()
+})
+
+it('lists actual missing research topics for a partially completed school', async () => {
+  mockApi({ 'school-1': detail('school-1', { research_progress: {
+    status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1,
+    gaps: ['課程資料仍缺少官方來源。', '住宿資料仍缺少官方來源。'], topic_outcomes: {},
+  } }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
+  const progress = screen.getByRole('region', { name: '深入研究進度' })
+  await userEvent.click(within(progress).getByText(/哥白尼大學：/))
+  expect(within(progress).getByText('課程資料仍缺少官方來源。')).toBeTruthy()
+  expect(within(progress).getByText('住宿資料仍缺少官方來源。')).toBeTruthy()
+})
+
+it('reuses the current Step 4 Chinese introduction and monthly estimate in Step 5', async () => {
+  const overview = fact('overview', 'The university is an international research institution.')
+  mockApi({ 'school-1': detail('school-1', { facts: [overview], overview: [overview], detail_summary: null }) }, {}, {
+    rankingSchools: [{ school_id: 'school-1', summary: { status: 'ready', sentences: [
+      { text: '這所大學重視國際研究合作。', fact_ids: [overview.id] },
+    ] }, preference_matches: [{ preference_id: 'cost', key: 'lifestyle', value: '生活費低一點',
+      status: 'matched', estimate_basis: 'general_knowledge', estimate_value: '含住宿的學生月費約 1,800–2,800 加幣',
+      estimate_range: { lower: 1800, upper: 2800, unit: 'CAD', period: '每月', includes_housing: true },
+      estimate_uncertainty: '依一般知識推估，實際租金可能不同', explanation: '相對本次已選學校估計。', citations: [] }] }],
+  })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  expect((await screen.findByRole('region', { name: '學校介紹' })).textContent).toContain('這所大學重視國際研究合作')
+  expect(screen.getByRole('region', { name: '生活費' }).textContent).toContain('CAD 1800–2800')
+  expect(screen.getByRole('region', { name: '生活費' }).textContent).toContain('模型預估')
+  expect(screen.getByRole('region', { name: '已選學校比較表，手機可左右捲動' }).textContent).toContain('CAD 1800–2800')
+  expect(screen.getByRole('region', { name: '偏好預估' }).textContent).toContain('生活費低一點')
+})
+
+it('labels undated school sources as references while waiting for Chinese explanations', async () => {
+  const course = fact('courses', 'Exchange students can choose courses from the faculty catalogue.', { id: 'course', status: 'stale' })
+  const housing = fact('housing', 'The university provides a residence office for incoming students.', { id: 'housing', status: 'stale' })
+  mockApi({ 'school-1': detail('school-1', { facts: [course, housing], courses: [course], housing: [housing], detail_summary: null }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const courses = await screen.findByRole('region', { name: '課程' })
+  expect(courses.textContent).toContain('已找到課程來源，中文說明暫時未完成')
+  expect(courses.textContent).toContain('年份未明')
+  expect(screen.getByRole('region', { name: '住宿' }).textContent).toContain('已找到住宿來源，中文說明暫時未完成')
+})
+
+it('does not treat a Chinese label attached to English source text as a Chinese explanation', async () => {
+  const course = fact('courses', '課程來源摘錄：Exchange students may browse the English faculty catalogue.', { status: 'stale' })
+  mockApi({ 'school-1': detail('school-1', { facts: [course], courses: [course], detail_summary: null }) })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const topic = await screen.findByRole('region', { name: '課程' })
+  expect(topic.textContent).toContain('已找到課程來源，中文說明暫時未完成')
+  expect(topic.textContent).not.toContain('English faculty catalogue')
+})
+
+it('does not reuse a Step 4 estimate from a different selection version', async () => {
+  mockApi({ 'school-1': detail() }, {}, { rankingVersion: 'older-selection', rankingSchools: [{
+    school_id: 'school-1', preference_matches: [{ preference_id: 'cost', value: '生活費低一點',
+      estimate_basis: 'general_knowledge', estimate_range: { lower: 1800, upper: 2800, unit: 'CAD', includes_housing: true } }],
+  }] })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  await screen.findByRole('region', { name: '生活費' })
+  expect(screen.queryByRole('region', { name: '偏好預估' })).toBeNull()
+  expect(screen.getByRole('region', { name: '生活費' }).textContent).not.toContain('CAD 1800')
+})
+
 it('batch starts selected schools, shows a single home notice and a footer source index', async () => {
   const calls = mockApi({ 'school-1': detail() })
   const supplement = vi.fn()
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSupplementHomeRules={supplement} />)
-  expect(await screen.findByRole('heading', { name: '哥白尼大學', level: 2 })).toBeTruthy()
+  expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
   expect(screen.getAllByText(/本校資格待核對：缺少本校甄選公告/)).toHaveLength(1)
   expect(screen.getByText(/申請者所屬大學/)).toBeTruthy()
   expect(screen.getByRole('region', { name: '交換方案' }).textContent).not.toContain('待補本校甄選公告')
@@ -83,7 +320,7 @@ it('batch starts selected schools, shows a single home notice and a footer sourc
   expect(supplement).toHaveBeenCalledOnce()
 })
 
-it('keeps long English source text in the footer when no Chinese topic summary is available', async () => {
+it('keeps source text in the footer and shows Chinese status when no topic summary is available', async () => {
   const longOriginal = 'This university offers a broad range of study opportunities for international students. '.repeat(12)
   const overview = fact('overview', longOriginal)
   mockApi({ 'school-1': detail('school-1', {
@@ -92,9 +329,27 @@ it('keeps long English source text in the footer when no Chinese topic summary i
   }) })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const topic = await screen.findByRole('region', { name: '學校介紹' })
-  expect(topic.textContent).toContain('已找到可核對的原文')
-  expect(topic.textContent).not.toContain(longOriginal)
+  expect(topic.textContent).toContain('已找到學校介紹來源，中文說明暫時未完成')
+  expect(topic.textContent).not.toContain('This university offers')
   expect(within(screen.getByRole('region', { name: '資料來源' })).getByText(/This university offers a broad range/)).toBeTruthy()
+})
+
+it('explains PDF language conditions in Chinese and leaves the original expandable', async () => {
+  const programs = fact('programs', 'Minimum B1 French, B2 recommended.', { id: 'program-fact', source_id: 'home-row:document-1:4', source_type: 'school_material' })
+  const current = detail('school-1', {
+    facts: [fact('overview', '哥白尼大學。'), programs],
+    detail_summary: { status: 'ready', fingerprint: 'summary-program', sections: {
+      programs: { text: '交換方案的法語條件至少為 B1，建議達 B2。', fact_ids: [programs.id] },
+    }, missing_fields: [] },
+    programs: [{ ...detail().programs[0], language: 'Minimum of B1 level of French, B2 and above recommended.' }],
+    sources: [source, { source_id: 'home-row:document-1:4', source_type: 'home_pdf', title: '合作學校清單.pdf', document_id: 'document-1', page_number: 4 }],
+  })
+  mockApi({ 'school-1': current })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+  const section = await screen.findByRole('region', { name: '交換方案' })
+  expect(section.textContent).toContain('交換方案的法語條件至少為 B1')
+  expect(section.textContent).toContain('查看 PDF 原文語言條件')
+  expect(within(section).getByText(/Minimum of B1 level/).closest('details')).toBeTruthy()
 })
 
 it('shows incomplete Toruń price and explains why it cannot be compared', async () => {
@@ -186,7 +441,7 @@ it('shows each missing topic plainly without exposing internal source errors', a
   mockApi({ 'school-1': detail('school-1', { facts: [], overview: [], courses: [], housing: [], living_cost: [],
     sources: [], gaps: ['unsupported_content_type'], research_progress: { status: 'partial', phase: 'complete', processed_schools: 1, total_schools: 1, gaps: [] } }) })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
-  expect(await screen.findByRole('heading', { name: '哥白尼大學', level: 2 })).toBeTruthy()
+  expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
   expect(screen.getByRole('region', { name: '課程' }).textContent).toContain('尚無可核對的課程資料')
   expect(screen.getByRole('region', { name: '住宿' }).textContent).toContain('尚無可核對的住宿資料')
   expect(document.body.textContent).not.toContain('unsupported_content_type')

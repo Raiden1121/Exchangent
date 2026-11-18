@@ -1575,6 +1575,36 @@ def test_summary_failure_keeps_researched_facts_and_marks_only_summary_failed(se
     assert ranking["top10"][0]["summary"] is None
 
 
+def test_failed_current_summary_can_show_still_supported_prior_introduction(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class Generator:
+        def summarize(self, _school_name, facts):
+            return {"sentences": [{"text": "該校提供社團活動。", "fact_ids": [facts[0].id]}]}
+
+    service = ExplorationService(
+        store, school_store, researcher=Researcher(),
+        summary_service=SchoolSummaryService(school_store, generator=Generator()),
+    )
+    started = service.start(session_id)
+    service.run_job(session_id, started["job_id"])
+    ranking = service.get_ranking(session_id)
+    school = ranking["top10"][0]
+    original_fact = SchoolFact.model_validate(school["facts"][0])
+    school["facts"].append(original_fact.model_copy(update={
+        "id": "additional-overview", "field": "overview", "value": "The school has a campus.",
+        "excerpt": "The school has a campus.",
+    }).model_dump(mode="json"))
+
+    refreshed = service._add_host_statuses(session_id, ranking, {
+        "outcomes": [{"school_id": school["school_id"], "summary_status": "failed"}],
+    })
+
+    assert refreshed["top10"][0]["summary_status"] == "ready"
+    assert refreshed["top10"][0]["summary"]["sentences"][0]["text"] == "該校提供社團活動。"
+
+
 def test_interrupted_summary_resumes_from_saved_school_facts_without_new_search(services):
     store, school_store = services
     session_id, _ = seed_ready_session(store, 1)

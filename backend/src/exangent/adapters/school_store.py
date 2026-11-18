@@ -25,6 +25,14 @@ class SchoolSelectionError(RuntimeError):
     pass
 
 
+def is_failed_detail_research_job(job: dict) -> bool:
+    return job.get("status") == "failed" or (
+        job.get("status") == "partial"
+        and any(isinstance(gap, str) and gap.startswith("深入研究失敗：")
+                for gap in job.get("gaps", []))
+    )
+
+
 class SchoolStore:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -510,6 +518,18 @@ class SchoolStore:
             ).fetchone()
         return SchoolSummaryResult.model_validate_json(row["data"]) if row else None
 
+    def list_recent_school_summaries(
+        self, school_id: str, prompt_version: int, *, limit: int = 10
+    ) -> list[SchoolSummaryResult]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT data FROM school_information_summaries "
+                "WHERE school_id=? AND prompt_version=? "
+                "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (school_id, prompt_version, limit),
+            ).fetchall()
+        return [SchoolSummaryResult.model_validate_json(row["data"]) for row in rows]
+
     def save_school_summary(
         self, school_id: str, prompt_version: int, summary: SchoolSummaryResult
     ) -> None:
@@ -993,7 +1013,19 @@ class SchoolStore:
                     (session_id, school_id, version_key),
                 ).fetchone()
                 if existing:
-                    output.append((json.loads(existing["data"]), False))
+                    previous = json.loads(existing["data"])
+                    if is_failed_detail_research_job(previous) or previous.get("status") == "stale":
+                        restarted = {**previous, **data, "topic_status": None,
+                                     "topic_outcomes": {}, "updated_at": now}
+                        db.execute(
+                            "UPDATE school_detail_research_jobs SET status='queued',data=?,updated_at=? "
+                            "WHERE session_id=? AND school_id=? AND job_id=?",
+                            (json.dumps(restarted, ensure_ascii=False, allow_nan=False),
+                             now, session_id, school_id, previous["job_id"]),
+                        )
+                        output.append((restarted, True))
+                    else:
+                        output.append((previous, False))
                     continue
                 stored = {**data, "job_id": str(uuid4()), "session_id": session_id,
                           "school_id": school_id, "version_key": version_key,

@@ -61,6 +61,27 @@ def test_cost_summary_keeps_undated_total_as_reference_and_ignores_prose():
     assert all(price.fact_id != "prose" for price in summary.partial_prices)
 
 
+@pytest.mark.parametrize("price_text", ["$450 per month", "450 $ par mois"])
+def test_cost_summary_keeps_official_dollar_rent_as_partial_price(price_text):
+    from exangent.domain.school_cost import summarize_school_costs
+    from exangent.domain.school_information import SchoolFact
+
+    text = f"Student residence costs about {price_text}; other expenses vary."
+    fact = SchoolFact(
+        id="rent", school_id="CAN:sample university", field="living_cost", value=text, excerpt=text,
+        source_id="official", source_type="general_web", source_title="Student residence",
+        source_url="https://school.example.edu/housing", content_hash="a" * 64,
+        document_year=None, status="stale",
+    )
+
+    summary = summarize_school_costs([fact], rates(), date(2026, 11, 17))
+
+    assert summary.monthly_budget is None
+    assert [(price.amount, price.currency, price.item) for price in summary.partial_prices] == [
+        ("450", "CAD", "住宿或房租"),
+    ]
+
+
 def test_monthly_total_parser_does_not_treat_rent_in_another_sentence_as_total():
     assert parse_monthly_total(
         "EUR 850 per month",

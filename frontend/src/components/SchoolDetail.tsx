@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
-  documentFileUrl, getSchoolComparison, getSchoolConversation, getSchoolDetail, getSchoolSelection,
+  documentFileUrl, getExplorationRanking, getSchoolComparison, getSchoolConversation, getSchoolDetail, getSchoolSelection,
   sendSchoolConversationMessage, startSchoolResearchBatch,
   type ExplorationSchoolFact, type SchoolConversationMessage, type SchoolDetailCostFact,
-  type SchoolComparisonResponse, type SchoolDetailResponse,
+  type ExplorationRankingResponse, type SchoolComparisonResponse, type SchoolDetailResponse,
 } from '../api/client'
 import { SchoolComparison, schoolSourceAnchor } from './SchoolComparison'
+import { SchoolResearchProgress } from './SchoolResearchProgress'
+import { isSchoolResearchReady } from './schoolResearchStatus'
 
 interface SchoolDetailProps {
   sessionId: string | null
@@ -38,18 +40,26 @@ function sourceLink(detail: SchoolDetailResponse, fact: ExplorationSchoolFact) {
   return number > 0 ? <a href={`#${schoolSourceAnchor(detail.school_id, fact.source_id)}`} aria-label={`查看來源 ${number}`}>[{number}]</a> : null
 }
 
-function TopicSection({ detail, field, title, facts }: { detail: SchoolDetailResponse; field: string; title: string; facts: ExplorationSchoolFact[] }) {
-  const summary = detail.detail_summary?.sections[field]
+function TopicSection({ detail, field, title, facts, supplementalSummary }: { detail: SchoolDetailResponse; field: string; title: string; facts: ExplorationSchoolFact[]; supplementalSummary?: { text: string; fact_ids: string[] } | null }) {
+  const summary = detail.detail_summary?.sections[field] ?? supplementalSummary
   const cited = summary?.fact_ids.map((id) => detail.facts.find((fact) => fact.id === id)).filter((fact): fact is ExplorationSchoolFact => Boolean(fact)) ?? []
-  const usable = facts.filter((fact) => fact.status === 'usable')
-  const fallback = usable[0]
-  const conciseChinese = (value: string) => /[\u3400-\u9fff]/u.test(value) && value.length <= 220
+  const available = facts.filter((fact) => fact.status === 'usable' || fact.status === 'stale')
+  const fallback = available.find((fact) => fact.status === 'usable' && /[\u3400-\u9fff]/u.test(fact.value))
+    ?? available.find((fact) => fact.status === 'usable' && /[.!。]/u.test(fact.value) && fact.value.length > 55)
+    ?? available.find((fact) => /[.!。]/u.test(fact.value) && fact.value.length > 45)
+    ?? available[0]
+  const conciseChinese = (value: string) => {
+    const chinese = (value.match(/[\u3400-\u9fff]/gu) ?? []).length
+    const latin = (value.match(/[A-Za-z]/g) ?? []).length
+    return chinese >= 4 && chinese * 5 >= latin && value.length <= 220
+  }
   return <section className="school-detail-section school-detail-topic" aria-label={title}>
     <h3>{title}</h3>
     {summary?.text && conciseChinese(summary.text) ? <p>{summary.text} {cited.map((fact) => <span key={fact.id}>{sourceLink(detail, fact)} </span>)}</p>
       : fallback && conciseChinese(fallback.value) ? <p>{fallback.value} {sourceLink(detail, fallback)}</p>
-        : fallback ? <p>已找到可核對的原文；中文摘要待補，請查看頁尾來源。 {sourceLink(detail, fallback)}</p>
+        : fallback ? <p>已找到{title}來源，中文說明暫時未完成；請查看來源。 {sourceLink(detail, fallback)}</p>
         : <p className="school-detail-unknown">尚無可核對的{title}資料。</p>}
+    {fallback?.status === 'stale' && <p className="school-detail-fact-warning">來源年份未明或較早，僅供參考；實際資訊請以來源頁面為準。</p>}
     {facts.some((fact) => fact.status === 'conflict') && <p className="school-detail-fact-warning">來源有衝突，請查看頁尾原文。</p>}
   </section>
 }
@@ -57,11 +67,6 @@ function TopicSection({ detail, field, title, facts }: { detail: SchoolDetailRes
 function costRange(facts: SchoolDetailCostFact[]): SchoolDetailCostFact | null {
   const usable = facts.filter((fact) => fact.status === 'usable' && fact.monthly_range)
   return usable.find((fact) => fact.monthly_range?.source_scope === 'school') ?? usable[0] ?? null
-}
-
-function displayLanguage(value: string): string {
-  return value.replace(/\b(English|French|German|Spanish)\s+(?:at\s+)?(B[12]|C[12])\b/gi,
-    (_match, language: string, level: string) => `${({ english: '英語', french: '法語', german: '德語', spanish: '西班牙語' } as Record<string, string>)[language.toLowerCase()]} ${level}`)
 }
 
 function referenceForCitation(detail: SchoolDetailResponse, citation: NonNullable<SchoolConversationMessage['citations']>[number]): number {
@@ -76,93 +81,157 @@ function referenceForCitation(detail: SchoolDetailResponse, citation: NonNullabl
 
 export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSchool, onSupplementHomeRules, onSupplementHomeFacts }: SchoolDetailProps) {
   const [detail, setDetail] = useState<SchoolDetailResponse | null>(null)
+  const [detailContext, setDetailContext] = useState<{ sessionId: string; schoolId: string; selectionVersion: string } | null>(null)
   const [comparison, setComparison] = useState<SchoolComparisonResponse | null>(null)
+  const [ranking, setRanking] = useState<ExplorationRankingResponse | null>(null)
   const [pendingSource, setPendingSource] = useState<{ schoolId: string; sourceId: string } | null>(null)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [schoolNames, setSchoolNames] = useState<Record<string, string>>({})
+  const [selectionVersion, setSelectionVersion] = useState<string | null>(null)
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
+  const [selectionAttempt, setSelectionAttempt] = useState(0)
+  const [refreshRevision, setRefreshRevision] = useState(0)
   const [messages, setMessages] = useState<SchoolConversationMessage[]>([])
   const [question, setQuestion] = useState('')
   const [asking, setAsking] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [batchError, setBatchError] = useState<string | null>(null)
+  const [comparisonError, setComparisonError] = useState<string | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const [batchStarting, setBatchStarting] = useState(false)
   const requestEpoch = useRef(0)
 
   useEffect(() => {
     if (!sessionId) return
     let active = true
+    setSelectedIds([])
+    setSelectedSessionId(null)
+    setSelectionVersion(null)
+    setComparison(null)
+    setRanking(null)
+    setDetail(null)
+    setDetailContext(null)
+    setBatchError(null)
     void getSchoolSelection(sessionId).then(async (selection) => {
       if (!active) return
       if (!selection.ok || !selection.data.school_ids.length || !selection.data.selection_version) {
-        setError('請先在 Step 4 選擇學校。')
+        setBatchError(selection.ok ? '請先在 Step 4 選擇學校。' : '無法讀取選校清單，請重試或返回 Step 4。')
         return
       }
       setSelectedIds(selection.data.school_ids)
+      setSelectedSessionId(sessionId)
       setSchoolNames(Object.fromEntries((selection.data.schools ?? []).map((item) => [item.school_id, item.school_name])))
+      setSelectionVersion(selection.data.selection_version)
+      void getExplorationRanking(sessionId).then((result) => {
+        if (active && result.ok && result.data.selection_version === selection.data.selection_version &&
+          ['complete', 'partial'].includes(result.data.status)) setRanking(result.data)
+      })
+      setBatchStarting(true)
       const batch = await startSchoolResearchBatch(sessionId, selection.data.selection_version)
-      if (active && !batch.ok) setError('深入研究暫時無法啟動；仍可閱讀目前已保存的資料。')
+      if (!active) return
+      setBatchStarting(false)
+      if (!batch.ok) setBatchError('深入研究暫時無法啟動，請重試。')
+      setRefreshRevision((current) => current + 1)
     })
     return () => { active = false }
-  }, [sessionId])
+  }, [sessionId, selectionAttempt])
+
+  async function retryBatch() {
+    if (!sessionId) return
+    if (!selectionVersion) { setSelectionAttempt((current) => current + 1); return }
+    setBatchStarting(true)
+    setBatchError(null)
+    const result = await startSchoolResearchBatch(sessionId, selectionVersion)
+    setBatchStarting(false)
+    if (!result.ok) setBatchError('深入研究暫時無法啟動，請重試。')
+    setRefreshRevision((current) => current + 1)
+  }
 
   useEffect(() => {
-    if (!sessionId) return
+    if (!sessionId || !selectedIds.length) return
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     async function refreshComparison() {
       const response = await getSchoolComparison(sessionId!)
       if (!active) return
+      if (response.ok && selectionVersion && response.data.selection_version !== selectionVersion) {
+        setComparison(null)
+        setComparisonError('選校資料已更新，請返回 Step 4 重新確認。')
+        return
+      }
+      setComparisonError(response.ok ? null : '比較表暫時無法更新，正在重試。')
       if (response.ok) setComparison(response.data)
-      if (!response.ok || !response.data.schools.length || response.data.schools.some((school) =>
-        ['not_started', 'queued', 'running'].includes(school.research_progress.status))) {
+      if (!response.ok || selectedIds.some((id) => {
+        const school = response.data.schools.find((item) => item.school_id === id)
+        return !school || ['not_started', 'queued', 'running', 'stale'].includes(school.research_progress.status)
+      })) {
         timer = setTimeout(() => void refreshComparison(), 3000)
       }
     }
     void refreshComparison()
     return () => { active = false; if (timer) clearTimeout(timer) }
-  }, [sessionId])
+  }, [sessionId, selectedIds, selectionVersion, refreshRevision])
 
   useEffect(() => {
-    if (!pendingSource || !detail || pendingSource.schoolId !== detail.school_id) return
+    if (!pendingSource || !detail || !detailContext || detailContext.sessionId !== sessionId ||
+      detailContext.selectionVersion !== selectionVersion || pendingSource.schoolId !== schoolId ||
+      pendingSource.schoolId !== detail.school_id || !selectedIds.includes(schoolId) ||
+      !isSchoolResearchReady(detail.research_progress.status)) return
     const anchor = schoolSourceAnchor(pendingSource.schoolId, pendingSource.sourceId)
-    document.getElementById(anchor)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    const target = document.getElementById(anchor)
+    if (!target) return
+    target.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
     setPendingSource(null)
-  }, [detail, pendingSource])
+  }, [detail, detailContext, pendingSource, schoolId, selectedIds, selectionVersion, sessionId])
 
   useEffect(() => {
-    if (!sessionId || !schoolId) { setLoading(false); return }
+    if (!sessionId || !schoolId || !selectionVersion || selectedSessionId !== sessionId ||
+      !selectedIds.includes(schoolId)) { setLoading(false); return }
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const epoch = ++requestEpoch.current
     setDetail(null)
+    setDetailContext(null)
     setMessages([])
     setQuestion('')
+    setAsking(false)
+    setPendingSource((current) => current?.schoolId === schoolId ? current : null)
     setError(null)
+    setDetailError(null)
     setLoading(true)
     async function refresh() {
-      const [result, conversation] = await Promise.all([
-        getSchoolDetail(sessionId!, schoolId!), getSchoolConversation(sessionId!, schoolId!),
-      ])
+      const result = await getSchoolDetail(sessionId!, schoolId!)
       if (!active || requestEpoch.current !== epoch) return
       if (!result.ok || result.data.school_id !== schoolId) {
         setLoading(false)
-        setError('無法讀取這所學校的資料，請回到 Step 4 檢查選校。')
+        setDetailError('無法讀取這所學校的資料，請重試或回到 Step 4 檢查選校。')
         return
       }
       setDetail(result.data)
+      setDetailContext({ sessionId: sessionId!, schoolId: schoolId!, selectionVersion: selectionVersion! })
       setSchoolNames((current) => ({ ...current, [schoolId!]: result.data.school_name }))
       setLoading(false)
-      if (conversation.ok) setMessages(conversation.data.messages)
-      if (['queued', 'running', 'not_started'].includes(result.data.research_progress.status)) {
+      if (isSchoolResearchReady(result.data.research_progress.status)) {
+        const conversation = await getSchoolConversation(sessionId!, schoolId!)
+        if (active && requestEpoch.current === epoch && conversation.ok) setMessages(conversation.data.messages)
+      } else {
+        setMessages([])
+      }
+      if (['queued', 'running', 'not_started', 'stale'].includes(result.data.research_progress.status)) {
         timer = setTimeout(() => void refresh(), 2500)
       }
     }
     void refresh()
     return () => { active = false; if (timer) clearTimeout(timer) }
-  }, [sessionId, schoolId])
+  }, [sessionId, schoolId, selectionVersion, selectedSessionId, selectedIds, refreshRevision])
 
   async function submitQuestion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!sessionId || !schoolId || !question.trim() || asking) return
+    if (!sessionId || !schoolId || !selectedIds.includes(schoolId) || !detail || detail.school_id !== schoolId ||
+      detailContext?.sessionId !== sessionId || detailContext?.schoolId !== schoolId ||
+      detailContext?.selectionVersion !== selectionVersion ||
+      !isSchoolResearchReady(detail.research_progress.status) || !question.trim() || asking) return
     const epoch = requestEpoch.current
     const submitted = question.trim()
     setAsking(true)
@@ -189,14 +258,34 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
     ;(groups[topic] ??= []).push(source)
     return groups
   }, {})) : []
+  const selectedSchools = selectedSessionId === sessionId ? selectedIds.map((id) => ({ school_id: id, school_name: schoolNames[id] ?? id })) : []
+  const currentComparison = selectedSessionId === sessionId && comparison?.selection_version === selectionVersion ? comparison : null
+  const currentRanking = selectedSessionId === sessionId && ranking?.selection_version === selectionVersion ? ranking : null
+  const rankedSchool = currentRanking && schoolId ? [...currentRanking.all, ...currentRanking.unknown, ...currentRanking.ineligible]
+    .find((school) => school.school_id === schoolId) : null
+  const overviewSummary = rankedSchool?.summary?.status === 'ready' ? rankedSchool.summary.sentences.find((sentence) =>
+    sentence.fact_ids.length > 0 && sentence.fact_ids.every((id) => detail?.facts.some((fact) =>
+      fact.id === id && fact.status === 'usable' && fact.field === 'overview'))) : null
+  const estimatedCost = rankedSchool?.preference_matches.find((match) =>
+    match.status !== 'unknown' && match.estimate_range?.includes_housing === true &&
+    match.estimate_range.lower >= 0 && match.estimate_range.upper >= match.estimate_range.lower) ?? null
+  const currentDetail = Boolean(detail && detailContext?.sessionId === sessionId &&
+    detailContext?.schoolId === schoolId && detailContext?.selectionVersion === selectionVersion)
+  const detailReady = Boolean(currentDetail && detail && schoolId && detail.school_id === schoolId &&
+    selectedIds.includes(schoolId) && isSchoolResearchReady(detail.research_progress.status))
 
   return <section className="school-detail-panel" aria-labelledby="school-detail-heading">
-    {comparison && <SchoolComparison comparison={comparison} selectedSchoolId={schoolId}
+    {selectedSchools.length > 0 && <SchoolResearchProgress selectedSchools={selectedSchools} comparison={currentComparison}
+      selectedSchoolId={schoolId} selectedProgress={currentDetail && detail ? detail.research_progress : null}
+      onRetry={() => void retryBatch()} />}
+    {comparisonError && <p role="alert">{comparisonError}</p>}
+    {currentComparison && <SchoolComparison comparison={currentComparison} selectedSchools={selectedSchools}
+      rankedSchools={currentRanking ? [...currentRanking.all, ...currentRanking.unknown, ...currentRanking.ineligible] : []} selectedSchoolId={schoolId}
       onSelect={(school) => onSelectSchool?.(school)}
       onSourceSelect={(selectedSchoolId, sourceId) => {
         setPendingSource({ schoolId: selectedSchoolId, sourceId })
         if (selectedSchoolId !== schoolId) {
-          const school = comparison.schools.find((item) => item.school_id === selectedSchoolId)
+          const school = currentComparison.schools.find((item) => item.school_id === selectedSchoolId)
           if (school) onSelectSchool?.({ schoolId: selectedSchoolId, schoolName: school.school_name })
         }
       }} />}
@@ -210,7 +299,18 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
     </div>
     {loading && <p role="status">正在讀取所選學校資料…</p>}
     {error && <p role="alert">{error}</p>}
-    {detail && <>
+    {batchError && <div className="school-research-error" role="alert"><p>{batchError}</p>
+      <button type="button" className="secondary-button" disabled={batchStarting} onClick={() => void retryBatch()}>重試研究</button></div>}
+    {detailError && <div className="school-research-error" role="alert"><p>{detailError}</p>
+      <button type="button" className="secondary-button" disabled={batchStarting} onClick={() => void retryBatch()}>重試研究</button></div>}
+    {!loading && !detailReady && schoolId && !detailError && <header className="school-detail-heading">
+      <h2 id="school-detail-heading">{(selectedSessionId === sessionId ? schoolNames[schoolId] : null) ??
+        (currentDetail && detail ? detail.school_name : null) ?? '所選學校'}</h2>
+      <p>{currentDetail && detail?.research_progress.status === 'failed' ? '這所學校的研究未完成，請展開上方紀錄重試。'
+        : currentDetail && detail?.research_progress.status === 'stale' ? '選校或資料版本已更新，完成本輪研究後會顯示資料。'
+          : '正在整理這所學校；完成後會自動顯示介紹、交換方案與來源。'}</p>
+    </header>}
+    {detailReady && detail && <>
       <header className="school-detail-heading">
         <p>{detail.city ? `${detail.city} · ` : detail.region ? `${detail.region} · ` : ''}{detail.country} {cityFact && sourceLink(detail, cityFact)}</p>
         <h2 id="school-detail-heading">{detail.school_name}</h2>
@@ -235,31 +335,34 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
         <strong>{detail.host_status.label}</strong>
         <ul>{detail.host_status.reasons.map((reason, index) => <li key={index}>{typeof reason === 'string' ? reason : reason.reason}</li>)}</ul>
       </section>}
-      <div className={`school-research-progress school-research-${detail.research_progress.status}`} aria-live="polite">
-        <strong>{detail.research_progress.status === 'queued' || detail.research_progress.status === 'running'
-          ? `Agent 正在研究：${topicNames[detail.research_progress.phase ?? ''] ?? '準備資料'}`
-          : detail.research_progress.status === 'partial' ? '深入研究已完成，部分主題仍有資料缺口。'
-            : '已顯示目前可核對的資料。'}</strong>
-        {detail.research_progress.status === 'running' && <p>目前階段：{({ running: '搜尋並核對來源', usable: '已取得可核對資料', partial: '部分資料待補', missing: '尚未找到資料', failed: '搜尋失敗', reused: '重用已核對資料' } as Record<string, string>)[detail.research_progress.topic_status ?? ''] ?? '查找與核對來源'}</p>}
-        {detail.research_progress.topic_outcomes && <ol className="school-topic-outcomes">{Object.values(detail.research_progress.topic_outcomes).map((outcome) => <li key={outcome.field}>
-          <strong>{topicNames[outcome.field] ?? outcome.field}</strong>：{({ usable: '已核對', partial: '部分資料', missing: '未找到', failed: '查找失敗', reused: '重用資料' } as Record<string, string>)[outcome.status] ?? '處理中'}
-          {outcome.accepted_source_ids.length > 0 && ` · ${outcome.accepted_source_ids.length} 個來源`}
-          {outcome.gap_reason && <small> · {outcome.gap_reason}</small>}
-        </li>)}</ol>}
-      </div>
+      {rankedSchool?.preference_matches.length ? <section className="school-detail-section school-detail-preferences" aria-label="偏好預估">
+        <h3>Step 4 偏好預估</h3>
+        <ul>{rankedSchool.preference_matches.map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`}>
+          <strong>{match.value}</strong>：{match.estimate_value || match.explanation || '尚無可用預估'}
+          {match.estimate_range && match.status !== 'unknown' && <span> · 約 {match.estimate_range.unit} {match.estimate_range.lower}–{match.estimate_range.upper}
+            {match.estimate_range.includes_housing && '／月（含住宿）'}</span>}
+          {match.estimate_basis && match.estimate_basis !== 'unknown' && <small>依據：{match.estimate_basis === 'general_knowledge' ? '模型一般知識推估' : match.estimate_basis === 'mixed' ? '來源與模型推估' : '公開來源'}</small>}
+          {match.estimate_uncertainty && <small>不確定性：{match.estimate_uncertainty}</small>}
+        </li>)}</ul>
+      </section> : null}
       <div className="school-detail-grid">
-        <TopicSection detail={detail} {...topics[0]} facts={topics[0].facts(detail)} />
+        <TopicSection detail={detail} {...topics[0]} facts={topics[0].facts(detail)} supplementalSummary={overviewSummary} />
         <section className="school-detail-section" aria-label="交換方案">
           <h3>交換方案</h3>
           {programSummary?.text ? <p>{programSummary.text} {programSummary.fact_ids.map((id) => {
             const fact = detail.facts.find((item) => item.id === id)
             return fact ? <span key={id}>{sourceLink(detail, fact)} </span> : null
-          })}</p> : programFacts[0] ? <p>{programFacts[0].value} {sourceLink(detail, programFacts[0])}</p> : null}
+          })}</p> : programFacts[0] ? <p>已找到交換方案來源，中文說明暫時未完成；請查看來源。 {sourceLink(detail, programFacts[0])}</p> : null}
           {detail.programs.length ? <div className="school-detail-program-list">{detail.programs.map((program) => <article className="school-detail-program" key={program.candidate_id}>
             <h4>{program.program || '交換方案'}</h4>
             <dl><div><dt>名額</dt><dd>{program.quota || '尚無資料'}</dd></div>
-              <div><dt>語言條件</dt><dd>{program.language ? displayLanguage(program.language) : '尚無資料'}</dd></div></dl>
-            {program.notes && <p>{program.notes}</p>}
+              <div><dt>語言條件</dt><dd>{program.language ? (
+                programSummary?.fact_ids.some((id) => detail.facts.some((fact) => fact.id === id && fact.source_id === `home-row:${program.source.document_id}:${program.source.page || 0}`))
+                  ? '詳見上方中文說明。' : '已找到 PDF 語言條件，中文說明暫時未完成。'
+              ) : '尚無資料'}
+                {program.language && <details><summary>查看 PDF 原文語言條件</summary><p>{program.language}</p></details>}
+              </dd></div></dl>
+            {program.notes && <details><summary>查看 PDF 原文備註</summary><p>{program.notes}</p></details>}
             {program.source.page && <small>{program.source.title} · 第 {program.source.page} 頁 {(() => {
               const number = detail.sources.findIndex((item) => item.document_id === program.source.document_id && item.page_number === program.source.page) + 1
               return number > 0 ? <a href={`#${schoolSourceAnchor(detail.school_id, detail.sources[number - 1].source_id as string)}`}>[{number}]</a> : null
@@ -274,7 +377,10 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
               {detail.school_cost.monthly_budget.reason} {(() => {
                 const linked = detail.facts.find((fact) => fact.source_id === detail.school_cost?.monthly_budget?.source_id)
                 return linked ? sourceLink(detail, linked) : null
-              })()}</p> : <p className="school-detail-unknown">尚無可比較的完整月生活費。{detail.school_cost.comparison_reason}</p>}
+              })()}</p> : estimatedCost?.estimate_range ? <p>Step 4 模型預估（含住宿，非核對月費）：
+                {estimatedCost.estimate_range.unit} {estimatedCost.estimate_range.lower}–{estimatedCost.estimate_range.upper}／月。
+                {estimatedCost.estimate_uncertainty}</p>
+                : <p className="school-detail-unknown">尚無可比較的完整月生活費。{detail.school_cost.comparison_reason}</p>}
             {detail.school_cost.partial_prices.length > 0 && <><h4>已找到但不能合計的部分價格</h4>
               <ul>{detail.school_cost.partial_prices.map((price) => <li key={price.fact_id}>
                 {price.item}：{price.currency} {price.amount}{price.period ? `／${price.period}` : ''}
@@ -286,6 +392,9 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
           </> : <>
             {selectedCost?.monthly_range ? <><p>完整月費（原幣）：{selectedCost.monthly_range.currency} {selectedCost.monthly_range.lower}–{selectedCost.monthly_range.upper}／月 {sourceLink(detail, selectedCost)}</p>
               {selectedCost.monthly_range.lower_twd === null && <p>跨幣別預算比較仍未知：{selectedCost.estimate?.unknown_reason ?? '缺少可核對的匯率或日期。'}</p>}</>
+              : estimatedCost?.estimate_range ? <p>Step 4 模型預估（含住宿，非核對月費）：
+                {estimatedCost.estimate_range.unit} {estimatedCost.estimate_range.lower}–{estimatedCost.estimate_range.upper}／月。
+                {estimatedCost.estimate_uncertainty}</p>
               : <p className="school-detail-unknown">尚無可比較的完整月生活費。</p>}
             {partialCosts.length > 0 && <><h4>已找到但不能合計的部分價格</h4><ul>{partialCosts.map((fact) => <li key={fact.id}>
               {fact.value} {sourceLink(detail, fact)}<p>{fact.unknown_reason}{fact.status === 'stale' ? ' 資料年度未明或已過期，僅供參考。' : ''}</p>

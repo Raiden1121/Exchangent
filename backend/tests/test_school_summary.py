@@ -5,7 +5,7 @@ from exangent import config
 from exangent.adapters.azure.school_summarizer import AzureSchoolSummarizer
 from exangent.adapters.school_store import SchoolStore
 from exangent.domain.school_information import SchoolFact
-from exangent.domain.school_summary import SchoolSummaryDraft
+from exangent.domain.school_summary import SchoolDetailSummaryDraft, SchoolSummaryDraft
 from exangent.services.school_summary import SchoolSummaryService
 
 
@@ -47,6 +47,27 @@ def test_summary_is_cited_in_chinese_and_reused_until_fact_content_changes(tmp_p
     assert second == first
     assert generator.calls == 2
     assert third.fingerprint != first.fingerprint
+
+
+def test_lookup_reuses_only_still_supported_sentences_after_other_facts_change(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    overview = fact("overview", "Example University has a riverside campus.")
+    housing = fact("housing", "Student housing is near campus.")
+    generator = Generator([
+        {"text": "該校設有河畔校園。", "fact_ids": [overview.id]},
+        {"text": "學校附近有學生住宿。", "fact_ids": [housing.id]},
+    ])
+    service = SchoolSummaryService(store, generator=generator)
+    assert service.summarize("FRA:example", "Example University", [overview, housing]).status == "ready"
+
+    changed_housing = fact("housing", "Student housing has changed.", content_hash="b" * 64)
+    reused = service.lookup("FRA:example", [overview, changed_housing], school_name="Example University")
+
+    assert reused is not None
+    assert reused.status == "ready"
+    assert reused.fingerprint == service.fingerprint([overview, changed_housing])
+    assert [sentence.text for sentence in reused.sentences] == ["該校設有河畔校園。"]
+    assert service.lookup("FRA:example", [changed_housing], school_name="Example University") is None
 
 
 def test_summary_rejects_unsupported_claims_and_excludes_stale_conflict_and_navigation(tmp_path):
@@ -149,6 +170,80 @@ def test_detail_summary_keeps_one_chinese_cited_sentence_per_topic_and_caches(tm
     assert generator.calls == 1
 
 
+def test_detail_summary_can_include_student_support(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    support = fact("support_services", "International students receive orientation support.")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, facts):
+            assert [item.id for item in facts] == [support.id]
+            return {"sections": [{"field": "support_services",
+                                  "text": "國際學生可取得迎新支援。", "fact_ids": [support.id]}]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [support])
+    assert result.status == "ready"
+    assert result.sections["support_services"].fact_ids == [support.id]
+
+
+def test_detail_summary_uses_stale_descriptive_sources_for_cited_chinese_explanations(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    housing = fact("housing", "The off-campus housing office lists roommate options.", status="stale")
+    transport = fact("transport", "Bike-share stations serve several campuses.", status="stale")
+    stale_cost = fact("living_cost", "Rent was EUR 700 in 2021.", status="stale")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, facts):
+            assert {item.id for item in facts} == {housing.id, transport.id}
+            return {"sections": [
+                {"field": "housing", "text": "來源提到校外住宿辦公室提供合租選項。", "fact_ids": [housing.id]},
+                {"field": "transport", "text": "來源提到數個校區周邊設有共享單車站。", "fact_ids": [transport.id]},
+            ]}
+
+    service = SchoolSummaryService(store, generator=DetailGenerator())
+    result = service.summarize_detail("FRA:example", "Example University", [housing, transport, stale_cost])
+
+    assert result.status == "ready"
+    assert set(result.sections) == {"housing", "transport"}
+    assert service.detail_lookup("FRA:example", [housing, transport, stale_cost]) == result
+
+
+def test_detail_summary_fingerprint_changes_when_reference_status_changes(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    stale = fact("housing", "The university lists student housing.", status="stale")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, facts):
+            return {"sections": [{"field": "housing", "text": "來源列有學生住宿資訊。", "fact_ids": [facts[0].id]}]}
+
+    service = SchoolSummaryService(store, generator=DetailGenerator())
+    old = service.summarize_detail("FRA:example", "Example University", [stale])
+    current = service.summarize_detail("FRA:example", "Example University", [stale.model_copy(update={"status": "usable"})])
+
+    assert old.fingerprint != current.fingerprint
+
+
+def test_detail_summary_keeps_home_pdf_condition_among_many_program_sources(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    public_a = fact("programs", "Public exchange information A.", content_hash="a" * 64)
+    public_b = fact("programs", "Public exchange information B.", content_hash="b" * 64)
+    home = fact("programs", "French B1 is required in the school list.", content_hash="c" * 64).model_copy(
+        update={"id": "home-program:row-1", "source_id": "home-row:document:4", "source_type": "school_material"}
+    )
+    public_a = public_a.model_copy(update={"source_id": "aaa-public"})
+    public_b = public_b.model_copy(update={"source_id": "aab-public"})
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, facts):
+            assert home.id in {item.id for item in facts}
+            return {"sections": [{"field": "programs", "text": "交換方案要求法語 B1。", "fact_ids": [home.id]}]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [public_a, public_b, home]
+    )
+    assert result.status == "ready"
+
+
 def test_azure_summary_adapter_requests_structured_citations_and_closes_client():
     calls = []
     closed = []
@@ -177,3 +272,30 @@ def test_azure_summary_adapter_requests_structured_citations_and_closes_client()
     assert "fact_ids" in calls[0]["messages"][1]["content"] or "overview-" in calls[0]["messages"][1]["content"]
     assert "coherent paragraph" in calls[0]["messages"][0]["content"]
     assert closed == [True]
+
+
+def test_detail_adapter_receives_reference_status_and_requests_chinese_explanation():
+    calls = []
+    expected = SchoolDetailSummaryDraft(sections=[{
+        "field": "housing", "text": "來源提到住宿辦公室提供合租選項。", "fact_ids": ["housing-" + "a" * 64]
+    }])
+
+    def parse(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(refusal=None, parsed=expected))])
+
+    client = SimpleNamespace(beta=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(parse=parse))),
+                             close=lambda: None)
+    adapter = AzureSchoolSummarizer(
+        config.Settings(azure_enabled=True, azure_openai_endpoint="https://example.openai.azure.com",
+                        azure_openai_key="fixture-key", azure_chat_deployment="fixture-model"),
+        client_factory=lambda _settings: client,
+    )
+    housing = fact("housing", "The housing office lists roommate options.", status="stale")
+
+    assert adapter.summarize_detail("Example University", [housing]) == expected
+    payload = calls[0]["messages"]
+    assert "Traditional Chinese" in payload[0]["content"]
+    assert "reference" in payload[0]["content"].lower()
+    assert '"status": "stale"' in payload[1]["content"]
+    assert '"document_year": null' in payload[1]["content"]

@@ -11,11 +11,12 @@ from exangent.domain.living_cost import ExchangeRateSnapshot
 from exangent.domain.school_information import SchoolFact, year_end
 from exangent.domain.student_budget import parse_monthly_total
 
-_RENT = re.compile(r"(?i)\b(?:housing|rent|accommodation|dormitory)\b|房租|住宿|宿舍")
+_RENT = re.compile(r"(?i)\b(?:housing|rent|accommodation|dormitory|residence|résidence|logement)\b|房租|住宿|宿舍")
 _EXCLUDES_RENT = re.compile(r"(?i)without\s+rent|excluding\s+rent|不含房租|未含房租")
 _PRICE = re.compile(
-    r"(?i)(?P<currency>\b(?:EUR|USD|GBP|JPY|TWD|CAD|AUD|CHF|CNY|KRW|SGD|SEK|NOK|DKK|CZK|PLN|HUF|HKD)\b|€|£|zł)\s*(?P<amount>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"(?i)(?P<currency>\b(?:EUR|USD|GBP|JPY|TWD|CAD|AUD|CHF|CNY|KRW|SGD|SEK|NOK|DKK|CZK|PLN|HUF|HKD)\b|US\$|C\$|\$|€|£|zł)\s*(?P<amount>\d+(?:,\d{3})*(?:\.\d+)?)"
 )
+_PRICE_AFTER = re.compile(r"(?i)(?P<amount>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?P<currency>US\$|C\$|\$|€|£|zł)")
 
 
 class StudentMonthlyBudget(BaseModel):
@@ -83,12 +84,17 @@ def summarize_school_costs(
             if reference is None:
                 reference = budget
             continue
-        match = _PRICE.search(text)
+        match = _PRICE.search(text) or _PRICE_AFTER.search(text)
         if not match:
             continue
-        currency = {"€": "EUR", "£": "GBP", "zł": "PLN"}.get(
-            match.group("currency"), match.group("currency").upper()
+        symbol = match.group("currency")
+        currency = {"€": "EUR", "£": "GBP", "zł": "PLN", "C$": "CAD", "US$": "USD"}.get(
+            symbol, symbol.upper()
         )
+        if symbol == "$":
+            currency = {"CAN": "CAD", "USA": "USD"}.get(fact.school_id.split(":", 1)[0], "")
+            if not currency:
+                continue
         if _EXCLUDES_RENT.search(text):
             item = "不含房租的生活費"
         elif _RENT.search(text):

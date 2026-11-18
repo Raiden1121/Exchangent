@@ -1,4 +1,5 @@
-import type { SchoolComparisonResponse } from '../api/client'
+import type { RankedExplorationSchool, SchoolComparisonResponse } from '../api/client'
+import { isSchoolResearchReady, schoolResearchStatusLabel } from './schoolResearchStatus'
 
 export function schoolSourceAnchor(schoolId: string, sourceId: string): string {
   return `school-source-${encodeURIComponent(schoolId)}-${encodeURIComponent(sourceId)}`
@@ -13,8 +14,10 @@ function statusLabel(status: string): string {
   return status === 'available' ? '已有資料' : status === 'reference' ? '僅供參考' : '待查證'
 }
 
-export function SchoolComparison({ comparison, selectedSchoolId, onSelect, onSourceSelect }: {
+export function SchoolComparison({ comparison, selectedSchools, rankedSchools = [], selectedSchoolId, onSelect, onSourceSelect }: {
   comparison: SchoolComparisonResponse
+  selectedSchools: Array<{ school_id: string; school_name: string }>
+  rankedSchools?: RankedExplorationSchool[]
   selectedSchoolId: string | null
   onSelect: (school: { schoolId: string; schoolName: string }) => void
   onSourceSelect: (schoolId: string, sourceId: string) => void
@@ -23,14 +26,28 @@ export function SchoolComparison({ comparison, selectedSchoolId, onSelect, onSou
     <div className="school-comparison-heading"><div>
       <h2 id="school-comparison-heading">已選學校比較</h2>
       <p>先看最多五校的資料狀態，再選學校閱讀完整來源。各校資格狀態與偏好分數分開判斷。</p>
-    </div><span>{comparison.schools.length}／5 校</span></div>
+    </div><span>{selectedSchools.length}／5 校</span></div>
     <p className="school-comparison-scroll-hint">表格可左右捲動，查看生活費、交通與學生支援等欄位。</p>
     <div className="school-comparison-scroll" role="region" aria-label="已選學校比較表，手機可左右捲動" tabIndex={0}>
       <table><thead><tr><th scope="col">學校</th><th scope="col">本校資格</th>
         {columns.slice(0, 3).map(([, label]) => <th scope="col" key={label}>{label}</th>)}
         <th scope="col">學生完整月預算</th><th scope="col">部分價格</th><th scope="col">城市相對指標</th>
         {columns.slice(3).map(([, label]) => <th scope="col" key={label}>{label}</th>)}<th scope="col">研究與資料新舊</th>
-      </tr></thead><tbody>{comparison.schools.map((school) => <tr key={school.school_id} data-version={school.data_version}>
+      </tr></thead><tbody>{selectedSchools.map((selected) => {
+        const school = comparison.schools.find((item) => item.school_id === selected.school_id)
+        if (!school || !isSchoolResearchReady(school.research_progress.status)) {
+          const status = school?.research_progress.status ?? 'not_started'
+          const label = schoolResearchStatusLabel(status)
+          return <tr key={selected.school_id}>
+            <th scope="row"><button type="button" aria-current={selected.school_id === selectedSchoolId ? 'true' : undefined}
+              className={selected.school_id === selectedSchoolId ? 'comparison-school-selected' : ''}
+              onClick={() => onSelect({ schoolId: selected.school_id, schoolName: selected.school_name })}>{selected.school_name}</button>
+              {school && <small>{school.city ? `${school.city} · ` : ''}{school.country}</small>}</th>
+            {Array.from({ length: 9 }, (_, index) => <td key={index} className="school-comparison-pending">{label}</td>)}
+            <td><strong>{label}</strong></td>
+          </tr>
+        }
+        return <tr key={school.school_id} data-version={school.data_version}>
         <th scope="row"><button type="button" aria-current={school.school_id === selectedSchoolId ? 'true' : undefined} className={school.school_id === selectedSchoolId ? 'comparison-school-selected' : ''}
           onClick={() => onSelect({ schoolId: school.school_id, schoolName: school.school_name })}>{school.school_name}</button>
           <small>{school.city ? `${school.city} · ` : ''}{school.country}</small></th>
@@ -55,12 +72,16 @@ export function SchoolComparison({ comparison, selectedSchoolId, onSelect, onSou
           const budget = cost?.monthly_budget
           const partial = cost?.partial_prices ?? []
           const index = cost?.city_index
+          const estimate = rankedSchools.find((item) => item.school_id === school.school_id)?.preference_matches.find((match) =>
+            match.status !== 'unknown' && match.estimate_range?.includes_housing === true &&
+            match.estimate_range.lower >= 0 && match.estimate_range.upper >= match.estimate_range.lower)?.estimate_range
           const budgetNumber = budget ? school.source_index[budget.source_id] : null
           const partialNumber = partial[0] ? school.source_index[partial[0].source_id] : null
           return <>
-            <td><strong>{budget ? budget.status === 'comparable' ? '可比較' : '僅供參考' : '尚無完整月費'}</strong>
+            <td><strong>{budget ? budget.status === 'comparable' ? '可比較' : '僅供參考' : estimate ? '模型預估' : '尚無完整月費'}</strong>
               {budget && <span>{budget.currency} {budget.lower}–{budget.upper}／月</span>}
-              <small>{budget?.reason ?? cost?.reason ?? '尚無可核對資料。'}</small>
+              {!budget && estimate && <span>{estimate.unit} {estimate.lower}–{estimate.upper}／月（含住宿）</span>}
+              <small>{estimate && !budget ? 'Step 4 偏好預估；公開來源尚無可比較的完整月費。' : budget?.reason ?? cost?.reason ?? '尚無可核對資料。'}</small>
               {budgetNumber && budget && <a href={`#${schoolSourceAnchor(school.school_id, budget.source_id)}`}
                 onClick={(event) => { event.preventDefault(); onSourceSelect(school.school_id, budget.source_id) }}>來源 [{budgetNumber}]</a>}
             </td>
@@ -94,7 +115,7 @@ export function SchoolComparison({ comparison, selectedSchoolId, onSelect, onSou
           <small>資料年份：{Object.values(school.topics).map((topic) => topic.document_year).filter(Boolean).sort().pop() ?? '未明'}</small>
           <small>查閱日期：{Object.values(school.topics).map((topic) => topic.observed_at).filter(Boolean).sort().pop() ?? '未明'}</small>
         </td>
-      </tr>)}</tbody></table>
+      </tr>})}</tbody></table>
     </div>
   </section>
 }

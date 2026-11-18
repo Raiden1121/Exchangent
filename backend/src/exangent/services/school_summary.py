@@ -16,10 +16,11 @@ from exangent.domain.school_summary import (
 )
 
 SUMMARY_VERSION = 3
-DETAIL_SUMMARY_VERSION = 3
+DETAIL_SUMMARY_VERSION = 5
 _FIELDS = {
     "overview": "學校介紹", "programs": "交換方案", "courses": "課程", "housing": "住宿",
     "living_cost": "生活費", "transport": "交通", "student_life": "學生生活",
+    "support_services": "學生支援",
 }
 _FORBIDDEN_CLAIMS = re.compile(r"可申請|已核准|符合資格|保證錄取|保證入學|正式資格")
 _NAVIGATION = re.compile(r"^(?:search here|click here|read more|learn more|key dates|faq)\b|https?://|www\.", re.IGNORECASE)
@@ -29,8 +30,9 @@ _TOPIC_CITATIONS = (
     (re.compile(r"生活費|房租|餐費|學費"), {"living_cost"}),
     (re.compile(r"交通|捷運|公車|火車"), {"transport"}),
     (re.compile(r"社團|學生生活"), {"student_life"}),
-    (re.compile(r"校園|校區"), {"overview", "facilities"}),
+    (re.compile(r"校園|校區"), {"overview", "facilities", "courses", "housing", "transport"}),
 )
+_DETAIL_REFERENCE_FIELDS = {"programs", "courses", "housing", "transport"}
 
 
 def eligible_summary_facts(facts: list[SchoolFact]) -> list[SchoolFact]:
@@ -42,6 +44,18 @@ def eligible_summary_facts(facts: list[SchoolFact]) -> list[SchoolFact]:
             and not _NAVIGATION.search(fact.value.strip())
         ),
         key=lambda fact: (fact.field, fact.source_id, fact.id),
+    )
+
+
+def eligible_detail_summary_facts(facts: list[SchoolFact]) -> list[SchoolFact]:
+    """Allow dated or undated descriptive references without treating them as current facts."""
+    return sorted(
+        (fact for fact in facts
+         if fact.field in _FIELDS
+         and (fact.status == "usable" or
+              fact.status == "stale" and fact.field in _DETAIL_REFERENCE_FIELDS)
+         and not _NAVIGATION.search(fact.value.strip())),
+        key=lambda fact: (fact.field, fact.status != "usable", fact.source_id, fact.id),
     )
 
 
@@ -58,8 +72,39 @@ class SchoolSummaryService:
         ]
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
-    def lookup(self, school_id: str, facts: list[SchoolFact]) -> SchoolSummaryResult | None:
-        return self.store.get_school_summary(school_id, self.fingerprint(facts), SUMMARY_VERSION)
+    @staticmethod
+    def detail_fingerprint(facts: list[SchoolFact]) -> str:
+        payload = [
+            [fact.id, fact.field, fact.value, fact.excerpt, fact.content_hash,
+             fact.status, fact.document_year, fact.valid_period]
+            for fact in eligible_detail_summary_facts(facts)
+        ]
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def lookup(self, school_id: str, facts: list[SchoolFact], *, school_name: str = "") -> SchoolSummaryResult | None:
+        fingerprint = self.fingerprint(facts)
+        cached = self.store.get_school_summary(school_id, fingerprint, SUMMARY_VERSION)
+        if cached is not None:
+            return cached
+        allowed = eligible_summary_facts(facts)
+        by_id = {fact.id: fact for fact in allowed}
+        accepted: list[SummarySentence] = []
+        for previous in self.store.list_recent_school_summaries(school_id, SUMMARY_VERSION):
+            if previous.status != "ready":
+                continue
+            for sentence in previous.sentences:
+                if self._sentence_supported(sentence, school_name, by_id) and sentence not in accepted:
+                    accepted.append(sentence)
+                if len(accepted) == 3:
+                    break
+            if len(accepted) == 3:
+                break
+        if not accepted:
+            return None
+        missing = [label for field, label in _FIELDS.items() if not any(fact.field == field for fact in allowed)]
+        return SchoolSummaryResult(
+            status="ready", fingerprint=fingerprint, sentences=accepted, missing_fields=missing
+        )
 
     def summarize(self, school_id: str, school_name: str, facts: list[SchoolFact]) -> SchoolSummaryResult:
         allowed = eligible_summary_facts(facts)
@@ -98,11 +143,11 @@ class SchoolSummaryService:
         return result
 
     def detail_lookup(self, school_id: str, facts: list[SchoolFact]) -> SchoolSummaryResult | None:
-        return self.store.get_school_summary(school_id, self.fingerprint(facts), DETAIL_SUMMARY_VERSION)
+        return self.store.get_school_summary(school_id, self.detail_fingerprint(facts), DETAIL_SUMMARY_VERSION)
 
     def summarize_detail(self, school_id: str, school_name: str, facts: list[SchoolFact]) -> SchoolSummaryResult:
-        allowed = eligible_summary_facts(facts)
-        fingerprint = self.fingerprint(facts)
+        allowed = eligible_detail_summary_facts(facts)
+        fingerprint = self.detail_fingerprint(facts)
         cached = self.store.get_school_summary(school_id, fingerprint, DETAIL_SUMMARY_VERSION)
         if cached is not None:
             return cached
@@ -111,7 +156,14 @@ class SchoolSummaryService:
             result = SchoolSummaryResult(status="insufficient", fingerprint=fingerprint, missing_fields=missing)
             self.store.save_school_summary(school_id, DETAIL_SUMMARY_VERSION, result)
             return result
-        selected = [item for field in _FIELDS for item in [fact for fact in allowed if fact.field == field][:2]]
+        selected: list[SchoolFact] = []
+        for field in _FIELDS:
+            field_facts = [fact for fact in allowed if fact.field == field]
+            if field == "programs":
+                home_facts = [fact for fact in field_facts if fact.source_id.startswith("home-row:")][:5]
+                field_facts = home_facts + [fact for fact in field_facts
+                                            if fact not in home_facts][:max(0, 2 - len(home_facts))]
+            selected.extend(field_facts[:5 if field == "programs" else 2])
         try:
             draft = SchoolDetailSummaryDraft.model_validate(
                 (self.generator or self._default_generator()).summarize_detail(school_name, selected)

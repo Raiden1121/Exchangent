@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 
-from exangent.adapters.school_store import SchoolSelectionError, SchoolStore
+from exangent.adapters.school_store import SchoolSelectionError, SchoolStore, is_failed_detail_research_job
 from exangent.adapters.store import Store
 from exangent.domain import eligibility
 from exangent.domain.exploration_ranking import SchoolRankingFacts, school_identity_key
@@ -23,6 +24,7 @@ from exangent.domain.school_information import (
     city_identity_key,
     verified_city,
 )
+from exangent.domain.school_summary import SchoolSummaryResult
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.domain.sources import canonicalize_https_url
 from exangent.domain.student_budget import parse_monthly_total
@@ -45,6 +47,13 @@ class SchoolDetailError(RuntimeError):
         self.status_code = status_code
 
 
+logger = logging.getLogger(__name__)
+
+
+class _DetailSelectionChanged(Exception):
+    """The selected school or its research inputs changed while a job ran."""
+
+
 class SchoolDetailService:
     def __init__(
         self,
@@ -61,20 +70,52 @@ class SchoolDetailService:
         self.information_service = information_service or SchoolInformationService(school_store)
         self.summary_service = summary_service or SchoolSummaryService(school_store)
 
-    def get_detail(self, session_id: str, school_id: str) -> dict:
-        state, candidates, contexts = self._selected_school(session_id, school_id)
-        candidate = candidates[0]
+    def _information_for_school(self, candidate: Candidate, candidates: list[Candidate]):
         identity = make_school_identity(candidate.country, candidate.name)
-        if identity.identity_key is None:
-            intro = None
-        else:
-            intro = self.information_service.get_intro_facts(identity.identity_key)
+        intro = (self.information_service.get_intro_facts(identity.identity_key)
+                 if identity.identity_key else None)
         city = verified_city(candidate, intro.facts) if intro else None
         city_key = city_identity_key(candidate.country, city) if city else None
         city_intro = self.information_service.get_intro_facts(city_key) if city_key else None
-        all_facts = [*(intro.facts if intro else []), *(city_intro.facts if city_intro else [])]
+        facts = [*(intro.facts if intro else []), *(city_intro.facts if city_intro else [])]
+        for row in candidates:
+            if not (row.language_text.strip() or row.notes_text.strip()):
+                continue
+            value = "；".join(part for part in (
+                f"交換方案：{row.program}" if row.program else "",
+                f"語言條件：{row.language_text}" if row.language_text else "",
+                f"備註：{row.notes_text}" if row.notes_text else "",
+            ) if part)
+            digest = hashlib.sha256(value.encode()).hexdigest()
+            facts.append(SchoolFact(
+                id=f"home-program:{row.id}:{digest[:16]}",
+                school_id=identity.identity_key or school_identity_key(row),
+                field="programs", value=value, excerpt=value,
+                source_id=f"home-row:{row.document_id}:{row.source_page or 0}",
+                source_type="school_material", source_title=row.source_filename or "交換學校清單",
+                source_page=row.source_page, content_hash=digest,
+            ))
+        return identity, intro, city_intro, facts
+
+    def get_detail(self, session_id: str, school_id: str) -> dict:
+        state, candidates, contexts = self._selected_school(session_id, school_id)
+        candidate = candidates[0]
+        identity, intro, city_intro, all_facts = self._information_for_school(candidate, candidates)
+        city = verified_city(candidate, intro.facts) if intro else None
         facts = [fact.model_dump(mode="json") for fact in all_facts]
         detail_summary = self.summary_service.detail_lookup(school_id, all_facts)
+        if identity.identity_key and (detail_summary is None or "overview" not in detail_summary.sections):
+            prior = self.summary_service.lookup(identity.identity_key, all_facts, school_name=candidate.name)
+            overview_ids = {fact.id for fact in all_facts if fact.field == "overview" and fact.status == "usable"}
+            introduction = next((sentence for sentence in (prior.sentences if prior and prior.status == "ready" else [])
+                                 if sentence.fact_ids and set(sentence.fact_ids) <= overview_ids), None)
+            if introduction is not None:
+                sections = {**(detail_summary.sections if detail_summary else {}), "overview": introduction}
+                detail_summary = (detail_summary.model_copy(update={"status": "ready", "sections": sections})
+                                  if detail_summary else SchoolSummaryResult(
+                                      status="ready", fingerprint=self.summary_service.fingerprint(all_facts),
+                                      sections=sections, missing_fields=prior.missing_fields if prior else [],
+                                  ))
         sections: dict[str, list[dict]] = defaultdict(list)
         for fact in facts:
             sections[fact["field"]].append(fact)
@@ -225,9 +266,10 @@ class SchoolDetailService:
                 stale = next((fact for fact in facts if fact["status"] == "stale"), None)
                 selected = usable or stale
                 summary = (detail["detail_summary"] or {}).get("sections", {}).get(field, {})
-                summary_text = str(summary.get("text") or selected["value"]) if selected else ""
-                if selected and (len(summary_text) > 180 or not re.search(r"[\u3400-\u9fff]", summary_text)):
-                    summary_text = f"已找到可核對的{label}資料；中文摘要待補。"
+                summary_text = str(summary.get("text") or "")
+                if selected and (not summary_text or len(summary_text) > 180
+                                 or not re.search(r"[\u3400-\u9fff]", summary_text)):
+                    summary_text = f"已找到{label}來源，中文說明暫時未完成；請查看來源。"
                 topic_rows[field] = {
                     "status": "available" if usable else "reference" if stale else "missing",
                     "summary": summary_text if selected else None,
@@ -368,18 +410,25 @@ class SchoolDetailService:
 
     def run_research(self, session_id: str, school_id: str, job_id: str) -> dict:
         job = self.school_store.get_detail_research_job(session_id, school_id, job_id)
-        if self._version_key(session_id, school_id, self._selected_school(session_id, school_id)[1]) != job["version_key"]:
-            return self.school_store.update_detail_research_job(
-                session_id, school_id, job_id, {"status": "stale", "phase": "stale"}
-            )
-        if not self.school_store.claim_detail_research_job(session_id, school_id, job_id):
-            return self.school_store.get_detail_research_job(session_id, school_id, job_id)
-        job = self.school_store.get_detail_research_job(session_id, school_id, job_id)
-        _state, candidates, _contexts = self._selected_school(session_id, school_id)
-        representative = candidates[0]
-        identity = make_school_identity(representative.country, representative.name)
-        research_id = identity.identity_key or school_id
+
+        def current_candidates() -> list[Candidate]:
+            try:
+                candidates = self._selected_school(session_id, school_id)[1]
+            except SchoolDetailError as exc:
+                raise _DetailSelectionChanged from exc
+            if self._version_key(session_id, school_id, candidates) != job["version_key"]:
+                raise _DetailSelectionChanged
+            return candidates
+
         try:
+            current_candidates()
+            if not self.school_store.claim_detail_research_job(session_id, school_id, job_id):
+                return self.school_store.get_detail_research_job(session_id, school_id, job_id)
+            candidates = current_candidates()
+            representative = candidates[0]
+            identity = make_school_identity(representative.country, representative.name)
+            research_id = identity.identity_key or school_id
+
             def update_topic(field: str, status: str, outcome: dict | None = None) -> None:
                 current = self.school_store.get_detail_research_job(session_id, school_id, job_id)
                 topic_outcomes = dict(current.get("topic_outcomes") or {})
@@ -394,9 +443,11 @@ class SchoolDetailService:
                       if isinstance(self.researcher, DeepSchoolResearcher)
                       else self.researcher(representative, research_id))
             researched = SchoolRankingFacts.model_validate(result)
+            current_candidates()
             self._persist_research_result(researched)
+            _, _, _, summary_facts = self._information_for_school(representative, candidates)
             self.summary_service.summarize_detail(
-                school_id, candidates[0].name, list(getattr(researched, "facts", []))
+                school_id, representative.name, summary_facts
             )
             gaps = list(getattr(researched, "gaps", []))
             if not getattr(researched, "facts", []):
@@ -412,13 +463,19 @@ class SchoolDetailService:
                     "gaps": list(dict.fromkeys(gaps)),
                 },
             )
-        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        except _DetailSelectionChanged:
+            logger.info("Detail research selection changed for school %s", school_id)
+            return self.school_store.update_detail_research_job(
+                session_id, school_id, job_id, {"status": "stale", "phase": "stale"}
+            )
+        except Exception as exc:
+            logger.exception("Detail research failed for school %s", school_id)
             return self.school_store.update_detail_research_job(
                 session_id,
                 school_id,
                 job_id,
                 {
-                    "status": "partial",
+                    "status": "failed",
                     "phase": "complete",
                     "processed_schools": 1,
                     "gaps": [f"深入研究失敗：{type(exc).__name__}。"],
@@ -554,33 +611,18 @@ class SchoolDetailService:
         }
 
     def _research_progress(self, session_id: str, school_id: str) -> dict:
+        candidates = self._selected_school(session_id, school_id)[1]
+        version_key = self._version_key(session_id, school_id, candidates)
+        job = self.school_store.get_detail_research_job_by_version(session_id, school_id, version_key)
+        if job is not None:
+            return self._job_response(job)
         job = self.school_store.latest_detail_research_job(session_id, school_id)
         if job is not None:
-            candidates = self._selected_school(session_id, school_id)[1]
-            if self._version_key(session_id, school_id, candidates) != job["version_key"]:
+            if version_key != job["version_key"]:
                 job = self.school_store.update_detail_research_job(
                     session_id, school_id, job["job_id"], {"status": "stale", "phase": "stale"}
                 )
             return self._job_response(job)
-        exploration = self.school_store.latest_exploration_job(session_id)
-        if exploration is not None:
-            outcome = next(
-                (
-                    item
-                    for item in exploration.get("outcomes", [])
-                    if item.get("school_id") == school_id
-                ),
-                None,
-            )
-            if outcome is not None:
-                return {
-                    "job_id": exploration["job_id"],
-                    "status": exploration["status"],
-                    "phase": exploration["phase"],
-                    "processed_schools": exploration["processed_schools"],
-                    "total_schools": exploration["total_schools"],
-                    "gaps": [item for item in exploration.get("gaps", []) if item.get("school_id") == school_id],
-                }
         return {"status": "not_started", "phase": "queued", "processed_schools": 0, "total_schools": 1, "gaps": []}
 
     def _version_key(self, session_id: str, school_id: str, candidates: list[Candidate]) -> str:
@@ -693,9 +735,13 @@ class SchoolDetailService:
 
     @staticmethod
     def _job_response(job: dict, reused: bool = False) -> dict:
-        return {
+        response = {
             key: job.get(key)
             for key in (
-                "job_id", "school_id", "status", "phase", "topic_status", "processed_schools", "total_schools", "gaps"
+                "job_id", "school_id", "status", "phase", "topic_status", "topic_outcomes",
+                "processed_schools", "total_schools", "gaps"
             )
         } | {"reused": reused}
+        if is_failed_detail_research_job(job):
+            response["status"] = "failed"
+        return response

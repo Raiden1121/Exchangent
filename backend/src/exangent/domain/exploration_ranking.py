@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,6 +27,8 @@ from exangent.domain.models import (
     PreferenceFactor,
     RequirementCheck,
 )
+from exangent.domain.preference_estimate import EstimateRange, PreferenceEstimate
+from exangent.domain.preference_research import PreferenceTopicResult
 from exangent.domain.ranking import (
     confirmed_preference_factors,
     normalize_preference_value,
@@ -39,6 +42,7 @@ from exangent.domain.school_information import (
     SchoolSource,
     year_end,
 )
+from exangent.domain.school_list_fit import SchoolListFit
 from exangent.domain.student_budget import parse_monthly_total
 
 PreferenceMatchStatus = Literal["matched", "not_matched", "unknown"]
@@ -101,12 +105,15 @@ class CandidateHomeResult(BaseModel):
 
     candidate: Candidate
     result: HomeScreeningResult
+    school_list_fit: SchoolListFit | None = None
 
 
 class SchoolRankingFacts(BaseModel):
     """Evidence ready for scoring; any import/search has already happened upstream."""
 
     model_config = ConfigDict(extra="forbid")
+
+    preference_research_active: bool = False
 
     facts: list[SchoolFact] = Field(default_factory=list)
     sources: list[SchoolSource] = Field(default_factory=list)
@@ -117,6 +124,8 @@ class SchoolRankingFacts(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     city: str | None = None
     city_index: CityCostIndex | None = None
+    preference_topics: list[PreferenceTopicResult] = Field(default_factory=list)
+    preference_estimates: list[PreferenceEstimate] = Field(default_factory=list)
 
 
 class PreferenceMatch(BaseModel):
@@ -128,6 +137,16 @@ class PreferenceMatch(BaseModel):
     status: PreferenceMatchStatus
     explanation: str
     citations: list[RankingCitation] = Field(default_factory=list)
+    contribution: float | None = Field(default=None, ge=0, le=1)
+    metric: str | None = None
+    raw_value: float | None = None
+    unit: str | None = None
+    comparison_group_size: int | None = None
+    comparison_basis: str | None = None
+    estimate_basis: Literal["source_grounded", "mixed", "general_knowledge", "unknown"] | None = None
+    estimate_value: str | None = None
+    estimate_uncertainty: str | None = None
+    estimate_range: EstimateRange | None = None
 
 
 class MonthlyCostCard(BaseModel):
@@ -166,6 +185,7 @@ class ExplorationProgram(BaseModel):
 
     candidate: Candidate
     home_result: HomeScreeningResult
+    school_list_fit: SchoolListFit | None = None
     school_key: str
     city: str | None = None
     city_index: CityCostIndex | None = None
@@ -173,6 +193,7 @@ class ExplorationProgram(BaseModel):
     school_facts: list[SchoolFact] = Field(default_factory=list)
     source_gaps: list[str] = Field(default_factory=list)
     source_warnings: list[str] = Field(default_factory=list)
+    preference_topics: list[PreferenceTopicResult] = Field(default_factory=list)
 
 
 class ExplorationSnapshot(BaseModel):
@@ -184,6 +205,7 @@ class ExplorationSnapshot(BaseModel):
     preferences: list[ExplorationPreference] = Field(default_factory=list)
     programs: list[ExplorationProgram] = Field(default_factory=list)
     ranking_mode: Literal["preference_exploration", "home_screened"] = "home_screened"
+    estimated: bool = False
 
 
 class RankedProgram(BaseModel):
@@ -191,6 +213,7 @@ class RankedProgram(BaseModel):
 
     candidate: Candidate
     home_status: HomeStatus
+    school_list_fit: SchoolListFit | None = None
     score: float | None = Field(default=None, ge=0, le=1)
     coverage: float | None = Field(default=None, ge=0, le=1)
     preference_matches: list[PreferenceMatch] = Field(default_factory=list)
@@ -212,7 +235,9 @@ class RankedSchool(BaseModel):
     school_cost: SchoolCostSummary = Field(default_factory=lambda: SchoolCostSummary(comparison_reason="尚未找到可核對的生活費數字。"))
     cost_evidence: CostEvidence = Field(default_factory=lambda: CostEvidence(status="missing", reason="尚未找到可核對的生活費數字。"))
     rank: int | None = Field(default=None, ge=1)
+    rank_note: str | None = None
     home_status: HomeStatus
+    school_list_fit: SchoolListFit | None = None
     score: float | None = Field(default=None, ge=0, le=1)
     coverage: float | None = Field(default=None, ge=0, le=1)
     best_program_id: str | None = None
@@ -225,6 +250,7 @@ class RankedSchool(BaseModel):
     facts: list[SchoolFact] = Field(default_factory=list)
     source_gaps: list[str] = Field(default_factory=list)
     source_warnings: list[str] = Field(default_factory=list)
+    preference_topics: list[PreferenceTopicResult] = Field(default_factory=list)
 
 
 class ExplorationRanking(BaseModel):
@@ -233,6 +259,7 @@ class ExplorationRanking(BaseModel):
     snapshot_id: str
     ranking_mode: Literal["preference_exploration", "home_screened"] = "home_screened"
     score_enabled: bool
+    estimated: bool = False
     weights: dict[str, int]
     top10: list[RankedSchool] = Field(default_factory=list)
     all: list[RankedSchool] = Field(default_factory=list)
@@ -295,6 +322,7 @@ def build_ranking_snapshot(
                 school_identity_key(entry.candidate)
             )
     programs: list[ExplorationProgram] = []
+    research_facts_by_key: dict[str, SchoolRankingFacts] = {}
     for entry in parsed_entries:
         candidate = entry.candidate
         key = school_identity_key(candidate)
@@ -306,6 +334,7 @@ def build_ranking_snapshot(
         school_facts = _lookup_school_facts(
             facts_by_school, key, candidate, identity.identity_key if can_use_base_facts else None
         )
+        research_facts_by_key[key] = school_facts
         matches = [
             _match_preference(preference, candidate, school_facts, source_versions)
             for preference in preferences
@@ -314,6 +343,7 @@ def build_ranking_snapshot(
             ExplorationProgram(
                 candidate=candidate,
                 home_result=entry.result,
+                school_list_fit=entry.school_list_fit,
                 school_key=key,
                 city=school_facts.city,
                 city_index=school_facts.city_index,
@@ -321,17 +351,12 @@ def build_ranking_snapshot(
                 school_facts=school_facts.facts,
                 source_gaps=school_facts.gaps,
                 source_warnings=school_facts.warnings,
+                preference_topics=school_facts.preference_topics,
             )
         )
 
     programs.sort(key=lambda item: (item.school_key, item.candidate.id.casefold(), item.candidate.id))
     version = str(selection_version)
-    fingerprint_data = {
-        "selection_version": version,
-        "source_versions": dict(sorted(source_versions.items())),
-        "preferences": [item.model_dump(mode="json") for item in preferences],
-        "programs": [item.model_dump(mode="json") for item in programs],
-    }
     # An uploaded notice may contain drafted clauses without a single reviewed
     # eligibility rule. Those clauses cannot screen applicants yet, but they
     # must not hide the schools from a preference-only exploration list.
@@ -341,8 +366,7 @@ def build_ranking_snapshot(
         "home_rule_classification_unconfirmed",
     }
     no_reviewed_home_screen = bool(programs) and all(
-        item.home_result.status == "unknown"
-        and bool(unscreenable_issues.intersection(item.home_result.issues))
+        bool(unscreenable_issues.intersection(item.home_result.issues))
         and not any(
             check.requirement.home_rule_classification == "eligibility"
             and check.requirement.home_rule_classification_confirmed
@@ -351,7 +375,18 @@ def build_ranking_snapshot(
         for item in programs
     )
     ranking_mode = "preference_exploration" if no_reviewed_home_screen else "home_screened"
-    fingerprint_data["ranking_mode"] = ranking_mode
+    _apply_research_comparisons(programs, preferences, research_facts_by_key, ranking_mode)
+    estimated = any(facts.preference_estimates for facts in research_facts_by_key.values())
+    if estimated:
+        _apply_model_estimates(programs, preferences, research_facts_by_key)
+    fingerprint_data = {
+        "selection_version": version,
+        "source_versions": dict(sorted(source_versions.items())),
+        "preferences": [item.model_dump(mode="json") for item in preferences],
+        "programs": [item.model_dump(mode="json") for item in programs],
+        "ranking_mode": ranking_mode,
+        "estimated": estimated,
+    }
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
@@ -364,7 +399,276 @@ def build_ranking_snapshot(
         preferences=preferences,
         programs=programs,
         ranking_mode=ranking_mode,
+        estimated=estimated,
     )
+
+
+def _apply_model_estimates(
+    programs: list[ExplorationProgram], preferences: list[ExplorationPreference],
+    facts_by_key: dict[str, SchoolRankingFacts],
+) -> None:
+    for program in programs:
+        facts = facts_by_key[program.school_key]
+        estimates = {item.preference_id: item for item in facts.preference_estimates}
+        source_facts = {fact.source_id: fact for fact in facts.facts}
+        topic_sources = {item.source_id: (item, topic.intent.metric)
+                         for topic in facts.preference_topics for item in topic.evidence}
+        for preference in preferences:
+            estimate = estimates.get(preference.id)
+            if estimate is None:
+                estimate = PreferenceEstimate(
+                    school_id=program.school_key, preference_id=preference.id,
+                    basis="unknown", reason="此偏好暫無可用估計。",
+                )
+            citations = []
+            for quote in estimate.source_quotes:
+                fact = source_facts.get(quote.source_id)
+                if fact:
+                    citations.append(RankingCitation(
+                        source_id=fact.source_id, source_type=fact.source_type,
+                        title=fact.source_title, excerpt=quote.excerpt,
+                        url=fact.source_url, page=fact.source_page,
+                        observed_at=fact.observed_at, document_year=fact.document_year,
+                        content_hash=fact.content_hash,
+                    ))
+                elif topic_record := topic_sources.get(quote.source_id):
+                    topic_source, topic_metric = topic_record
+                    citations.append(RankingCitation(
+                        source_id=topic_source.source_id,
+                        source_type="city_web" if topic_metric == "city_price_index" else "general_web",
+                        title=topic_source.source_title, excerpt=quote.excerpt,
+                        url=topic_source.source_url, page=topic_source.source_page,
+                        observed_at=topic_source.observed_at,
+                        document_year=topic_source.document_year,
+                        content_hash=topic_source.content_hash,
+                    ))
+            detail = f"{estimate.value}。{estimate.reason}" if estimate.value else estimate.reason
+            _replace_match(program, preference.id, PreferenceMatch(
+                preference_id=preference.id, key=preference.key, value=preference.value,
+                status=("unknown" if estimate.score is None else
+                        "matched" if estimate.score >= 0.5 else "not_matched"),
+                explanation=detail or "此偏好暫無可用估計。",
+                citations=citations, contribution=estimate.score,
+                estimate_basis=estimate.basis, estimate_value=estimate.value,
+                estimate_uncertainty=estimate.uncertainty,
+                estimate_range=estimate.estimate_range,
+            ))
+
+
+def _apply_research_comparisons(
+    programs: list[ExplorationProgram], preferences: list[ExplorationPreference],
+    facts_by_key: dict[str, SchoolRankingFacts], ranking_mode: str,
+) -> None:
+    """Compare only selected, home-admissible schools on one shared measurement."""
+    eligible_keys = {
+        program.school_key for program in programs
+        if (program.school_list_fit.status if program.school_list_fit else program.home_result.status) == "met"
+        or (ranking_mode == "preference_exploration" and program.home_result.status == "unknown")
+    }
+    for preference in preferences:
+        topics = {
+            key: next((item for item in facts.preference_topics
+                       if item.intent.preference_id == preference.id), None)
+            for key, facts in facts_by_key.items() if key in eligible_keys
+        }
+        if not any(topics.values()):
+            continue
+        metrics = {topic.intent.metric for topic in topics.values() if topic}
+        if not metrics & {"city_price_index", "monthly_student_budget", "transit_minutes", "distance_km"}:
+            continue
+        directions = {topic.intent.direction for topic in topics.values() if topic}
+        if len(directions) != 1 or "match" in directions:
+            for program in programs:
+                if program.school_key in eligible_keys:
+                    _replace_match(program, preference.id, _unknown_match(
+                        preference, "研究題目的比較方向不一致或尚未釐清，暫不排名。"
+                    ))
+            continue
+        direction = next(iter(directions))
+        cohort: dict[str, tuple[float, str, str, str, list[RankingCitation]]] = {}
+        if metrics & {"city_price_index", "monthly_student_budget"}:
+            cohort = _relative_cost_cohort(topics, facts_by_key)
+        elif metrics & {"transit_minutes", "distance_km"}:
+            cohort = _relative_transport_cohort(topics, facts_by_key)
+        if len(cohort) < 2:
+            for program in programs:
+                if program.school_key not in eligible_keys:
+                    continue
+                reason = topics.get(program.school_key).reason if topics.get(program.school_key) else "尚未取得此題目的資料。"
+                _replace_match(program, preference.id, _unknown_match(
+                    preference, f"{reason} 本次已選學校不足兩所具同口徑資料，暫不排名。"
+                ))
+            continue
+        ordered = sorted(value[0] for value in cohort.values())
+        equal = len(set(ordered)) == 1
+        for program in programs:
+            if program.school_key not in eligible_keys:
+                continue
+            measured = cohort.get(program.school_key)
+            if measured is None:
+                _replace_match(program, preference.id, _unknown_match(
+                    preference, "此校沒有與本次其他已選學校同口徑的資料，暫不計入相對排名。"
+                ))
+                continue
+            value, metric, unit, basis, citations = measured
+            first_rank = ordered.index(value) + 1
+            tied = ordered.count(value)
+            average_rank = first_rank + (tied - 1) / 2
+            relative_position = (average_rank - 1) / (len(ordered) - 1)
+            contribution = 0.5 if equal else 1 - relative_position if direction == "lower" else relative_position
+            label = "物價" if metric in {"city_price_index", "monthly_student_budget"} else "交通"
+            match = PreferenceMatch(
+                preference_id=preference.id, key=preference.key, value=preference.value,
+                status="matched" if contribution >= 0.5 else "not_matched",
+                explanation=(f"本次 {len(ordered)} 所同口徑已選學校中，{label}數值 {value:g} {unit}；"
+                             f"{basis}。數值越{'低' if direction == 'lower' else '高'}越符合這項偏好。"),
+                citations=citations, contribution=round(contribution, 6),
+                metric=metric, raw_value=value, unit=unit,
+                comparison_group_size=len(ordered), comparison_basis=basis,
+            )
+            _replace_match(program, preference.id, match)
+
+
+def _replace_match(program: ExplorationProgram, preference_id_value: str, replacement: PreferenceMatch) -> None:
+    program.preference_matches = [
+        replacement if item.preference_id == preference_id_value else item
+        for item in program.preference_matches
+    ]
+
+
+def _largest_cohort(groups: dict[tuple, dict]) -> dict:
+    if not groups:
+        return {}
+    selected = min(groups, key=lambda key: (-len(groups[key]), str(key)))
+    return groups[selected] if len(groups[selected]) >= 2 else {}
+
+
+def _budget_coverage(excerpt: str) -> tuple[str, ...] | None:
+    """Keep monthly estimates with different stated living-cost coverage separate."""
+    terms = {
+        "rent": r"(?i)\b(?:rent|housing|accommodation|dormitory)\b|房租|住宿|宿舍",
+        "food": r"(?i)\b(?:food|meals?|groceries)\b|餐費|伙食",
+        "transport": r"(?i)\b(?:transport|transit)\b|交通",
+        "utilities": r"(?i)\b(?:utilities|electricity|heating)\b|水電|暖氣",
+        "insurance": r"(?i)\b(?:insurance|healthcare)\b|保險|醫療",
+    }
+    if re.search(r"(?i)\b(?:excluding|without)\s+(?:food|meals?|transport|transit|utilities|insurance|healthcare)\b|不含(?:餐費|伙食|交通|水電|保險|醫療)", excerpt):
+        return None
+    return tuple(sorted(key for key, pattern in terms.items() if re.search(pattern, excerpt)))
+
+
+def _relative_cost_cohort(topics: dict[str, PreferenceTopicResult | None],
+                          facts_by_key: dict[str, SchoolRankingFacts]) -> dict:
+    index_groups: dict[tuple, dict] = {}
+    for school_key, topic in topics.items():
+        facts = facts_by_key[school_key]
+        index = facts.city_index
+        if (topic is None or topic.status != "usable" or index is None
+                or index.licence_status not in {"authorized_api", "open_data"}
+                or not re.search(r"\b20\d{2}\b", index.period)
+                or max(map(int, re.findall(r"\b20\d{2}\b", index.period))) < facts.as_of.year - 2
+                or index.observed_at.year < facts.as_of.year - 2
+                or index.observed_at > facts.as_of):
+            continue
+        key = (index.provider, index.metric, index.baseline, index.includes_rent, index.period)
+        citation = RankingCitation(
+            source_id=f"city-index:{index.provider}:{index.city}", source_type="city_web",
+            title=f"{index.provider} {index.metric}",
+            excerpt=f"{index.city}: {index.value:g}; {index.baseline}; {index.period}",
+            url=str(index.source_url), observed_at=index.observed_at,
+        )
+        index_groups.setdefault(key, {})[school_key] = (
+            index.value, "city_price_index", "指標點", f"{index.provider}，{index.baseline}，{index.period}，"
+            + ("含房租" if index.includes_rent else "不含房租"), [citation],
+        )
+    index_cohort = _largest_cohort(index_groups)
+    if index_cohort:
+        return index_cohort
+
+    native_groups: dict[tuple, dict] = {}
+    conversion_groups: dict[tuple, dict] = {}
+    for school_key, topic in topics.items():
+        if topic is None or topic.status != "usable":
+            continue
+        facts = facts_by_key[school_key]
+        summary = summarize_school_costs(facts.facts, facts.exchange_rates, facts.as_of)
+        budget = summary.monthly_budget
+        if budget is None or budget.status != "comparable":
+            continue
+        source_fact = next((fact for fact in facts.facts
+                            if fact.source_id == budget.source_id and fact.field == "living_cost"
+                            and fact.status == "usable"), None)
+        if source_fact is None:
+            continue
+        coverage = _budget_coverage(source_fact.excerpt)
+        if coverage is None:
+            continue
+        scope = "city" if source_fact.source_type == "city_web" else "school"
+        year = year_end(budget.document_year)
+        if year is None:
+            continue
+        midpoint = (Decimal(budget.lower) + Decimal(budget.upper)) / 2
+        citation = _fact_citation(source_fact, facts.sources)
+        native_key = (scope, year, budget.currency, coverage)
+        native_groups.setdefault(native_key, {})[school_key] = (
+            float(midpoint), "monthly_student_budget", f"{budget.currency}／月",
+            f"{year} 年{scope}學生完整月費，含房租；範圍 {budget.lower}–{budget.upper}", [citation],
+        )
+        if facts.exchange_rates:
+            converted = estimate_twd(
+                LivingCost(amount=midpoint, currency=budget.currency, period="month"),
+                facts.exchange_rates, facts.as_of,
+            )
+            if converted.status == "known" and converted.approximate_twd is not None:
+                conversion_groups.setdefault((scope, year, coverage), {})[school_key] = (
+                    float(converted.approximate_twd), "monthly_student_budget", "約 TWD／月",
+                    f"{year} 年{scope}學生完整月費，含房租；以有日期匯率換算",
+                    [citation, *[_rate_citation(rate) for rate in converted.rates_used]],
+                )
+    native = _largest_cohort(native_groups)
+    converted = _largest_cohort(conversion_groups)
+    return converted if len(converted) > len(native) else native
+
+
+def _relative_transport_cohort(topics: dict[str, PreferenceTopicResult | None],
+                               facts_by_key: dict[str, SchoolRankingFacts]) -> dict:
+    groups: dict[tuple, dict] = {}
+    for school_key, topic in topics.items():
+        if topic is None:
+            continue
+        for evidence in topic.evidence:
+            if (evidence.status != "usable" or evidence.numeric_value is None
+                    or evidence.metric not in {"transit_minutes", "distance_km"}
+                    or not evidence.campus or not evidence.airport or not evidence.period):
+                continue
+            if evidence.metric == "transit_minutes" and (
+                evidence.unit not in {"minutes", "min", "分鐘"}
+                or not evidence.transport_mode
+                or evidence.transport_mode.casefold() in {"car", "taxi", "driving", "開車", "計程車"}
+            ):
+                continue
+            if evidence.metric == "distance_km" and evidence.unit not in {"km", "公里"}:
+                continue
+            years = [int(value) for value in re.findall(r"\b20\d{2}\b", evidence.period)]
+            if (not years or max(years) < facts_by_key[school_key].as_of.year - 2
+                    or evidence.observed_at and evidence.observed_at > facts_by_key[school_key].as_of):
+                continue
+            year = max(years)
+            key = (evidence.metric, evidence.unit, year)
+            citation = RankingCitation(
+                source_id=evidence.source_id, source_type="general_web",
+                title=evidence.source_title, excerpt=evidence.excerpt,
+                url=evidence.source_url, page=evidence.source_page,
+                observed_at=evidence.observed_at, document_year=evidence.document_year,
+                content_hash=evidence.content_hash,
+            )
+            entry = (evidence.numeric_value, evidence.metric, evidence.unit or "",
+                     f"{year} 年{evidence.campus}校區至{evidence.airport}，{evidence.transport_mode or '距離'}",
+                     [citation])
+            previous = groups.setdefault(key, {}).get(school_key)
+            if previous is None or entry[0] < previous[0]:
+                groups[key][school_key] = entry
+    return _largest_cohort(groups)
 
 
 def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, int]) -> ExplorationRanking:
@@ -379,7 +683,7 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
     normalized_weights = {
         item.id: weights.get(item.id, item.default_weight) for item in snapshot.preferences
     }
-    programs = [_rank_program(item, normalized_weights, snapshot.ranking_mode) for item in snapshot.programs]
+    programs = [_rank_program(item, normalized_weights, snapshot.ranking_mode, snapshot.estimated) for item in snapshot.programs]
     grouped: dict[str, list[tuple[ExplorationProgram, RankedProgram]]] = {}
     for source_program, ranked_program in zip(snapshot.programs, programs, strict=True):
         grouped.setdefault(source_program.school_key, []).append((source_program, ranked_program))
@@ -408,12 +712,34 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
             if (school.coverage or 0) > 0:
                 ranked_schools[index] = school.model_copy(update={"rank": next_rank})
                 next_rank += 1
+        if snapshot.estimated:
+            for index in range(1, len(ranked_schools)):
+                previous, current = ranked_schools[index - 1], ranked_schools[index]
+                if previous.rank is None or current.rank is None:
+                    continue
+                close = abs((previous.score or 0) - (current.score or 0)) <= 0.05
+                ranges = {match.preference_id: match.estimate_range
+                          for match in previous.preference_matches if match.estimate_range}
+                overlapping = any(
+                    other.estimate_range and ranges[other.preference_id].unit == other.estimate_range.unit
+                    and ranges[other.preference_id].lower <= other.estimate_range.upper
+                    and other.estimate_range.lower <= ranges[other.preference_id].upper
+                    for other in current.preference_matches if other.preference_id in ranges
+                )
+                if close or overlapping:
+                    ranked_schools[index - 1] = previous.model_copy(update={
+                        "rank_note": "相鄰學校估計分數接近或區間重疊，名次差距可能不顯著。",
+                    })
+                    ranked_schools[index] = current.model_copy(update={
+                        "rank_note": "相鄰學校估計分數接近或區間重疊，名次差距可能不顯著。",
+                    })
     unknown_schools.sort(key=_school_sort_key)
     ineligible_schools.sort(key=_school_sort_key)
     return ExplorationRanking(
         snapshot_id=snapshot.snapshot_id,
         ranking_mode=snapshot.ranking_mode,
         score_enabled=score_enabled,
+        estimated=snapshot.estimated,
         weights=normalized_weights,
         top10=ranked_schools[:10],
         all=ranked_schools,
@@ -422,17 +748,27 @@ def rerank(snapshot: ExplorationSnapshot | dict[str, Any], weights: dict[str, in
     )
 
 
-def _rank_program(item: ExplorationProgram, weights: dict[str, int], ranking_mode: str) -> RankedProgram:
-    status = item.home_result.status
+def _rank_program(item: ExplorationProgram, weights: dict[str, int], ranking_mode: str, estimated: bool) -> RankedProgram:
+    status = item.school_list_fit.status if item.school_list_fit else item.home_result.status
     matches = item.preference_matches
     denominator = sum(weights.values())
     score = None
     coverage = None
     if denominator and (status == "met" or ranking_mode == "preference_exploration"):
         score = sum(
-            weights.get(match.preference_id, 0)
+            weights.get(match.preference_id, 0) * (match.contribution if match.contribution is not None else 1)
             for match in matches
             if match.status == "matched"
+        ) / denominator
+        if estimated:
+            score += sum(
+                weights.get(match.preference_id, 0) * 0.5
+                for match in matches if match.status == "unknown"
+            ) / denominator
+        score += sum(
+            weights.get(match.preference_id, 0) * match.contribution
+            for match in matches
+            if match.status == "not_matched" and match.contribution is not None
         ) / denominator
         coverage = sum(
             weights.get(match.preference_id, 0)
@@ -443,6 +779,7 @@ def _rank_program(item: ExplorationProgram, weights: dict[str, int], ranking_mod
     return RankedProgram(
         candidate=item.candidate,
         home_status=status,
+        school_list_fit=item.school_list_fit,
         score=round(score, 6) if score is not None and coverage else None,
         coverage=round(coverage, 6) if coverage is not None else None,
         preference_matches=matches,
@@ -540,6 +877,7 @@ def _rank_school(
         school_cost=school_cost,
         cost_evidence=describe_cost_evidence(list(facts.values()), school_cost),
         home_status=status,
+        school_list_fit=winner.school_list_fit,
         score=winner.score if status == "met" or ranking_mode == "preference_exploration" else None,
         coverage=winner.coverage if status == "met" or ranking_mode == "preference_exploration" else None,
         best_program_id=winner.candidate.id if status == "met" else None,
@@ -554,6 +892,7 @@ def _rank_school(
         facts=sorted(facts.values(), key=lambda fact: (fact.field, fact.source_id, fact.id)),
         source_gaps=sorted(gaps),
         source_warnings=sorted(warnings),
+        preference_topics=source_program.preference_topics,
     )
 
 
@@ -604,6 +943,8 @@ def _merge_school_facts(*values: SchoolRankingFacts | None) -> SchoolRankingFact
     costs: dict[tuple[str | None, str, str | None], LivingCost] = {}
     gaps: set[str] = set()
     warnings: set[str] = set()
+    topics: dict[str, PreferenceTopicResult] = {}
+    estimates: dict[str, PreferenceEstimate] = {}
     snapshots = {value.exchange_rates.snapshot_id: value.exchange_rates for value in present if value.exchange_rates}
     cities = {value.city for value in present if value.city}
     for value in present:
@@ -615,10 +956,15 @@ def _merge_school_facts(*values: SchoolRankingFacts | None) -> SchoolRankingFact
             costs.setdefault((cost.source_id, cost.currency, str(cost.amount)), cost)
         gaps.update(value.gaps)
         warnings.update(value.warnings)
+        for topic in value.preference_topics:
+            topics.setdefault(topic.intent.preference_id, topic)
+        for estimate in value.preference_estimates:
+            estimates.setdefault(estimate.preference_id, estimate)
     exchange_rates = next(iter(snapshots.values())) if len(snapshots) == 1 else None
     if len(snapshots) > 1:
         warnings.add("不同來源使用了不同匯率版本，預算比較維持未知。")
     return SchoolRankingFacts(
+        preference_research_active=any(value.preference_research_active for value in present),
         facts=list(facts.values()),
         sources=list(sources.values()),
         living_costs=list(costs.values()),
@@ -628,6 +974,8 @@ def _merge_school_facts(*values: SchoolRankingFacts | None) -> SchoolRankingFact
         warnings=sorted(warnings),
         city=next(iter(cities)) if len(cities) == 1 else None,
         city_index=next((value.city_index for value in present if value.city_index is not None), None),
+        preference_topics=list(topics.values()),
+        preference_estimates=list(estimates.values()),
     )
 
 
@@ -675,6 +1023,8 @@ def _match_preference(
         return _match_budget(preference, facts, source_versions)
     if preference.key == "regional_travel":
         return _match_region(preference, candidate)
+    if facts.preference_research_active:
+        return _unknown_match(preference, "需依已確認偏好的研究題目取得可比較證據，暫不以介紹文字給分。")
     if preference.key == "course_interest":
         fields = {"courses", "programs"}
     elif preference.key == "transport":

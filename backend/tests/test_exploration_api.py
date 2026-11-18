@@ -2,17 +2,16 @@ import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 from time import sleep
 
 import pytest
-from fastapi.testclient import TestClient
-
 from exangent.adapters.azure.foundry_web import FoundryWebSearchUnavailable
 from exangent.adapters.school_store import ExplorationConcurrencyError, SchoolStore
 from exangent.adapters.store import Store
 from exangent.api import main as api_main
 from exangent.domain.exploration_ranking import SchoolRankingFacts
+from exangent.domain.living_cost import ExchangeRateSnapshot
 from exangent.domain.models import (
     AdvisorState,
     AdvisorSummaryRequest,
@@ -27,13 +26,14 @@ from exangent.domain.school_identity import make_school_identity
 from exangent.domain.school_information import SchoolFact, SchoolSource
 from exangent.services.advisor import AdvisorService
 from exangent.services.exploration import (
+    RESEARCH_PIPELINE_VERSION,
     ExplorationError,
     ExplorationService,
-    RESEARCH_PIPELINE_VERSION,
     SelectedSchoolResearcher,
 )
 from exangent.services.school_information import SchoolInformationService
 from exangent.services.school_summary import SchoolSummaryService
+from fastapi.testclient import TestClient
 
 
 def _home_requirement():
@@ -120,7 +120,27 @@ class Researcher:
 
 
 @pytest.fixture
-def services(tmp_path):
+def services(tmp_path, monkeypatch):
+    class OfflinePlanner:
+        def plan(self, _factors, _schools):
+            return []
+
+    class OfflineSummaryGenerator:
+        def summarize(self, _school_name, _facts):
+            return {"sentences": []}
+
+    class OfflineExplanationGenerator:
+        def explain(self, _school_name, _matches):
+            return {"sentences": []}
+
+    from exangent.services.preference_explanation import PreferenceExplanationService
+
+    monkeypatch.setattr("exangent.services.exploration.PreferenceResearchPlanner", OfflinePlanner)
+    monkeypatch.setattr("exangent.services.exploration.SchoolSummaryService",
+                        lambda school_store: SchoolSummaryService(
+                            school_store, generator=OfflineSummaryGenerator()))
+    monkeypatch.setattr("exangent.services.exploration.PreferenceExplanationService",
+                        lambda: PreferenceExplanationService(generator=OfflineExplanationGenerator()))
     store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
     school_store = SchoolStore(store.db_path)
     sentinel = object()
@@ -161,6 +181,262 @@ def test_exploration_activity_is_independent_per_school_and_visible_in_progress(
     assert by_school[school_ids[0]]["activity"][0]["created_at"]
     assert by_school[school_ids[1]]["activity"][0]["stage"] == "material"
     assert by_school[school_ids[0]]["current_activity"]["detail"] == "已找到相關公開頁面。"
+
+
+def test_estimated_preferences_are_saved_and_slider_only_reranks(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 2)
+
+    class Estimator:
+        def __init__(self):
+            self.calls = 0
+
+        def estimate(self, preferences, schools):
+            from exangent.domain.preference_estimate import PreferenceEstimate
+
+            self.calls += 1
+            return [PreferenceEstimate(
+                school_id=school.school_id, preference_id=preference.id,
+                score=0.9 if school.school_name.endswith("000") else 0.2,
+                value="依一般知識估計", reason="同批比較", basis="general_knowledge",
+            ) for preference in preferences for school in schools]
+
+    estimator = Estimator()
+    service = ExplorationService(store, school_store, researcher=Researcher(), estimate_service=estimator)
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    ranking = service.get_ranking(session_id)
+    assert [item["score"] for item in ranking["all"]] == [0.9, 0.2]
+    assert ranking["all"][0]["preference_matches"][0]["estimate_basis"] == "general_knowledge"
+    assert service.get_job(session_id, job_id)["estimate_status"] == "complete"
+    service.update_weights(session_id, snapshot_id=ranking["snapshot_id"],
+                           expected_revision=ranking["revision"], weights={ranking["preferences"][0]["id"]: 5})
+    assert estimator.calls == 1
+
+
+def test_estimate_failure_keeps_researched_school_facts(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class FailingEstimator:
+        def estimate(self, _preferences, _schools):
+            raise RuntimeError("fixture model outage")
+
+    service = ExplorationService(store, school_store, researcher=Researcher(),
+                                 estimate_service=FailingEstimator())
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["estimate_status"] == "failed"
+    assert service.get_job(session_id, job_id)["status"] == "partial"
+    assert service.get_ranking(session_id)["all"][0]["facts"]
+
+
+def test_estimate_only_failure_can_retry_without_researching_again(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class RecoveringEstimator:
+        def __init__(self):
+            self.calls = 0
+
+        def estimate(self, preferences, schools):
+            from exangent.domain.preference_estimate import PreferenceEstimate
+
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary model outage")
+            return [PreferenceEstimate(school_id=school.school_id, preference_id=preference.id,
+                                       score=0.7, value="預估", basis="general_knowledge")
+                    for school in schools for preference in preferences]
+
+    researcher = Researcher()
+    estimator = RecoveringEstimator()
+    service = ExplorationService(store, school_store, researcher=researcher, estimate_service=estimator)
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["estimate_status"] == "failed"
+    service.retry(session_id, job_id)
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["estimate_status"] == "complete"
+    assert len(researcher.calls) == 1
+    assert estimator.calls == 2
+
+
+def test_normal_unknown_estimate_completes_without_inventing_a_rank(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class UnknownEstimator:
+        def estimate(self, preferences, schools):
+            from exangent.domain.preference_estimate import PreferenceEstimate
+
+            return [PreferenceEstimate(school_id=school.school_id, preference_id=preference.id,
+                                       basis="unknown", reason="目前無合理估計")
+                    for school in schools for preference in preferences]
+
+    service = ExplorationService(store, school_store, researcher=Researcher(),
+                                 estimate_service=UnknownEstimator())
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["estimate_status"] == "complete"
+    assert service.get_job(session_id, job_id)["status"] == "complete"
+    assert service.get_ranking(session_id)["all"][0]["rank"] is None
+
+
+def test_saved_dated_rates_are_given_to_estimator(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    school_store.save_exchange_rate_snapshot(ExchangeRateSnapshot(
+        snapshot_id="rates-2026-11-18", ecb_observed_at=date(2026, 11, 18),
+        bank_observed_at=datetime(2026, 11, 18, 8, 0, tzinfo=UTC),
+        bank_spot_sell_twd_per_unit={"EUR": 36},
+    ))
+
+    class CapturingEstimator:
+        def __init__(self):
+            self.schools = []
+
+        def estimate(self, preferences, schools):
+            from exangent.domain.preference_estimate import PreferenceEstimate
+
+            self.schools = schools
+            return [PreferenceEstimate(school_id=school.school_id, preference_id=preference.id,
+                                       basis="unknown") for school in schools for preference in preferences]
+
+    estimator = CapturingEstimator()
+    service = ExplorationService(store, school_store, researcher=Researcher(), estimate_service=estimator)
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert estimator.schools[0].exchange_rates.snapshot_id == "rates-2026-11-18"
+
+
+@pytest.mark.parametrize("status", ["partial", "missing"])
+def test_city_budget_gap_activity_persists_without_failing_school(services, status):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class ReportingResearcher(SelectedSchoolResearcher):
+        def __call__(self, candidate, school_id, progress=None):
+            progress("city_budget", status, "城市費用資料尚不足。")
+            return Researcher()(candidate, school_id)
+
+    service = ExplorationService(store, school_store, researcher=ReportingResearcher(school_store))
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+
+    outcome = service.get_job(session_id, job_id)["outcomes"][0]
+    assert outcome["research_status"] == "researched"
+    assert next(step for step in outcome["activity"] if step["stage"] == "city_budget")["status"] == status
+
+
+def test_retry_partial_job_reuses_successful_school_and_recovers_failure(services):
+    store, school_store = services
+    session_id, candidate_ids = seed_ready_session(store, 2)
+    researcher = Researcher(fail_ids={candidate_ids[1]})
+    service = ExplorationService(store, school_store, researcher=researcher)
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["status"] == "partial"
+
+    researcher.fail_ids.clear()
+    retried = service.retry(session_id, job_id)
+    assert retried["job_id"] == job_id
+    assert retried["attempt"] == 2
+    service.run_job(session_id, job_id)
+
+    assert service.get_job(session_id, job_id)["status"] == "complete"
+    assert len(researcher.calls) == 3
+    assert school_store.get_exploration_job(session_id, job_id)["attempt"] == 2
+
+
+def test_background_job_saves_intents_from_confirmed_preferences_only(services):
+    from exangent.domain.preference_research import ResearchIntent
+
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    calls = []
+
+    class Planner:
+        def plan(self, factors, schools):
+            calls.append((factors, schools))
+            return [ResearchIntent(
+                preference_id="pref-test", text="France", topic="確認目的地", scope="school",
+                metric="qualitative", direction="match", query_templates=["{school} country"],
+            )]
+
+    service = ExplorationService(store, school_store, researcher=Researcher(), preference_planner=Planner())
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+
+    saved = school_store.get_exploration_job(session_id, job_id)
+    assert saved["research_intents"][0]["topic"] == "確認目的地"
+    assert calls[0][0][0].value == "France"
+    assert set(calls[0][1][0]) == {"name", "country", "city", "campus"}
+
+
+def test_completed_job_exposes_cited_personalized_explanation(services):
+    from exangent.domain.preference_explanation import (
+        PersonalizedExplanation,
+        PersonalizedSentence,
+    )
+
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class Explainer:
+        def explain(self, school_name, matches):
+            assert school_name == "University 000"
+            assert matches
+            return PersonalizedExplanation(status="ready", sentences=[
+                PersonalizedSentence(text="依已核對的資料，此校符合你選的目的地。", citation_ids=["source-1"])
+            ])
+
+    service = ExplorationService(store, school_store, researcher=Researcher(),
+                                 explanation_service=Explainer())
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+
+    school = service.get_ranking(session_id)["all"][0]
+    assert school["personalized_explanation"]["status"] == "ready"
+    assert school["personalized_explanation"]["sentences"][0]["text"].startswith("依已核對")
+
+
+def test_missing_preference_topic_can_retry_without_discarding_school_facts(services):
+    from exangent.domain.preference_research import (
+        PreferenceTopicResult,
+        ResearchIntent,
+    )
+
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    intent = ResearchIntent(preference_id="pref-topic", text="離機場近", topic="校區到機場",
+                            scope="campus", metric="transit_minutes", direction="lower",
+                            query_templates=["{school} airport route"])
+
+    class Planner:
+        def plan(self, _factors, _schools):
+            return [intent]
+
+    class TopicResearcher(Researcher):
+        def __call__(self, candidate, school_id):
+            result = super().__call__(candidate, school_id)
+            result.preference_topics = [PreferenceTopicResult(
+                intent=intent, status="missing" if len(self.calls) == 1 else "usable",
+                reason="尚未找到路線。" if len(self.calls) == 1 else "路線已核對。",
+            )]
+            return result
+
+    researcher = TopicResearcher()
+    service = ExplorationService(store, school_store, researcher=researcher, preference_planner=Planner())
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["status"] == "partial"
+
+    service.retry(session_id, job_id)
+    service.run_job(session_id, job_id)
+    assert service.get_job(session_id, job_id)["status"] == "complete"
+    assert len(researcher.calls) == 2
+    assert service.get_ranking(session_id)["all"][0]["facts"]
 
 
 def test_running_research_activity_is_visible_before_school_finishes(services):
@@ -335,14 +611,20 @@ def test_ninety_three_schools_use_two_workers_and_publish_each_school(services):
         def __init__(self):
             super().__init__()
             self.lock = Lock()
+            self.first_pair = Barrier(2)
+            self.started = 0
             self.active = 0
             self.maximum = 0
 
         def __call__(self, candidate, school_id):
             with self.lock:
+                self.started += 1
+                first_pair = self.started <= 2
                 self.active += 1
                 self.maximum = max(self.maximum, self.active)
             try:
+                if first_pair:
+                    self.first_pair.wait(timeout=5)
                 sleep(0.002)
                 return super().__call__(candidate, school_id)
             finally:
@@ -430,6 +712,103 @@ def test_searching_school_progress_shows_public_pages_before_school_finishes(ser
     progress = service.get_job(session_id, job_id)
     assert progress["processed_schools"] == 0
     assert progress["outcomes"][0]["public_source_count"] == 1
+    assert progress["outcomes"][0]["new_public_source_count"] == 1
+    assert progress["saved_public_sources"] == 1
+    assert progress["new_public_sources"] == 1
+
+
+def test_saved_public_source_baseline_is_not_counted_as_new(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    school_id = make_school_identity("France", "University 000").identity_key
+    assert school_id is not None
+    school_store.save_school_information(SchoolSource(
+        source_id="saved-page", source_type="general_web", school_id=school_id,
+        school_name="University 000", country="France",
+        url="https://university.example.edu/exchange", title="Exchange students",
+        content_hash="a" * 64, observed_at=date(2026, 11, 17),
+    ), [])
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    job_id = service.start(session_id)["job_id"]
+    outcome = service.get_job(session_id, job_id)["outcomes"][0]
+    assert outcome["public_source_count"] == 1
+    assert outcome["new_public_source_count"] == 0
+    assert service.get_job(session_id, job_id)["new_public_sources"] == 0
+
+
+def test_preference_topic_source_counts_once_as_new(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    job_id = service.start(session_id)["job_id"]
+    school_id = service.get_job(session_id, job_id)["outcomes"][0]["school_id"]
+    school_store.update_exploration_job(session_id, job_id, {"facts_by_school": {school_id: {
+        "preference_topics": [{"evidence": [
+            {"source_id": "a", "source_url": "https://example.edu/cost"},
+            {"source_id": "b", "source_url": "https://example.edu/cost/"},
+        ]}],
+    }}})
+    progress = service.get_job(session_id, job_id)
+    assert progress["saved_public_sources"] == 1
+    assert progress["new_public_sources"] == 1
+
+
+def test_saved_city_source_is_counted_for_school_with_known_city(services):
+    from exangent.domain.school_information import city_identity_key
+
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    city_key = city_identity_key("France", "Paris")
+    school_store.save_school_information(SchoolSource(
+        source_id="paris-cost", source_type="city_web", school_id=city_key,
+        school_name="Paris", city_name="Paris", country="France",
+        url="https://example.edu/paris-cost", title="Paris costs",
+        content_hash="c" * 64, observed_at=date(2026, 11, 18),
+    ), [])
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    job_id = service.start(session_id)["job_id"]
+    school_id = service.get_job(session_id, job_id)["outcomes"][0]["school_id"]
+    school_store.update_exploration_job(session_id, job_id, {"facts_by_school": {school_id: {"city": "Paris"}}})
+    assert service.get_job(session_id, job_id)["saved_public_sources"] == 1
+
+
+def test_new_saved_page_version_starts_fresh_job_after_completed_run(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    service = ExplorationService(store, school_store, researcher=Researcher())
+    first_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, first_id)
+    school_id = make_school_identity("France", "University 000").identity_key
+    school_store.save_school_information(SchoolSource(
+        source_id="updated-page", source_type="general_web", school_id=school_id,
+        school_name="University 000", country="France", url="https://example.edu/new",
+        title="New page", content_hash="b" * 64, observed_at=date(2026, 11, 18),
+    ), [])
+    restarted = service.start(session_id)
+    assert restarted["job_id"] == first_id
+    assert restarted["reused"] is False
+    assert restarted["status"] == "queued"
+
+
+def test_background_exploration_stops_when_session_is_deleted_during_planning(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+
+    class DeletingPlanner:
+        def plan(self, _factors, _schools):
+            store.delete_session(session_id)
+            return []
+
+    service = ExplorationService(
+        store, school_store, researcher=Researcher(), preference_planner=DeletingPlanner(),
+    )
+    started = service.start(session_id)
+
+    result = service.run_job(session_id, started["job_id"])
+
+    assert result == {"job_id": started["job_id"], "status": "cancelled"}
+    with pytest.raises(KeyError, match="exploration job not found"):
+        school_store.get_exploration_job(session_id, started["job_id"])
 
 
 def test_expired_worker_resumes_without_researching_completed_schools(services):
@@ -742,14 +1121,28 @@ def test_unknown_home_rules_still_research_selected_school_introductions(service
     assert all(outcome["status"] == "researched" for outcome in progress["outcomes"])
 
 
-def test_unknown_home_school_searches_public_page_without_imported_materials(services):
+@pytest.mark.parametrize(
+    ("school_name", "country", "english_name", "url", "page_text"),
+    [
+        ("塞吉巴黎大學", "法國 France", "Cergy Paris Université", "https://cergy.example.edu/life",
+         "Cergy Paris Université is in France. Student life includes local clubs."),
+        ("佛羅里達大學", "美國U.S.A.", "University of Florida", "https://florida.example.edu/life",
+         "University of Florida is in the United States. Student life includes local clubs."),
+        ("布拉提斯拉瓦經濟大學", "斯洛伐克 Slovenská", "University of Economics in Bratislava",
+         "https://bratislava.example.edu/life",
+         "University of Economics in Bratislava is in Slovakia. Student life includes local clubs."),
+    ],
+)
+def test_unknown_home_school_searches_public_page_without_imported_materials(
+    services, school_name, country, english_name, url, page_text,
+):
     store, school_store = services
     session_id, _ = seed_ready_session(store, 1)
     candidates = store.get_reviewed_candidates(session_id)
-    candidates[0]["name"] = "塞吉巴黎大學"
-    candidates[0]["country"] = "法國 France"
+    candidates[0]["name"] = school_name
+    candidates[0]["country"] = country
     candidates[0]["raw_cells"] = {
-        "學校(英文) Partner University(English)": "Cergy Paris Université",
+        "學校(英文) Partner University(English)": english_name,
     }
     store.save_document_review(session_id, candidates[0]["document_id"], candidates, [], [])
 
@@ -759,14 +1152,14 @@ def test_unknown_home_school_searches_public_page_without_imported_materials(ser
 
         def search(self, query):
             self.calls.append(query)
-            return [{"url": "https://cergy.example.edu/life", "title": "Student life"}]
+            return [{"url": url, "title": "Student life"}]
 
     class Reader:
         def read(self, url):
             return {
                 "final_url": url,
-                "title": "Cergy Paris Université student life",
-                "text": "Cergy Paris Université is in France. Student life includes local clubs.",
+                "title": f"{english_name} student life",
+                "text": page_text,
             }
 
     class Extractor:
@@ -790,12 +1183,13 @@ def test_unknown_home_school_searches_public_page_without_imported_materials(ser
     service.run_job(session_id, started["job_id"])
     ranking = service.get_ranking(session_id)
 
-    assert len(search.calls) == 3
-    assert all("Cergy Paris Université" in query for query in search.calls)
-    assert any("living costs" in query for query in search.calls)
+    assert len(search.calls) == 1
+    assert "overview" in search.calls[0]
+    assert all(english_name in query for query in search.calls)
+    assert all("living costs" not in query for query in search.calls)
     assert len(ranking["top10"]) == 1
     assert ranking["all"][0]["facts"][0]["value"] == "Student life includes local clubs."
-    assert ranking["all"][0]["facts"][0]["source_url"] == "https://cergy.example.edu/life"
+    assert ranking["all"][0]["facts"][0]["source_url"] == url
     assert all("匯入資料" not in gap for gap in ranking["all"][0]["source_gaps"])
 
 

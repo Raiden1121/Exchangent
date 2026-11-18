@@ -17,7 +17,7 @@ COUNTRY_ALIASES = {
     "荷蘭": "NLD", "比利時": "BEL", "瑞士": "CHE", "奧地利": "AUT",
     "瑞典": "SWE", "挪威": "NOR", "丹麥": "DNK", "芬蘭": "FIN",
     "波蘭": "POL", "捷克": "CZE", "匈牙利": "HUN", "葡萄牙": "PRT",
-    "愛爾蘭": "IRL", "土耳其": "TUR", "希臘": "GRC", "日本": "JPN",
+    "斯洛伐克": "SVK", "愛爾蘭": "IRL", "土耳其": "TUR", "希臘": "GRC", "日本": "JPN",
     "韓國": "KOR", "南韓": "KOR", "中國": "CHN", "香港": "HKG",
     "新加坡": "SGP", "馬來西亞": "MYS", "泰國": "THA", "越南": "VNM",
     "印尼": "IDN", "印度尼西亞": "IDN", "印度": "IND", "菲律賓": "PHL",
@@ -69,10 +69,17 @@ def country_code_for_label(label: str) -> str | None:
         **{normalize_identity_name(name): code for name, code in COUNTRY_ALIASES.items()},
         **_country_names(),
     }
+    # Some partner lists join Chinese and Latin labels without a space,
+    # for example "美國U.S.A.". Keep the country matching boundary while
+    # treating the script change as a separator.
+    matching_label = re.sub(
+        r"(?<=[\u3400-\u9fff])(?=[a-z])|(?<=[a-z])(?=[\u3400-\u9fff])",
+        " ", normalized,
+    )
     spans: list[tuple[int, int]] = []
     codes: set[str] = set()
     for name, code in sorted(names.items(), key=lambda item: -len(item[0])):
-        for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", normalized):
+        for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", matching_label):
             if any(match.start() < end and start < match.end() for start, end in spans):
                 continue
             spans.append(match.span())

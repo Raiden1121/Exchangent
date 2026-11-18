@@ -4,17 +4,48 @@ import os
 from importlib import import_module
 from pathlib import Path
 
+import pytest
+from exangent.domain.school_identity import country_code_for_label
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-
-from exangent.domain.school_identity import country_code_for_label
 
 
 def test_bilingual_country_cells_resolve_only_one_country():
     assert country_code_for_label("法國 France") == "FRA"
     assert country_code_for_label("日本 Japan") == "JPN"
     assert country_code_for_label("美國 United States") == "USA"
+    assert country_code_for_label("美國U.S.A.") == "USA"
+    assert country_code_for_label("斯洛伐克 Slovenská") == "SVK"
     assert country_code_for_label("法國 德國") is None
+    assert country_code_for_label("美國France") is None
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    # Distinct country cells observed in the reviewed 116 school-list import.
+    [
+        ("Philippines 菲律賓", "PHL"), ("丹麥 Denmark", "DNK"),
+        ("加拿大 Canada", "CAN"), ("南韓 South", "KOR"),
+        ("南韓 South Korea", "KOR"), ("印尼 Indonesia", "IDN"),
+        ("土耳其 Turkey", "TUR"), ("大陸地區 China", "CHN"),
+        ("奧地利 Austria", "AUT"), ("巴哈馬 Bahamas", "BHS"),
+        ("德國 Germany", "DEU"), ("挪威 Norway", "NOR"),
+        ("捷克 Czech", "CZE"), ("摩納哥 Monaco", "MCO"),
+        ("斯洛伐克 Slovenská", "SVK"), ("新加坡 Singapore", "SGP"),
+        ("日本 Japan", "JPN"), ("比利時 Belgium", "BEL"),
+        ("法國 France", "FRA"), ("波蘭 Poland", "POL"),
+        ("泰國 Thailand", "THA"), ("澳洲 Austrilia", "AUS"),
+        ("瑞典 Sweden", "SWE"), ("瑞士 Switzerland", "CHE"),
+        ("立陶宛 Lithuania", "LTU"), ("羅馬尼亞 Romania", "ROU"),
+        ("美國U.S.A.", "USA"), ("義大利 Italy", "ITA"),
+        ("芬蘭 Finland", "FIN"), ("英國 England", "GBR"),
+        ("荷蘭 Netherland s", "NLD"), ("葡萄牙 Portugal", "PRT"),
+        ("西班牙 Spain", "ESP"), ("越南 Vietnam", "VNM"),
+        ("香港地區 Hong Kong", "HKG"), ("馬來西亞 Malayasia", "MYS"),
+    ],
+)
+def test_current_partner_list_country_labels_all_resolve(label, expected):
+    assert country_code_for_label(label) == expected
 
 
 def _implementation():

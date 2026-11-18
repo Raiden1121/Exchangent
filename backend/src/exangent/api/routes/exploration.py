@@ -141,6 +141,23 @@ async def start_exploration(
     return started
 
 
+@router.post("/{job_id}/retry")
+def retry_exploration(
+    session_id: str,
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    service: Annotated[ExplorationService, Depends(get_exploration_service)],
+) -> dict:
+    try:
+        started = service.retry(session_id, job_id)
+    except ExplorationError as exc:
+        _raise_http(exc)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+    background_tasks.add_task(service.run_job, session_id, job_id)
+    return started
+
+
 @router.get("/ranking")
 def get_exploration_ranking(
     session_id: str,

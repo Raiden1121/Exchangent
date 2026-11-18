@@ -8,6 +8,7 @@ const preferenceLabels: Record<PreferenceKey, string> = {
   course_interest: '課程興趣',
   lifestyle: '生活方式',
   transport: '交通方式',
+  other: '其他需求',
 }
 
 const factLabels: Record<string, string> = {

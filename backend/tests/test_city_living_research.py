@@ -87,6 +87,133 @@ def test_selected_schools_share_verified_city_budget_without_repeating_city_sear
     assert all(source.school_id != "school-two" for source in first.sources if source.source_type == "city_web")
 
 
+def test_explicit_non_cost_intents_do_not_search_city_budget(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    searcher = Searcher()
+    information = SchoolInformationService(store, extractor=Extractor(), page_reader=Reader(),
+                                           today=date(2026, 11, 17))
+    researcher = SelectedSchoolResearcher(store, information_service=information,
+                                          web_searcher=searcher, today=date(2026, 11, 17))
+
+    result = researcher(candidate("University One"), "school-one", intents=[])
+
+    assert result.city == "Munich"
+    assert not any('"Munich"' in query for query in searcher.queries)
+    assert not any(fact.source_type == "city_web" for fact in result.facts)
+
+
+def test_retry_reuses_usable_preference_topic_and_researches_missing_topic(tmp_path):
+    from exangent.domain.preference_research import (
+        PreferenceTopicResult,
+        ResearchIntent,
+    )
+
+    store = SchoolStore(tmp_path / "app.sqlite")
+    information = SchoolInformationService(store, extractor=Extractor(), page_reader=Reader(),
+                                           today=date(2026, 11, 17))
+    calls = []
+
+    class Topics:
+        def research(self, _candidate, _school_id, _city, intent):
+            calls.append(intent.preference_id)
+            return PreferenceTopicResult(intent=intent, status="usable" if intent.preference_id == "quiet"
+                                         else "missing", reason="固定資料結果")
+
+    researcher = SelectedSchoolResearcher(
+        store, information_service=information, web_searcher=Searcher(),
+        preference_service=Topics(), today=date(2026, 11, 17),
+    )
+    intents = [ResearchIntent(
+        preference_id=key, text=key, topic=key, scope="school", metric="qualitative",
+        direction="match", query_templates=["{school} student support"],
+    ) for key in ("quiet", "support")]
+    first = researcher(candidate("University One"), "school-one", intents=intents)
+    researcher(candidate("University One"), "school-one", intents=intents,
+               previous_topics=first.preference_topics)
+
+    assert calls == ["quiet", "support", "support"]
+
+
+def test_school_scoped_monthly_budget_uses_planned_school_query(tmp_path):
+    from exangent.domain.preference_research import ResearchIntent
+
+    class CostSearcher:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query):
+            self.queries.append(query)
+            return ([{"url": "https://universityone.example.de/costs", "title": "Student costs"}]
+                    if "student monthly budget" in query else [])
+
+    class CostReader:
+        def read(self, url):
+            return {"final_url": url, "title": "University One student costs",
+                    "text": "University One in Munich. Total student living expenses including rent: EUR 1100 per month (2026).",
+                    "document_year": "2026"}
+
+    class CostExtractor:
+        def extract(self, _text, _school_name, _source):
+            return [{"field": "living_cost", "value": "EUR 1100 per month",
+                     "excerpt": "Total student living expenses including rent: EUR 1100 per month (2026)."}]
+
+    store = SchoolStore(tmp_path / "app.sqlite")
+    searcher = CostSearcher()
+    information = SchoolInformationService(store, extractor=CostExtractor(),
+                                           page_reader=CostReader(), today=date(2026, 11, 17))
+    researcher = SelectedSchoolResearcher(store, information_service=information,
+                                          web_searcher=searcher, today=date(2026, 11, 17))
+    intent = ResearchIntent(preference_id="cost", text="生活費不要太高", topic="學生月費",
+                            scope="school", metric="monthly_student_budget", direction="lower",
+                            query_templates=["{school} student monthly budget"])
+
+    result = researcher(candidate("University One"), "school-one", intents=[intent])
+
+    assert "University One student monthly budget" in searcher.queries
+    assert result.preference_topics[0].status == "usable"
+    assert any(fact.field == "living_cost" for fact in result.facts)
+
+
+def test_school_cost_search_reads_pdf_on_verified_school_host(tmp_path):
+    from exangent.adapters.official_pdf_reader import (
+        OfficialPdfDocument,
+        OfficialPdfPage,
+    )
+    from exangent.domain.school_information import SchoolSource
+
+    class CostSearcher:
+        def search(self, _query):
+            return [{"url": "https://universityone.example.de/costs.pdf", "title": "University One costs"}]
+
+    class PdfReader:
+        def read(self, url, *, allowed_hosts):
+            assert allowed_hosts == {"universityone.example.de"}
+            return OfficialPdfDocument(url, "b" * 64, (
+                OfficialPdfPage(1, "University One students in Munich: Total student living expenses including rent: EUR 1100 per month (2026)."),
+            ))
+
+    class CostExtractor:
+        def extract(self, _text, _school_name, _source):
+            return [{"field": "living_cost", "value": "EUR 1100 per month",
+                     "excerpt": "Total student living expenses including rent: EUR 1100 per month (2026)."}]
+
+    store = SchoolStore(tmp_path / "app.sqlite")
+    store.save_school_information(SchoolSource(
+        source_id="verified-page", source_type="general_web", school_id="school-one",
+        school_name="University One", country="Germany",
+        url="https://universityone.example.de/about", content_hash="a" * 64,
+    ), [])
+    information = SchoolInformationService(store, extractor=CostExtractor(), today=date(2026, 11, 17))
+    researcher = SelectedSchoolResearcher(store, information_service=information,
+                                          web_searcher=CostSearcher(), pdf_reader=PdfReader(),
+                                          today=date(2026, 11, 17))
+
+    researcher._search_school_cost(candidate("University One"), "school-one", ["University One student cost"])
+
+    facts = information.get_intro_facts("school-one").facts
+    assert any(fact.field == "living_cost" and fact.source_page == 1 for fact in facts)
+
+
 def test_research_reports_real_search_and_cached_city_steps(tmp_path):
     store = SchoolStore(tmp_path / "app.sqlite")
     searcher = Searcher()

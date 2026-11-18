@@ -2,7 +2,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
-
+from exangent.domain.city_cost_index import CityCostIndex
 from exangent.domain.exploration_ranking import (
     CandidateHomeResult,
     SchoolRankingFacts,
@@ -13,7 +13,14 @@ from exangent.domain.exploration_ranking import (
 )
 from exangent.domain.living_cost import ExchangeRateSnapshot, LivingCost
 from exangent.domain.models import Candidate, HomeScreeningResult, PreferenceFactor
+from exangent.domain.preference_estimate import PreferenceEstimate
+from exangent.domain.preference_research import (
+    PreferenceEvidence,
+    PreferenceTopicResult,
+    ResearchIntent,
+)
 from exangent.domain.school_information import SchoolFact, SchoolSource
+from exangent.domain.school_list_fit import SchoolListFit
 
 
 def candidate(candidate_id: str, name: str, country: str, program: str = "Exchange") -> Candidate:
@@ -84,6 +91,239 @@ def build(
         source_versions=versions,
         selection_version="selection-v1",
     )
+
+
+def test_planner_gap_does_not_score_descriptive_fact_by_keyword():
+    item = candidate("school-one", "Example University", "France")
+    pref = PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)
+    school_facts = SchoolRankingFacts(
+        preference_research_active=True,
+        facts=[fact(item, "student_life", "生活費用不要太高的學生歡迎參加社團")],
+    )
+
+    snapshot = build([home_result(item)], [pref], {item.id: school_facts})
+
+    match = snapshot.programs[0].preference_matches[0]
+    assert match.status == "unknown"
+    assert match.contribution is None
+
+
+def test_missing_home_notice_does_not_split_pdf_met_and_unknown_schools():
+    items = [candidate(f"pdf-{i}", f"University {i}", "France") for i in range(3)]
+    entries = [CandidateHomeResult(
+        candidate=item,
+        result=HomeScreeningResult(status="unknown", issues=["home_rules_missing"]),
+        school_list_fit=SchoolListFit(status=status, source_title="partners.pdf", source_page=2),
+    ) for item, status in zip(items, ("met", "unknown", "unmet"), strict=True)]
+    pref = PreferenceFactor(key="lifestyle", value="生活費低一點", confirmed=True)
+    pref_id = preference_id(pref.key, pref.value)
+    facts = {school_identity_key(item): SchoolRankingFacts(preference_estimates=[PreferenceEstimate(
+        school_id=school_identity_key(item), preference_id=pref_id, score=score,
+        value="含住宿的學生每月費用估計", reason="依一般知識估計", basis="general_knowledge",
+    )]) for item, score in zip(items, (0.6, 0.8, 0.9), strict=True)}
+
+    snapshot = build(entries, [pref], facts)
+    ranked = rerank(snapshot, {})
+
+    assert snapshot.ranking_mode == "preference_exploration"
+    assert {school.school_name for school in ranked.all} == {"University 0", "University 1"}
+    assert ranked.unknown == []
+    assert [school.school_name for school in ranked.ineligible] == ["University 2"]
+    assert ranked.score_enabled is True
+
+
+def test_relative_city_prices_rank_only_comparable_selected_schools():
+    items = [candidate(f"city-{i}", f"University {i}", "France") for i in range(3)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "生活費用不要太高"),
+                            text="生活費用不要太高", topic="相對物價", scope="city",
+                            metric="city_price_index", direction="lower",
+                            query_templates=["{city} cost of living index"])
+    indexes = [CityCostIndex(
+        city=city, country="France", metric="cost_of_living_index", value=value,
+        baseline="New York City = 100", includes_rent=False, period="2026-11",
+        source_url=f"https://licensed.example.org/{city}", provider="fixture",
+        observed_at=date(2026, 11, 17), licence_status="authorized_api",
+    ) for city, value in [("Lyon", 45), ("Paris", 60)]]
+    facts = {
+        school_identity_key(item): SchoolRankingFacts(city=index.city, city_index=index,
+            as_of=date(2026, 11, 18),
+            preference_topics=[PreferenceTopicResult(intent=intent, status="usable", reason="已核對城市指標。")])
+        for item, index in zip(items[:2], indexes)
+    }
+    facts[school_identity_key(items[2])] = SchoolRankingFacts(city="Nice", preference_topics=[
+        PreferenceTopicResult(intent=intent, status="missing", reason="城市指標缺失。")
+    ])
+
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)], facts), {})
+
+    by_name = {school.school_name: school for school in ranked.all}
+    assert by_name["University 0"].score == 1
+    assert by_name["University 1"].score == 0
+    assert by_name["University 2"].score is None
+    assert by_name["University 0"].preference_matches[0].comparison_group_size == 2
+    assert by_name["University 2"].preference_matches[0].status == "unknown"
+
+
+def test_qualitative_research_does_not_erase_verified_destination_match():
+    items = [candidate(f"qual-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("destination", "France"),
+                            text="France", topic="法國", scope="school", metric="qualitative",
+                            direction="match", query_templates=[])
+    facts = {school_identity_key(item): SchoolRankingFacts(preference_topics=[
+        PreferenceTopicResult(intent=intent, status="usable", reason="已核對。")
+    ]) for item in items}
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="destination", value="France", confirmed=True)], facts), {})
+    assert [school.score for school in ranked.all] == [1, 1]
+
+
+def test_numeric_preference_respects_higher_direction():
+    items = [candidate(f"high-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "偏好較高物價"),
+                            text="偏好較高物價", topic="相對物價", scope="city",
+                            metric="city_price_index", direction="higher",
+                            query_templates=["{city} price index"])
+    facts = {school_identity_key(item): SchoolRankingFacts(
+        city=f"City {i}", as_of=date(2026, 11, 18), city_index=CityCostIndex(
+            city=f"City {i}", country="France", metric="cost_of_living_index",
+            value=40 + 20 * i, baseline="New York City = 100", includes_rent=False,
+            period="2026-11", source_url=f"https://licensed.example.org/{i}",
+            provider="fixture", observed_at=date(2026, 11, 17), licence_status="authorized_api",
+        ), preference_topics=[PreferenceTopicResult(intent=intent, status="usable", reason="已核對。")],
+    ) for i, item in enumerate(items)}
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="偏好較高物價", confirmed=True)], facts), {})
+    by_name = {school.school_name: school for school in ranked.all}
+    assert by_name["University 0"].score == 0
+    assert by_name["University 1"].score == 1
+
+
+def test_relative_city_prices_do_not_mix_periods():
+    items = [candidate(f"period-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "生活費用不要太高"),
+                            text="生活費用不要太高", topic="相對物價", scope="city",
+                            metric="city_price_index", direction="lower",
+                            query_templates=["{city} cost of living index"])
+    facts = {school_identity_key(item): SchoolRankingFacts(city=f"City {i}", city_index=CityCostIndex(
+        city=f"City {i}", country="France", metric="cost_of_living_index", value=40 + i * 10,
+        baseline="New York City = 100", includes_rent=False, period=f"2026-{i + 10}",
+        source_url=f"https://licensed.example.org/{i}", provider="fixture",
+        observed_at=date(2026, 11, 17), licence_status="authorized_api",
+    ), preference_topics=[PreferenceTopicResult(intent=intent, status="usable", reason="已核對城市指標。")])
+        for i, item in enumerate(items)}
+
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)], facts), {})
+
+    assert ranked.score_enabled is False
+
+
+def test_relative_city_prices_reject_stale_index_even_when_periods_match():
+    items = [candidate(f"stale-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "生活費用不要太高"),
+                            text="生活費用不要太高", topic="相對物價", scope="city",
+                            metric="city_price_index", direction="lower",
+                            query_templates=["{city} cost of living index"])
+    facts = {school_identity_key(item): SchoolRankingFacts(
+        city=f"City {i}", as_of=date(2026, 11, 18), city_index=CityCostIndex(
+            city=f"City {i}", country="France", metric="cost_of_living_index",
+            value=40 + i * 10, baseline="New York City = 100", includes_rent=False,
+            period="2020-11", source_url=f"https://licensed.example.org/{i}",
+            provider="fixture", observed_at=date(2020, 11, 17), licence_status="authorized_api",
+        ), preference_topics=[PreferenceTopicResult(intent=intent, status="usable", reason="已核對城市指標。")],
+    ) for i, item in enumerate(items)}
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)], facts), {})
+    assert ranked.score_enabled is False
+    assert all(school.preference_matches[0].status == "unknown" for school in ranked.all)
+
+
+def test_relative_complete_monthly_budgets_rank_without_absolute_user_budget():
+    items = [candidate(f"budget-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "生活費用不要太高"),
+                            text="生活費用不要太高", topic="學生月生活費", scope="city",
+                            metric="monthly_student_budget", direction="lower",
+                            query_templates=["{city} student monthly budget"])
+    facts = {}
+    for item, city, amount in zip(items, ("Lyon", "Paris"), (900, 1200)):
+        excerpt = f"{city}, France: total student living expenses including rent are EUR {amount} per month."
+        source_fact = SchoolFact(
+            id=f"cost-{item.id}", school_id=f"city-{city}", field="living_cost",
+            value=f"EUR {amount} per month", excerpt=excerpt,
+            source_id=f"source-{city}", source_type="city_web", source_title=f"{city} budget",
+            source_url=f"https://{city.lower()}.example.edu/budget", content_hash="a" * 64,
+            observed_at=date(2026, 11, 17), document_year="2026",
+        )
+        facts[school_identity_key(item)] = SchoolRankingFacts(city=city, facts=[source_fact],
+            as_of=date(2026, 11, 18), preference_topics=[
+                PreferenceTopicResult(intent=intent, status="usable", reason="完整月費已核對。")
+            ])
+
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)], facts), {})
+
+    assert [school.school_name for school in ranked.all] == ["University 0", "University 1"]
+    assert [school.score for school in ranked.all] == [1, 0]
+    assert all(school.preference_matches[0].metric == "monthly_student_budget" for school in ranked.all)
+
+
+def test_monthly_budgets_with_different_stated_coverage_do_not_rank():
+    items = [candidate(f"scope-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("lifestyle", "生活費用不要太高"),
+                            text="生活費用不要太高", topic="學生月生活費", scope="city",
+                            metric="monthly_student_budget", direction="lower",
+                            query_templates=["{city} student monthly budget"])
+    facts = {}
+    for item, city, amount, coverage in zip(items, ("Lyon", "Paris"), (900, 1200),
+                                            ("including rent and food", "including rent and transport")):
+        source_fact = SchoolFact(
+            id=f"cost-{item.id}", school_id=f"city-{city}", field="living_cost",
+            value=f"EUR {amount} per month",
+            excerpt=f"{city}, France: total student living expenses {coverage} are EUR {amount} per month.",
+            source_id=f"source-{city}", source_type="city_web", source_title=f"{city} budget",
+            source_url=f"https://{city.lower()}.example.edu/budget", content_hash="a" * 64,
+            observed_at=date(2026, 11, 17), document_year="2026",
+        )
+        facts[school_identity_key(item)] = SchoolRankingFacts(
+            city=city, facts=[source_fact], as_of=date(2026, 11, 18),
+            preference_topics=[PreferenceTopicResult(intent=intent, status="usable", reason="已核對月費。")],
+        )
+
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="lifestyle", value="生活費用不要太高", confirmed=True)], facts), {})
+
+    assert ranked.score_enabled is False
+    assert all(school.preference_matches[0].status == "unknown" for school in ranked.all)
+
+
+def test_campus_airport_times_compare_only_verified_public_transport():
+    items = [candidate(f"airport-{i}", f"University {i}", "France") for i in range(2)]
+    intent = ResearchIntent(preference_id=preference_id("transport", "離機場近"),
+                            text="離機場近", topic="校區到機場", scope="campus",
+                            metric="transit_minutes", direction="lower",
+                            query_templates=["{school} {campus} airport time"])
+    facts = {}
+    for item, minutes in zip(items, (35, 55)):
+        evidence = PreferenceEvidence(
+            preference_id=intent.preference_id, school_id=school_identity_key(item),
+            metric="transit_minutes", scope="campus", status="usable",
+            numeric_value=minutes, raw_value=str(minutes), unit="minutes",
+            period="2026", city="Paris", campus="Main", airport="Paris Airport",
+            transport_mode="train", excerpt=f"Main campus to Paris Airport: {minutes} minutes by train (2026).",
+            source_id=f"route-{item.id}", source_title="Campus route",
+            source_url=f"https://{item.id}.example.edu/route", content_hash="a" * 64,
+            observed_at=date(2026, 11, 17), document_year="2026",
+        )
+        facts[school_identity_key(item)] = SchoolRankingFacts(as_of=date(2026, 11, 18), preference_topics=[
+            PreferenceTopicResult(intent=intent, status="usable", reason="已核對校區路線。", evidence=[evidence])
+        ])
+
+    ranked = rerank(build([home_result(item) for item in items],
+                          [PreferenceFactor(key="transport", value="離機場近", confirmed=True)], facts), {})
+
+    assert [school.score for school in ranked.all] == [1, 0]
+    assert ranked.all[0].preference_matches[0].citations[0].source_id == "route-airport-0"
 
 
 def test_builds_full_ranking_and_top_ten_for_more_than_twenty_candidates():
@@ -627,3 +867,40 @@ def test_ties_use_stable_identity_instead_of_input_order():
 
     assert [school.school_key for school in first.all] == [school.school_key for school in second.all]
     assert [school.school_name for school in first.all] == ["Alpha University", "Zed University"]
+
+
+def test_model_estimates_rank_pdf_matched_schools_and_keep_unknown_neutral():
+    low = candidate("low", "Low Cost University", "Czech")
+    high = candidate("high", "High Cost University", "Germany")
+    pdf = SchoolListFit(status="met", source_title="116exchangeschoollist-1022.pdf", source_page=4)
+    entries = [
+        CandidateHomeResult(candidate=item, result=HomeScreeningResult(status="unknown"), school_list_fit=pdf)
+        for item in (low, high)
+    ]
+    factors = [
+        PreferenceFactor(key="other", value="生活費低", confirmed=True),
+        PreferenceFactor(key="other", value="交通便利", confirmed=True),
+    ]
+    cost_id = preference_id("other", "生活費低")
+    travel_id = preference_id("other", "交通便利")
+    facts = {
+        school_identity_key(low): SchoolRankingFacts(preference_estimates=[
+            PreferenceEstimate(school_id=school_identity_key(low), preference_id=cost_id,
+                               score=0.9, value="約 NT$ 20,000/月", reason="預估費用較低",
+                               basis="general_knowledge", uncertainty="依一般知識估計"),
+        ]),
+        school_identity_key(high): SchoolRankingFacts(preference_estimates=[
+            PreferenceEstimate(school_id=school_identity_key(high), preference_id=cost_id,
+                               score=0.2, value="約 NT$ 50,000/月", reason="預估費用較高",
+                               basis="general_knowledge", uncertainty="依一般知識估計"),
+            PreferenceEstimate(school_id=school_identity_key(high), preference_id=travel_id,
+                               score=0.8, value="市區交通便利", reason="交通網較密集",
+                               basis="general_knowledge", uncertainty="依一般知識估計"),
+        ]),
+    }
+    ranking = rerank(build(entries, factors, facts), {})
+    assert [item.school_name for item in ranking.all] == [low.name, high.name]
+    assert ranking.all[0].rank == 1
+    assert ranking.all[0].score == 0.7  # (0.9 + neutral 0.5) / 2
+    assert ranking.all[0].coverage == 0.5
+    assert ranking.all[0].school_list_fit.status == "met"

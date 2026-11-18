@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   getExplorationJob,
   getExplorationRanking,
+  retryExploration,
   saveSchoolSelection,
   startExploration,
   updateExplorationWeights,
@@ -27,6 +28,7 @@ const preferenceLabels: Record<string, string> = {
   course_interest: '課程興趣',
   lifestyle: '生活方式',
   transport: '交通偏好',
+  other: '其他需求',
 }
 
 const factLabels: Record<string, string> = {
@@ -44,7 +46,8 @@ const factLabels: Record<string, string> = {
 
 const activityLabels: Record<string, string> = {
   material: '已保存資料', school_search: '搜尋學校頁面', source_review: '核對來源',
-  city: '確認校區城市', city_budget: '查找城市生活費', summary: '中文摘要', result: '探索結果',
+  city: '確認校區城市', city_budget: '查找城市生活費', summary: '中文摘要',
+  preference_estimate: '偏好預估', result: '探索結果',
 }
 
 function activityStatusLabel(status: string, detail: string): string {
@@ -54,6 +57,10 @@ function activityStatusLabel(status: string, detail: string): string {
   if (status === 'missing') return '未找到'
   if (status === 'skipped') return /重用|快取|已保存/.test(detail) ? '重用結果' : '已略過'
   return '已完成'
+}
+
+function activityLabel(stage: string): string {
+  return stage.startsWith('preference:') ? '偏好題目研究' : activityLabels[stage] ?? stage
 }
 
 const activeJobStatuses = new Set(['queued', 'running'])
@@ -110,7 +117,8 @@ function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJo
   )
   const outcomeCounts = { researched: 0, no_verified_facts: 0, research_failed: 0 }
   const searching = job.outcomes.filter((outcome) => outcome.research_status === 'searching')
-  const publicPagesRead = job.outcomes.reduce((sum, outcome) => sum + (outcome.public_source_count ?? 0), 0)
+  const savedPublicSources = job.saved_public_sources ?? job.outcomes.reduce((sum, outcome) => sum + (outcome.public_source_count ?? 0), 0)
+  const newPublicSources = job.new_public_sources ?? job.outcomes.reduce((sum, outcome) => sum + (outcome.new_public_source_count ?? 0), 0)
   const current = searching[0]
     ?? job.outcomes.find((outcome) => outcome.current_activity?.status === 'running')
     ?? job.outcomes.find((outcome) => outcome.current_activity?.status === 'failed')
@@ -134,11 +142,13 @@ function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJo
       </div>
       <progress aria-label="學校探索進度" value={processed} max={Math.max(total, 1)} />
       <p className="exploration-live-current"><strong>{active ? '目前處理' : '最後處理'}：</strong>{current?.school_name ?? (active ? '正在準備下一所學校' : '全部已處理')}
-        {currentStage && <> · <strong>{activityLabels[currentStage.stage] ?? currentStage.stage}</strong> · {activityStatusLabel(currentStage.status, currentStage.detail)}：{currentStage.detail}</>}
+        {currentStage && <> · <strong>{activityLabel(currentStage.stage)}</strong> · {activityStatusLabel(currentStage.status, currentStage.detail)}：{currentStage.detail}</>}
       </p>
-      <p>已核對 {publicPagesRead} 個公開頁面 · 已處理 {processed} / {total} 所</p>
+      <p>目前保存的公開來源 {savedPublicSources} 個 · 本輪新取得 {newPublicSources} 個 · 已處理 {processed} / {total} 所</p>
+      {(job.research_intents ?? []).length > 0 && <p>本輪偏好研究：{job.research_intents!.map((item) => item.topic).join('、')}</p>}
+      {job.estimate_status === 'failed' && <p role="status">偏好預估暫時失敗；已找到的學校資料仍可查看。</p>}
       {active && searching.length > 0 && <p role="status">
-        {searching.length} 所學校正在搜尋；已讀取 {publicPagesRead} 個公開學校頁面。上方進度只計算已完成的學校。
+        {searching.length} 所學校正在搜尋；目前可重用 {savedPublicSources} 個已核對公開來源。上方進度只計算已完成的學校。
       </p>}
       {active && searching.length > 0 && <ul className="exploration-active-schools" aria-live="polite">
         {searching.map((outcome) => <li key={outcome.school_id}>
@@ -147,7 +157,7 @@ function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJo
             <ol className="exploration-stage-track">
               {(outcome.activity ?? []).filter((item) => item.stage !== 'result').slice(-5).map((item) => (
                 <li key={item.stage} className={item.status === 'running' ? 'exploration-stage-running' : ''}>
-                  <span>{activityLabels[item.stage] ?? item.stage} · {activityStatusLabel(item.status, item.detail)}</span>
+                  <span>{activityLabel(item.stage)} · {activityStatusLabel(item.status, item.detail)}</span>
                   <small>{item.detail}</small>
                 </li>
               ))}
@@ -157,8 +167,9 @@ function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJo
       </ul>}
       <p>每批最多 {job.batch_size} 所；Step 2 的完整選校清單會自動處理。</p>
       {hasGaps && <p className="exploration-research-summary" role="status">
-        {outcomeSummary || '部分學校的介紹資料尚未取得；已找到的內容仍可查看。'}
+        {outcomeSummary || '部分研究題目尚無可核對資料；已找到的內容仍可查看。'}
       </p>}
+      {job.plan_status === 'unavailable' && <p role="status">偏好研究題目暫時無法規劃；已保存的學校介紹仍可查看，偏好資料不足時不計分。</p>}
     </div>
   )
 }
@@ -188,35 +199,104 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
 }) {
   const intro = school.summary?.sentences.slice(0, 3).map((sentence) => sentence.text.trim()).join('')
     || school.facts.find((fact) => fact.field === 'overview' && fact.status === 'usable')?.value
+    || school.facts.find((fact) => fact.status === 'usable' && [
+      'programs', 'courses', 'student_life', 'facilities', 'housing', 'transport',
+      'support_services', 'academic_calendar',
+    ].includes(fact.field))?.value
     || '目前尚無可核對的中文學校簡介。'
-  const reasons = school.preference_matches.filter((match) => match.status === 'matched').slice(0, 2)
+  const reasons = school.preference_matches.filter((match) => match.estimate_basis && match.status !== 'unknown' || match.status === 'matched').slice(0, 2)
+  const hasEstimates = school.preference_matches.some((match) => match.estimate_basis)
+  const compared = school.preference_matches.filter((match) => match.comparison_group_size && match.raw_value !== null)
+  const personalized = school.personalized_explanation
+  const citations = new Map(school.preference_matches.flatMap((match) => match.citations
+    .filter((citation) => citation.source_id).map((citation) => [citation.source_id!, citation])))
   const cost = school.cost_evidence
   const monthlyBudget = school.school_cost?.monthly_budget
   const firstPrice = school.school_cost?.partial_prices[0]
   const cityIndex = school.school_cost?.city_index
+  const hasCostPreference = school.preference_topics?.some((topic) =>
+    topic.intent.metric === 'city_price_index' || topic.intent.metric === 'monthly_student_budget')
+    || school.preference_matches.some((match) => match.metric === 'city_price_index' || match.metric === 'monthly_student_budget')
+  const showCost = hasCostPreference || Boolean(school.monthly_cost || monthlyBudget || firstPrice || cityIndex
+    || (cost?.partial_facts.length))
   return <article className="exploration-card exploration-compare-card" aria-label={`${school.school_name}，${school.country}${school.rank ? `，第 ${school.rank} 名` : ''}`}>
     <div className="exploration-card-heading">
       <div><p className="exploration-area">{school.city ? `${school.city} · ` : ''}{school.country}</p><h3>{school.school_name}</h3></div>
-      {school.rank !== null && <span className="exploration-rank">第 {school.rank} 名</span>}
+      {school.rank !== null && <span className="exploration-rank">{hasEstimates ? '預估' : ''}第 {school.rank} 名</span>}
     </div>
     <div className="exploration-compare-meta">
-      <span>{school.home_status === 'met' ? '本校條件初步符合' : school.home_status === 'unknown' ? '本校資格待核對' : '本校條件不符'}</span>
+      <span>{school.school_list_fit
+        ? `依學校清單 PDF 初判${school.home_status === 'met' ? '符合' : school.home_status === 'unmet' ? '不符' : '待查'}`
+        : school.home_status === 'met' ? '本校條件初步符合' : school.home_status === 'unknown' ? '本校資格待核對' : '本校條件不符'}</span>
       {school.score !== null && <span>偏好適配約 {Math.round(school.score * 100)} / 100</span>}
+      {hasEstimates && school.coverage !== null && <span>有估計的偏好權重 {Math.round(school.coverage * 100)}%</span>}
     </div>
+    {school.rank_note && <p className="exploration-rank-note">{school.rank_note}</p>}
     <p className="exploration-card-intro">{intro.slice(0, 210)}{intro.length > 210 ? '…' : ''}</p>
-    <p><strong>主要適配原因：</strong>{reasons.length ? reasons.map((reason) => reason.explanation).join('；') : '目前沒有可核對的適配原因。'}</p>
-    <p className="exploration-card-cost"><strong>生活費資料：</strong>{school.monthly_cost
+    <p><strong>主要適配原因：</strong>{personalized?.status === 'ready' && personalized.sentences.length
+      ? personalized.sentences.map((sentence) => sentence.text).join(' ')
+      : reasons.length ? reasons.map((reason) => reason.explanation).join('；') : '目前沒有可核對的適配原因。'}</p>
+    {compared.length > 0 && <p className="exploration-relative-comparison"><strong>相對比較：</strong>{compared.map((match) =>
+      `本次 ${match.comparison_group_size} 所 · ${match.raw_value} ${match.unit ?? ''} · ${match.comparison_basis ?? ''}`).join('；')}</p>}
+    {school.school_list_fit && <div className="exploration-list-fit">
+      <strong>依學校清單 PDF 初判</strong> · {school.school_list_fit.source_title}{school.school_list_fit.source_page ? ` 第 ${school.school_list_fit.source_page} 頁` : ''}
+      <ul>{school.school_list_fit.checks.map((check, index) => <li key={`${check.field}-${index}`}>{check.reason}</li>)}</ul>
+      {school.school_list_fit.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+      <p>清單語言限制僅供參考，實際要求仍依姊妹校公告。</p>
+      {school.programs.some((program) => program.home_issues.length > 0) &&
+        <p>其他本校公告條款尚待核對，與 PDF 初判分開。</p>}
+      <p>姊妹校限制：{school.host_status?.label ?? '尚未核對'}</p>
+      {school.host_status?.reasons.map((item, index) => <p key={index}>{typeof item === 'string' ? item : item.reason ?? '仍有待查條件。'}</p>)}
+    </div>}
+    {hasEstimates && <div className="exploration-preference-estimates"><strong>偏好預估</strong>
+      <ul>{school.preference_matches.map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`}>
+        <strong>{match.value}</strong>：{match.estimate_value || match.explanation}
+        {match.contribution !== null && match.contribution !== undefined && ` · 符合程度約 ${Math.round(match.contribution * 100)} / 100`}
+        {match.estimate_range && ` · 約 ${match.estimate_range.unit} ${match.estimate_range.lower}–${match.estimate_range.upper}${match.estimate_range.period ? `／${match.estimate_range.period}` : ''}`}
+        {match.estimate_range?.approx_twd_lower !== null && match.estimate_range?.approx_twd_lower !== undefined &&
+          `（約 NT$ ${match.estimate_range.approx_twd_lower}–${match.estimate_range.approx_twd_upper}）`}
+        {match.estimate_range?.includes_housing === true && ' · 含住宿'}
+        {match.estimate_range?.conversion_note && ` · ${match.estimate_range.conversion_note}`}
+        <p>{match.explanation}</p>
+        <small>{match.estimate_basis === 'source_grounded' ? '依公開來源' : match.estimate_basis === 'mixed' ? '來源與一般知識推估' : match.estimate_basis === 'general_knowledge' ? '依一般知識推估' : '暫無合理估計'}{match.estimate_uncertainty ? ` · ${match.estimate_uncertainty}` : ''}</small>
+        {match.citations.map((citation, index) => <p key={`${citation.source_id}-${index}`}>{citation.url
+          ? <a href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : citation.title}：{citation.excerpt}</p>)}
+      </li>)}</ul>
+    </div>}
+    {!hasEstimates && showCost && <p className="exploration-card-cost"><strong>生活費資料：</strong>{school.monthly_cost
       ? `${school.monthly_cost.currency} ${school.monthly_cost.lower}–${school.monthly_cost.upper}／月（${school.monthly_cost.source_scope === 'city_reference' ? '城市參考' : '學校資料'}）`
       : monthlyBudget ? `${monthlyBudget.currency} ${monthlyBudget.lower}–${monthlyBudget.upper}／月（${monthlyBudget.document_year ? '資料較舊，僅供參考' : '年份未明，僅供參考'}）`
-      : cost?.reason ?? '尚無可比較的完整月生活費。'}</p>
-    {firstPrice ? <p className="exploration-partial-cost">部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}</p>
-      : cost?.status === 'partial' && cost.partial_facts.length > 0 && <p className="exploration-partial-cost">參考價格：{cost.partial_facts[0].value.slice(0, 100)}{cost.partial_facts[0].value.length > 100 ? '…' : ''}</p>}
+      : cost?.reason ?? '尚無可比較的完整月生活費。'}</p>}
+    {!hasEstimates && (firstPrice ? <p className="exploration-partial-cost">部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}</p>
+      : cost?.status === 'partial' && cost.partial_facts.length > 0 && <p className="exploration-partial-cost">參考價格：{cost.partial_facts[0].value.slice(0, 100)}{cost.partial_facts[0].value.length > 100 ? '…' : ''}</p>)}
     {cityIndex && <p className="exploration-city-index">相對消費指標 {cityIndex.value}（{cityIndex.baseline}，{cityIndex.includes_rent ? '含房租' : '不含房租'}；{cityIndex.period}）。此指標不是月花費。</p>}
     <details className="exploration-activity" tabIndex={0}><summary>查看資料與探索紀錄</summary>
+      {hasEstimates && firstPrice && <p>來源中的部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}。此價格不是整月費用。</p>}
       {intro.length > 210 && <p>{intro}</p>}
       {school.facts.length > 0 && <ul>{school.facts.filter((fact) => fact.status !== 'stale').map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>}
+      {(school.preference_topics ?? []).length > 0 && <div className="exploration-preference-topics">
+        <h4>依你的偏好研究</h4>
+        <ul>{school.preference_topics!.map((topic) => <li key={topic.intent.preference_id}>
+          <strong>{topic.intent.topic}</strong> · {topic.status === 'usable' ? '已核對' : topic.status === 'partial' ? '部分資料' : topic.status === 'missing' ? '無法比較' : topic.status === 'unavailable' ? '暫時失敗' : '資料衝突'}
+          <p>{topic.reason}</p>
+          {topic.evidence.map((item) => <blockquote key={`${item.source_id}-${item.excerpt}`}>
+            {item.excerpt} <small>{item.source_url
+              ? <a href={item.source_url} target="_blank" rel="noreferrer">{item.source_title}</a>
+              : item.source_title}</small>
+          </blockquote>)}
+        </li>)}</ul>
+      </div>}
+      {compared.length > 0 && personalized?.status !== 'ready' && <ul>{compared.flatMap((match) => match.citations).map((citation, index) =>
+        <li key={`${citation.source_id ?? citation.title}-${index}`}>
+          {citation.url ? <a href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : citation.title}
+          {citation.observed_at && ` · 查閱 ${citation.observed_at}`}
+        </li>)}</ul>}
+      {personalized?.status === 'ready' && personalized.sentences.map((sentence, index) => <p key={index}>
+        {sentence.text} {sentence.citation_ids.map((id) => citations.get(id)).filter(Boolean).map((citation) =>
+          citation?.url ? <a key={citation.source_id} href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : null)}
+      </p>)}
       {researchOutcome?.activity?.length ? <ol>{researchOutcome.activity.map((item) => <li key={item.stage}>
-        <strong>{activityLabels[item.stage] ?? item.stage}</strong> · {activityStatusLabel(item.status, item.detail)}：{item.detail}
+        <strong>{activityLabel(item.stage)}</strong> · {activityStatusLabel(item.status, item.detail)}：{item.detail}
       </li>)}</ol> : <p>尚無探索紀錄。</p>}
     </details>
     <label className="exploration-select-label">
@@ -238,6 +318,8 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
   const [researchedIds, setResearchedIds] = useState<string[]>([])
   const [savingSelection, setSavingSelection] = useState(false)
   const [starting, setStarting] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [pollGeneration, setPollGeneration] = useState(0)
   const [savingWeights, setSavingWeights] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [startConflict, setStartConflict] = useState(false)
@@ -260,26 +342,21 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
     setError(null)
     setStartConflict(false)
     const storage = safeSessionStorage()
-    const savedJobId = storage?.getItem(jobStorageKey(sessionId)) ?? null
-    if (savedJobId) {
-      setJobId(savedJobId)
-    } else {
-      setJobId(null)
-      setStarting(true)
-      void startExplorationOnce(sessionId).then((result) => {
-        if (!active) return
-        setStarting(false)
-        if (!result.ok) {
-          setStartConflict(result.error.kind === 'http' && result.error.status === 409)
-          setError(responseError(result.error.kind === 'http' ? result.error.status : null))
-          return
-        }
-        setStartConflict(false)
-        storage?.setItem(jobStorageKey(sessionId), result.data.job_id)
-        onExplorationStart?.()
-        setJobId(result.data.job_id)
-      })
-    }
+    setJobId(null)
+    setStarting(true)
+    void startExplorationOnce(sessionId).then((result) => {
+      if (!active) return
+      setStarting(false)
+      if (!result.ok) {
+        setStartConflict(result.error.kind === 'http' && result.error.status === 409)
+        setError(responseError(result.error.kind === 'http' ? result.error.status : null))
+        return
+      }
+      setStartConflict(false)
+      storage?.setItem(jobStorageKey(sessionId), result.data.job_id)
+      onExplorationStart?.()
+      setJobId(result.data.job_id)
+    })
     return () => {
       active = false
     }
@@ -367,7 +444,21 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
       active = false
       if (timeout !== undefined) clearTimeout(timeout)
     }
-  }, [jobId, sessionId])
+  }, [jobId, sessionId, pollGeneration])
+
+  async function retryIncomplete() {
+    if (!sessionId || !jobId || retrying) return
+    setRetrying(true)
+    const result = await retryExploration(sessionId, jobId)
+    setRetrying(false)
+    if (!result.ok) {
+      setError(responseError(result.error.kind === 'http' ? result.error.status : null))
+      return
+    }
+    setError(null)
+    setJob((current) => current ? { ...current, status: 'queued', attempt: result.data.attempt } : current)
+    setPollGeneration((value) => value + 1)
+  }
 
   useEffect(() => () => {
     if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current)
@@ -454,7 +545,9 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
           : ranking?.preferences.length
             ? '已記錄偏好，但目前沒有足夠資料可比較；先依穩定順序列出學校，本校申請資格仍待核對。'
             : '目前沒有已確認偏好，先依穩定順序列出學校；本校申請資格仍待公告核對。'
-        : '先依本校條件初篩，再依已確認偏好比較；仍須核對交換校限制。'}</p>
+        : ranking?.estimated
+          ? '依學校清單 PDF 初判申請條件，再以 Step 3 已確認偏好估計相對適配程度；估計名次仍需核對實際申請條件。'
+          : '先依本校條件初篩，再依已確認偏好比較；仍須核對交換校限制。'}</p>
       {isProvisional && <p className="provisional-ranking" role="status">探索正在進行，資料與排序會逐校更新。</p>}
       {homeRulesMissing && <div className="exploration-home-rules-callout" role="status">
         <strong>{ranking?.score_enabled ? '偏好探索排序' : '學校清單'} · 本校資格待核對</strong>
@@ -464,6 +557,9 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
         <button type="button" onClick={onSupplementHomeRules ?? onSupplementHomeFacts}>補充本校資格公告</button>
       </div>}
       {job && <ProgressSummary job={job} homeRulesMissing={homeRulesMissing} />}
+      {(job?.status === 'partial' || job?.status === 'failed') &&
+        (job.attempt ?? 1) < 5 && <button type="button" className="secondary-button" disabled={retrying}
+          onClick={() => void retryIncomplete()}>{retrying ? '正在重試…' : '重試未完成的研究'}</button>}
       {starting && <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>}
       {error && <p className="exploration-error" role="alert">{error}</p>}
       {error && <button type="button" onClick={() => {
@@ -506,7 +602,7 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
 
       {ranking && <div className="exploration-results">
         <div className="exploration-list-heading">
-          <h3>{showAll ? `完整清單（${ranking.all.length} 所）` : ranking.score_enabled ? `前 10 名（${ranking.top10.length} 所）` : `學校清單（${ranking.top10.length} 所）`}</h3>
+          <h3>{showAll ? `完整清單（${ranking.all.length} 所）` : ranking.score_enabled ? `${ranking.estimated ? '預估' : ''}前 10 名（${ranking.top10.length} 所）` : `學校清單（${ranking.top10.length} 所）`}</h3>
           {hasAdditionalSchools && <button className="secondary-button" type="button" aria-expanded={showAll} onClick={() => setShowAll((value) => !value)}>
             {showAll ? `收合完整${ranking.score_enabled ? '排名' : '清單'}` : `查看完整${ranking.score_enabled ? '排名' : '清單'}（${ranking.all.length}）`}
           </button>}
@@ -530,7 +626,12 @@ export function ExplorationRanking({ sessionId, onSelectSchool, onSupplementHome
           <h3 id="exploration-ineligible-heading">本校條件明確不符（不列入排名）</h3>
           <ul>{ranking.ineligible.map((school) => <li key={school.school_id}>
             <strong>{school.school_name}（{school.country}）</strong>
-            <ul>{school.mismatch_reasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}</ul>
+            {school.school_list_fit && <p>依學校清單 PDF 初判：{school.school_list_fit.source_title}{school.school_list_fit.source_page ? ` 第 ${school.school_list_fit.source_page} 頁` : ''}</p>}
+            <ul>
+              {school.school_list_fit?.checks.filter((check) => check.status === 'unmet').map((check, index) =>
+                <li key={`pdf-${check.field}-${index}`}>{check.reason}</li>)}
+              {school.mismatch_reasons.map((reason, index) => <li key={`${index}-${reason}`}>{reason}</li>)}
+            </ul>
           </li>)}</ul>
         </section>}
       </div>}

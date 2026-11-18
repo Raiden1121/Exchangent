@@ -187,6 +187,7 @@ PreferenceKey = Literal[
     "course_interest",
     "lifestyle",
     "transport",
+    "other",
 ]
 AdvisorSlot = Literal[
     "home_institution",

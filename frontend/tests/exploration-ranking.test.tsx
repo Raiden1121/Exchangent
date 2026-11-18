@@ -43,6 +43,7 @@ function mockApi(rankingData = ranking(), jobData = job()) {
     const body = init?.body ? JSON.parse(String(init.body)) : null
     calls.push({ url, method, body })
     if (method === 'POST' && url.endsWith('/exploration')) return response({ job_id: 'job-1', status: 'complete', total_schools: 12, processed_schools: 12, batch_size: 20 }, 202)
+    if (method === 'POST' && url.endsWith('/job-1/retry')) return response({ job_id: 'job-1', status: 'queued', attempt: 2, total_schools: 12, processed_schools: 11, batch_size: 20 }, 202)
     if (method === 'PUT' && url.endsWith('/selection')) return response({ selection_version: 'selection-1', revision: 1, school_ids: body.school_ids, researched_school_ids: [], remaining_slots: 5 })
     if (method === 'PUT' && url.endsWith('/weights')) return response({ ...rankingData, revision: 2, weights: body.weights })
     if (url.endsWith('/ranking')) return response(rankingData)
@@ -54,6 +55,30 @@ function mockApi(rankingData = ranking(), jobData = job()) {
 }
 afterEach(() => { cleanup(); window.sessionStorage.clear(); vi.unstubAllGlobals() })
 
+it('revalidates exploration on returning to Step 4 instead of trusting the cached job', async () => {
+  window.sessionStorage.setItem('exangent.explorationJob.session-1', 'old-job')
+  const oldRanking = ranking({ job_id: 'old-job', all: [school(1)], top10: [school(1)] })
+  const refreshedRanking = ranking({ job_id: 'new-job', all: [school(2)], top10: [school(2)] })
+  const calls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    calls.push(`${init?.method ?? 'GET'} ${url}`)
+    if (init?.method === 'POST' && url.endsWith('/exploration')) {
+      return response({ job_id: 'new-job', status: 'complete', total_schools: 1, processed_schools: 1, batch_size: 20 }, 202)
+    }
+    if (url.endsWith('/old-job')) return response(job({ job_id: 'old-job', processed_schools: 1, total_schools: 1 }))
+    if (url.endsWith('/new-job')) return response(job({ job_id: 'new-job', processed_schools: 1, total_schools: 1 }))
+    if (url.endsWith('/ranking')) return response(calls.some((call) => call.startsWith('POST ')) ? refreshedRanking : oldRanking)
+    throw new Error(`Unexpected ${url}`)
+  }))
+
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+
+  expect(await screen.findByRole('article', { name: /University 2，/ })).toBeTruthy()
+  expect(screen.queryByRole('article', { name: /University 1，/ })).toBeNull()
+  expect(calls.filter((call) => call.endsWith('/exploration') && call.startsWith('POST '))).toHaveLength(1)
+})
+
 it('shows preference exploration rank while keeping home eligibility unknown', async () => {
   mockApi(ranking({ all: [school(1)], top10: [school(1)] }), job({ processed_schools: 1, total_schools: 1 }))
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
@@ -62,7 +87,119 @@ it('shows preference exploration rank while keeping home eligibility unknown', a
   expect(card.textContent).toContain('第 1 名')
   expect(card.textContent).toContain('本校資格待核對')
   expect(card.textContent).toContain('偏好適配約 80 / 100')
+  expect(card.textContent).not.toContain('尚未找到可核對的生活費數字')
   expect(screen.getByRole('button', { name: /補充本校資格公告/ })).toBeTruthy()
+})
+
+it('shows a sourced descriptive fact when the model summary is unavailable', async () => {
+  const descriptive = school(1, {
+    summary_status: 'failed', summary: null,
+    facts: [{ id: 'life-1', school_id: 'school-1', field: 'student_life',
+      value: '校園提供學生社團與活動。', excerpt: 'Student clubs and activities are available.',
+      source_id: 'official-1', source_type: 'general_web', source_title: 'Student life',
+      source_url: 'https://example.edu/student-life', source_page: null,
+      content_hash: 'a'.repeat(64), observed_at: '2026-11-18', document_year: null,
+      valid_period: null, status: 'usable' }],
+  })
+  mockApi(ranking({ all: [descriptive], top10: [descriptive] }),
+    job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.querySelector('.exploration-card-intro')?.textContent).toContain('校園提供學生社團與活動。')
+  expect(card.textContent).not.toContain('目前尚無可核對的中文學校簡介。')
+})
+
+it('shows PDF preliminary checks and preference estimates without promoting a partial price', async () => {
+  const estimated = school(1, {
+    home_status: 'met', score: .75, coverage: 1,
+    school_list_fit: { status: 'met', source_title: '116exchangeschoollist-1022.pdf', source_page: 4,
+      checks: [{ field: 'language', status: 'met', reason: 'TOEIC 855 參照約 B2，依 PDF 初步符合。' },
+        { field: 'major', status: 'met', reason: 'PDF 未列科系限制。' }],
+      warnings: ['PDF 初判不代表姊妹校已接受此檢定。'] },
+    preference_matches: [{ preference_id: 'cost', key: 'other', value: '生活費低一點',
+      status: 'matched', explanation: '約 EUR 500–750。推估含住宿與日常費用。',
+      contribution: .75, estimate_basis: 'general_knowledge', estimate_value: '約 EUR 500–750／月',
+      estimate_uncertainty: '住宿價格可能變動', estimate_range: { lower: 500, upper: 750,
+        unit: 'EUR', period: 'month', includes_housing: true }, citations: [] }],
+    school_cost: { monthly_budget: null, partial_prices: [{ fact_id: 'f1', amount: '800',
+      currency: 'CZK', item: '未明確分類的價格', period: null, source_id: 'src' }],
+      city_index: null, comparison_reason: '不足以確認整月預算' },
+  })
+  mockApi(ranking({ ranking_mode: 'home_screened', home_rules_missing: false, estimated: true,
+    all: [estimated], top10: [estimated], preferences: [{ id: 'cost', key: 'other', value: '生活費低一點', default_weight: 3 }],
+    weights: { cost: 3 } }), job({ processed_schools: 1, total_schools: 1, estimate_status: 'complete' }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.textContent).toContain('預估第 1 名')
+  expect(card.textContent).toContain('依學校清單 PDF 初判符合')
+  expect(card.textContent).toContain('TOEIC 855 參照約 B2')
+  expect(card.textContent).toContain('含住宿')
+  expect(card.textContent).toContain('依一般知識推估')
+  expect(card.querySelector('.exploration-partial-cost')).toBeNull()
+})
+
+it('shows the PDF reason and page for an initially ineligible school', async () => {
+  const ineligible = school(1, {
+    home_status: 'unmet', rank: null, score: null,
+    school_list_fit: { status: 'unmet', source_title: '116exchangeschoollist-1022.pdf',
+      source_page: 3, checks: [{ field: 'degree', status: 'unmet',
+        reason: 'PDF 限大學部學生；目前學位碩士，依 PDF 初步不符。' }], warnings: [] },
+  })
+  mockApi(ranking({ all: [], top10: [], ineligible: [ineligible] }),
+    job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const section = await screen.findByRole('region', { name: '本校條件明確不符（不列入排名）' })
+  expect(section.textContent).toContain('第 3 頁')
+  expect(section.textContent).toContain('PDF 限大學部學生')
+})
+
+it('shows the planned topic, relative cohort and cited personal explanation', async () => {
+  const citation = { source_id: 'city-index:lyon', source_type: 'city_web', title: 'City price index',
+    excerpt: 'Lyon 45', url: 'https://licensed.example.org/lyon' }
+  const intent = { preference_id: 'cost', text: '生活費用不要太高', topic: '已選學校相對物價',
+    scope: 'city', metric: 'city_price_index', direction: 'lower', query_templates: ['{city} price index'] }
+  const compared = school(1, {
+    preference_matches: [{ preference_id: 'cost', key: 'lifestyle', value: '生活費用不要太高',
+      status: 'matched', explanation: '本次 2 所同口徑已選學校中，物價數值 45 指標點。',
+      contribution: 1, metric: 'city_price_index', raw_value: 45, unit: '指標點',
+      comparison_group_size: 2, comparison_basis: '2026-11，New York City = 100', citations: [citation] }],
+    preference_topics: [{ intent, status: 'usable', reason: '已取得可核對來源。', evidence: [] }],
+    personalized_explanation: { status: 'ready', sentences: [
+      { text: '相對物價較符合你的生活費偏好。', citation_ids: ['city-index:lyon'] },
+    ] },
+  })
+  mockApi(ranking({ all: [compared], top10: [compared], preferences: [
+    { id: 'cost', key: 'lifestyle', value: '生活費用不要太高', default_weight: 3 },
+  ], weights: { cost: 3 } }), job({ processed_schools: 1, total_schools: 1,
+    plan_status: 'complete', research_intents: [intent] }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const card = await screen.findByRole('article', { name: /University 1，/ })
+  expect(card.textContent).toContain('相對物價較符合你的生活費偏好')
+  expect(card.textContent).toContain('本次 2 所')
+  await userEvent.click(within(card).getByText('查看資料與探索紀錄'))
+  expect(card.textContent).toContain('已選學校相對物價')
+  expect(within(card).getByRole('link', { name: /City price index/ }).getAttribute('href')).toBe('https://licensed.example.org/lyon')
+})
+
+it('offers explicit retry for an incomplete job', async () => {
+  const calls = mockApi(ranking(), job({ status: 'partial', attempt: 1, outcomes: [
+    { school_id: 'school-1', school_name: 'University 1', research_status: 'research_failed' },
+  ] }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  await userEvent.click(await screen.findByRole('button', { name: '重試未完成的研究' }))
+  expect(calls.some((call) => call.method === 'POST' && call.url.endsWith('/job-1/retry'))).toBe(true)
+})
+
+it('identifies previously saved public sources while no schools have finished', async () => {
+  mockApi(ranking(), job({ status: 'running', processed_schools: 0, total_schools: 5,
+    outcomes: [{ school_id: 'school-1', school_name: 'University 1', country: 'France',
+      status: 'searching', research_status: 'searching', public_source_count: 67,
+      activity: [], current_activity: null }] }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+  const panel = await screen.findByLabelText('Agent 探索進度')
+  expect(panel.textContent).toContain('目前保存的公開來源 67 個 · 本輪新取得 0 個')
+  expect(panel.textContent).not.toContain('已讀取 67 個公開學校頁面')
 })
 
 it('shows partial Toruń costs without treating them as a full monthly budget', async () => {
@@ -101,7 +238,7 @@ it('shows the active school, stage, checked sources and expandable activity', as
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
   const panel = await screen.findByLabelText('Agent 探索進度')
   expect(panel.textContent).toContain('目前處理：University 1')
-  expect(panel.textContent).toContain('已核對 2 個公開頁面')
+  expect(panel.textContent).toContain('目前保存的公開來源 2 個 · 本輪新取得 0 個')
   expect(within(panel).getByText(/搜尋學校頁面 · 處理中/)).toBeTruthy()
   expect(within(panel).getByText('University 1 的即時階段')).toBeTruthy()
   const card = screen.getByRole('article', { name: /University 1，/ })

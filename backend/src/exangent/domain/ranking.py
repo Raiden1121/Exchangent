@@ -22,7 +22,7 @@ from exangent.domain.models import (
 from exangent.domain.preference_signals import PreferenceSignal, requested_feature
 
 MatchStatus = Literal["matched", "not_matched", "unknown", "not_scored"]
-_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel", "lifestyle", "transport"}
+_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel", "lifestyle", "transport", "other"}
 _KEY_ORDER = {
     "destination": 0,
     "budget": 1,
@@ -31,6 +31,7 @@ _KEY_ORDER = {
     "regional_travel": 4,
     "lifestyle": 5,
     "transport": 6,
+    "other": 7,
 }
 _GENERIC_NEARBY_PHRASES = (
     "nearby countries",
@@ -708,7 +709,9 @@ def _evaluate_factor(
         return _interest_match(factor, candidate, context)
     if factor.key in {"lifestyle", "transport"}:
         return _facility_match(factor, candidate, context, snapshot)
-    return _regional_travel_match(factor, candidate, context, snapshot)
+    if factor.key == "regional_travel":
+        return _regional_travel_match(factor, candidate, context, snapshot)
+    return _Outcome(status="not_scored", explanation="此偏好需要 Step 4 的專題研究資料。")
 
 
 def _facility_match(

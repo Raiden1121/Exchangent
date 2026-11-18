@@ -694,15 +694,92 @@ class SchoolStore:
             )
         return restarted
 
+    def retry_exploration_job(self, session_id: str, job_id: str) -> dict:
+        """Requeue incomplete schools while retaining verified facts and topics."""
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT data FROM school_exploration_jobs WHERE session_id=? AND job_id=?",
+                (session_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("exploration job not found")
+            job = json.loads(row["data"])
+            if job.get("status") not in {"partial", "failed"}:
+                raise ExplorationConcurrencyError("only a finished incomplete exploration can be retried")
+            attempt = int(job.get("attempt", 1))
+            if attempt >= 5:
+                raise ExplorationConcurrencyError("exploration retry limit reached")
+            failed_research_ids = {
+                item["school_id"] for item in job.get("outcomes", [])
+                if item.get("research_status") == "research_failed"
+            }
+            failed_ids = set(failed_research_ids)
+            for school_id, facts in job.get("facts_by_school", {}).items():
+                if any(topic.get("status") in {"partial", "missing", "conflict", "unavailable"}
+                       for topic in facts.get("preference_topics", [])):
+                    failed_ids.add(school_id)
+            if job.get("plan_status") == "unavailable":
+                failed_ids.update(
+                    item["school_id"] for item in job.get("outcomes", [])
+                    if item.get("research_status") != "skipped"
+                )
+                job.pop("research_intents", None)
+                job["plan_status"] = "pending"
+            estimate_retry = job.get("estimate_status") == "failed"
+            if not failed_ids and not estimate_retry:
+                raise ExplorationConcurrencyError("no failed school remains to retry")
+            job["attempt_history"] = [*job.get("attempt_history", []), {
+                "attempt": attempt, "status": job["status"], "finished_at": job.get("updated_at")
+            }]
+            job["attempt"] = attempt + 1
+            job["status"] = "queued"
+            job["phase"] = "research" if failed_ids else "estimating"
+            job["lease_token"] = None
+            job["lease_until"] = None
+            job["outcomes"] = [
+                {**item, "status": "home_met", "research_status": "pending",
+                 "summary_status": "pending", "fact_count": 0}
+                if item["school_id"] in failed_ids else item
+                for item in job.get("outcomes", [])
+            ]
+            job["processed_schools"] = sum(
+                item.get("research_status") in {"researched", "no_verified_facts", "skipped"}
+                for item in job["outcomes"]
+            )
+            job["facts_by_school"] = {
+                key: value for key, value in job.get("facts_by_school", {}).items()
+                if key not in failed_research_ids
+            }
+            job["gaps"] = [
+                gap for gap in job.get("gaps", [])
+                if not isinstance(gap, dict) or gap.get("school_id") not in failed_ids
+            ]
+            job["updated_at"] = now
+            db.executemany(
+                "DELETE FROM school_exploration_activities WHERE job_id=? AND school_id=?",
+                [(job_id, school_id) for school_id in failed_ids],
+            )
+            db.execute(
+                "UPDATE school_exploration_jobs SET status='queued',data=?,updated_at=? "
+                "WHERE session_id=? AND job_id=?",
+                (json.dumps(job, ensure_ascii=False, allow_nan=False), now, session_id, job_id),
+            )
+        return job
+
     def upsert_exploration_activity(
         self, job_id: str, school_id: str, stage: str, status: str, detail: str,
         *, lease_token: str | None = None,
     ) -> None:
         positions = {
             "material": 1, "school_search": 2, "source_review": 3,
-            "city": 4, "city_budget": 5, "summary": 6, "result": 7,
+            "city": 4, "city_budget": 5, "summary": 7, "result": 9,
+            "preference_estimate": 8,
         }
-        if stage not in positions or status not in {"running", "complete", "skipped", "failed"}:
+        if stage.startswith("preference:pref-") and len(stage) <= 96:
+            positions[stage] = 6
+        if stage not in positions or status not in {"running", "complete", "partial", "missing", "skipped", "failed"}:
             raise ValueError("invalid exploration activity")
         now = datetime.now(UTC).isoformat()
         with self._db() as db:
@@ -1166,6 +1243,36 @@ class SchoolStore:
         if row is None:
             raise KeyError("exploration snapshot not found")
         return json.loads(row["data"])
+
+    def save_exploration_explanations(
+        self, session_id: str, job_id: str, explanations: dict[str, dict], *, lease_token: str
+    ) -> dict:
+        now = datetime.now(UTC).isoformat()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            worker = db.execute(
+                "SELECT data FROM school_exploration_jobs WHERE session_id=? AND job_id=?",
+                (session_id, job_id),
+            ).fetchone()
+            if worker is None or json.loads(worker["data"]).get("lease_token") != lease_token:
+                raise ExplorationConcurrencyError("Exploration worker lease changed.")
+            row = db.execute(
+                "SELECT revision,data FROM school_exploration_snapshots WHERE session_id=? AND job_id=?",
+                (session_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("exploration snapshot not found")
+            stored = json.loads(row["data"])
+            stored["personalized"] = explanations
+            stored["revision"] = int(row["revision"]) + 1
+            stored["updated_at"] = now
+            db.execute(
+                "UPDATE school_exploration_snapshots SET revision=?,data=?,updated_at=? "
+                "WHERE session_id=? AND job_id=?",
+                (stored["revision"], json.dumps(stored, ensure_ascii=False, allow_nan=False),
+                 now, session_id, job_id),
+            )
+        return stored
 
     def update_exploration_weights(
         self,

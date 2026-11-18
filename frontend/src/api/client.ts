@@ -36,6 +36,7 @@ export type PreferenceKey =
   | 'course_interest'
   | 'lifestyle'
   | 'transport'
+  | 'other'
 
 export interface LanguageTest {
   exam: string
@@ -305,6 +306,8 @@ export interface ResearchJob {
 }
 
 export interface EvidenceCitation {
+  source_id?: string | null
+  source_type?: string
   kind: 'home_pdf' | 'host_web' | 'geo_reference' | 'school_information'
   title: string
   excerpt: string
@@ -321,6 +324,8 @@ export interface EvidenceCitation {
   source_archive_url?: string | null
   dataset_name?: string | null
   dataset_version?: string | null
+  observed_at?: string | null
+  document_year?: string | null
 }
 
 export interface RecommendationSource extends EvidenceCitation {
@@ -365,6 +370,34 @@ export interface PreferenceMatch {
   status: 'matched' | 'not_matched' | 'unknown' | 'not_scored'
   explanation: string
   citations: EvidenceCitation[]
+  contribution?: number | null
+  metric?: string | null
+  raw_value?: number | null
+  unit?: string | null
+  comparison_group_size?: number | null
+  comparison_basis?: string | null
+  estimate_basis?: 'source_grounded' | 'mixed' | 'general_knowledge' | 'unknown' | null
+  estimate_value?: string | null
+  estimate_uncertainty?: string | null
+  estimate_range?: { lower: number; upper: number; unit: string; period?: string | null;
+    includes_housing?: boolean | null; approx_twd_lower?: number | null; approx_twd_upper?: number | null;
+    conversion_note?: string | null } | null
+}
+
+export interface SchoolListFit {
+  status: 'met' | 'unmet' | 'unknown'
+  source_title: string
+  source_page: number | null
+  checks: Array<{ field: 'major' | 'degree' | 'language' | 'notes'; status: 'met' | 'unmet' | 'unknown'; reason: string }>
+  warnings: string[]
+}
+
+export interface PreferenceResearchTopic {
+  intent: { preference_id: string; text: string; topic: string; scope: string; metric: string; direction: string }
+  status: 'usable' | 'partial' | 'missing' | 'conflict' | 'unavailable'
+  reason: string
+  evidence: Array<{ excerpt: string; source_id: string; source_title: string; source_url: string | null;
+    observed_at: string | null; document_year: string | null; numeric_value: number | null; unit: string | null }>
 }
 
 export interface RecommendationCandidate {
@@ -403,6 +436,7 @@ export interface ExplorationPreference {
 export interface ExplorationProgram {
   candidate: Pick<DocumentCandidate, 'id' | 'name' | 'country' | 'program' | 'source_page' | 'source_filename'>
   home_status: 'met' | 'unmet' | 'unknown'
+  school_list_fit?: SchoolListFit | null
   score: number | null
   coverage: number | null
   preference_matches: PreferenceMatch[]
@@ -466,11 +500,16 @@ export interface RankedExplorationSchool {
   cost_evidence?: { status: 'comparable' | 'partial' | 'missing'; reason: string; partial_facts: ExplorationSchoolFact[] }
   school_cost?: SchoolCostSummary
   rank: number | null
+  rank_note?: string | null
   home_status: 'met' | 'unmet' | 'unknown'
+  school_list_fit?: SchoolListFit | null
   score: number | null
   coverage: number | null
   best_program_id: string | null
   preference_matches: PreferenceMatch[]
+  preference_topics?: PreferenceResearchTopic[]
+  personalized_explanation?: { status: 'ready' | 'insufficient' | 'unavailable';
+    sentences: Array<{ text: string; citation_ids: string[] }> } | null
   mismatch_reasons: string[]
   unknown_reasons: string[]
   supplemental_prompts: string[]
@@ -500,6 +539,7 @@ export interface ExplorationRankingResponse {
   home_rules_missing?: boolean
   selection_version: string
   score_enabled: boolean
+  estimated?: boolean
   weights: Record<string, number>
   preferences: ExplorationPreference[]
   top10: RankedExplorationSchool[]
@@ -522,21 +562,28 @@ export interface ExplorationJobResponse {
   job_id: string
   status: 'queued' | 'running' | 'complete' | 'partial' | 'failed' | 'stale'
   phase: string
+  plan_status?: 'pending' | 'complete' | 'skipped' | 'unavailable'
+  estimate_status?: 'pending' | 'complete' | 'partial' | 'failed' | 'skipped'
+  research_intents?: Array<{ preference_id: string; text: string; topic: string }>
   processed_schools: number
   total_schools: number
   batch_size: number
   batch_history: unknown[]
+  saved_public_sources?: number
+  new_public_sources?: number
   ranking_revision?: number
   lease_until?: string | null
-  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; research_status?: 'pending' | 'searching' | 'researched' | 'no_verified_facts' | 'research_failed' | 'skipped'; summary_status?: 'pending' | 'summarizing' | 'ready' | 'insufficient' | 'failed'; fact_count?: number; public_source_count?: number; activity?: ExplorationActivity[]; current_activity?: ExplorationActivity | null }>
+  attempt?: number
+  attempt_history?: Array<{ attempt: number; status: string; finished_at: string | null }>
+  outcomes: Array<{ school_id: string; school_name: string; country: string; status: string; research_status?: 'pending' | 'searching' | 'researched' | 'no_verified_facts' | 'research_failed' | 'skipped'; summary_status?: 'pending' | 'summarizing' | 'ready' | 'insufficient' | 'failed'; fact_count?: number; public_source_count?: number; new_public_source_count?: number; activity?: ExplorationActivity[]; current_activity?: ExplorationActivity | null }>
   gaps: Array<string | { school_id?: string; candidate_id?: string; detail: string }>
   created_at: string
   updated_at: string
 }
 
 export interface ExplorationActivity {
-  stage: 'material' | 'school_search' | 'source_review' | 'city' | 'city_budget' | 'summary' | 'result'
-  status: 'running' | 'complete' | 'skipped' | 'failed'
+  stage: string
+  status: 'running' | 'complete' | 'partial' | 'missing' | 'skipped' | 'failed'
   detail: string
   created_at: string
   updated_at: string
@@ -929,6 +976,13 @@ export function startExploration(sessionId: string) {
 export function getExplorationJob(sessionId: string, jobId: string) {
   return requestJson<ExplorationJobResponse>(
     `sessions/${encodeURIComponent(sessionId)}/exploration/${encodeURIComponent(jobId)}`,
+  )
+}
+
+export function retryExploration(sessionId: string, jobId: string) {
+  return requestJson<ExplorationStartResponse & { attempt: number }>(
+    `sessions/${encodeURIComponent(sessionId)}/exploration/${encodeURIComponent(jobId)}/retry`,
+    { method: 'POST' },
   )
 }
 

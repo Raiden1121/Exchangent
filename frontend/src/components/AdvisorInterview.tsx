@@ -19,6 +19,7 @@ const fieldLabels: Record<AdvisorSlot, string> = {
 const preferenceLabels: Record<PreferenceKey, string> = {
   destination: '目的地', regional_travel: '鄰近國家', budget: '預算',
   course_interest: '課程興趣', lifestyle: '生活方式', transport: '交通方式',
+  other: '其他需求',
 }
 
 interface AdvisorInterviewProps {

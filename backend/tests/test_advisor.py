@@ -4038,7 +4038,7 @@ def test_foundry_adapter_uses_one_function_proposal_and_deletes_conversation(
     }
     assert set(preference_item["properties"]["key"]["enum"]) == {
         "destination", "regional_travel", "budget", "course_interest",
-        "lifestyle", "transport",
+        "lifestyle", "transport", "other",
     }
     assert set(preference_item["required"]) == {"key", "value", "evidence"}
     first_response = next(

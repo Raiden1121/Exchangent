@@ -222,6 +222,21 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
   const personalized = school.personalized_explanation
   const citations = new Map(school.preference_matches.flatMap((match) => match.citations
     .filter((citation) => citation.source_id).map((citation) => [citation.source_id!, citation])))
+  const schoolListChecks = school.school_list_fit?.checks.map((check) => {
+    let text = check.reason
+    if (check.field === 'language' && check.status === 'met') {
+      text = check.reason.includes('未列語言限制') ? '語言不限' : '語言：符合'
+    }
+    if (check.field === 'major' && check.status === 'met'
+      && (check.reason.includes('未列科系限制') || check.reason.includes('科系不限'))) {
+      text = '科系不限'
+    }
+    return { field: check.field, text }
+  })
+  const schoolListWarnings = school.school_list_fit?.warnings.filter((warning) =>
+    !warning.startsWith('語言級別來自檢定參照表估計')
+    && !warning.startsWith('PDF 初判不代表姊妹校已接受此檢定')
+    && !warning.startsWith('未提供檢定日期'))
   const cost = school.cost_evidence
   const monthlyBudget = school.school_cost?.monthly_budget
   const firstPrice = school.school_cost?.partial_prices[0]
@@ -252,13 +267,8 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
       `本次 ${match.comparison_group_size} 所 · ${match.raw_value} ${match.unit ?? ''} · ${match.comparison_basis ?? ''}`).join('；')}</p>}
     {school.school_list_fit && <div className="exploration-list-fit">
       <strong>依學校清單 PDF 初判</strong> · {school.school_list_fit.source_title}{school.school_list_fit.source_page ? ` 第 ${school.school_list_fit.source_page} 頁` : ''}
-      <ul>{school.school_list_fit.checks.map((check, index) => <li key={`${check.field}-${index}`}>{check.reason}</li>)}</ul>
-      {school.school_list_fit.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
-      <p>清單語言限制僅供參考，實際要求仍依姊妹校公告。</p>
-      {school.programs.some((program) => program.home_issues.length > 0) &&
-        <p>其他本校公告條款尚待核對，與 PDF 初判分開。</p>}
-      <p>姊妹校限制：{school.host_status?.label ?? '尚未核對'}</p>
-      {school.host_status?.reasons.map((item, index) => <p key={index}>{typeof item === 'string' ? item : item.reason ?? '仍有待查條件。'}</p>)}
+      <ul>{schoolListChecks?.map((check, index) => <li key={`${check.field}-${index}`}>{check.text}</li>)}</ul>
+      {schoolListWarnings?.map((warning, index) => <p key={index}>{warning}</p>)}
     </div>}
     {hasEstimates && <div className="exploration-preference-estimates"><strong>偏好預估</strong>
       <ul>{school.preference_matches.map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`}>

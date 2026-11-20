@@ -14,6 +14,22 @@ function statusLabel(status: string): string {
   return status === 'available' ? '已有資料' : status === 'reference' ? '僅供參考' : '待查證'
 }
 
+function schoolListQualificationLabel(status: string): string {
+  return status === 'met' ? '本校資格初步符合' : status === 'unmet' ? '本校資格初步不符' : '本校資格待核對'
+}
+
+function schoolListCheckLabel(check: { field: string; status: string; reason: string }): string | null {
+  if (check.field === 'language') {
+    if (check.status === 'met' && /未列語言限制|語言不限/.test(check.reason)) return '語言不限'
+    return check.status === 'met' ? '語言：符合' : check.status === 'unmet' ? '語言：不符' : '語言：待核對'
+  }
+  if (check.field === 'major') {
+    if (check.status === 'met' && /未列科系限制|科系不限/.test(check.reason)) return '科系不限'
+    return check.status === 'met' ? '科系：符合' : check.status === 'unmet' ? '科系：不符' : '科系：待核對'
+  }
+  return null
+}
+
 export function SchoolComparison({ comparison, selectedSchools, rankedSchools = [], selectedSchoolId, onSelect, onSourceSelect }: {
   comparison: SchoolComparisonResponse
   selectedSchools: Array<{ school_id: string; school_name: string }>
@@ -47,11 +63,18 @@ export function SchoolComparison({ comparison, selectedSchools, rankedSchools = 
             <td><strong>{label}</strong></td>
           </tr>
         }
+        const schoolListFit = rankedSchools.find((item) => item.school_id === school.school_id)?.school_list_fit
         return <tr key={school.school_id} data-version={school.data_version}>
         <th scope="row"><button type="button" aria-current={school.school_id === selectedSchoolId ? 'true' : undefined} className={school.school_id === selectedSchoolId ? 'comparison-school-selected' : ''}
           onClick={() => onSelect({ schoolId: school.school_id, schoolName: school.school_name })}>{school.school_name}</button>
           <small>{school.city ? `${school.city} · ` : ''}{school.country}</small></th>
-        <td>{school.home_status === 'pass' ? '本校條件初步符合' : school.home_status === 'fail' ? '本校條件不符' : '本校資格待核對'}</td>
+        <td><strong>{schoolListFit ? schoolListQualificationLabel(schoolListFit.status)
+          : school.home_status === 'pass' ? '本校條件初步符合' : school.home_status === 'fail' ? '本校條件不符' : '本校資格待核對'}</strong>
+          {schoolListFit?.checks.map((check, index) => {
+            const label = schoolListCheckLabel(check)
+            return label ? <small key={`${check.field}-${index}`}>{label}</small> : null
+          })}
+        </td>
         {columns.slice(0, 3).map(([field]) => {
           const topic = school.topics[field]
           return <td key={field}>

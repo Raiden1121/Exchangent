@@ -117,7 +117,7 @@ def evaluate_school_list_fit(candidate: Candidate, confirmed_facts: ProfileFacts
         else:
             checks.append(SchoolListCheck(field="major", status="unknown", reason="PDF 列有科系限制，但無法可靠確認目前科系是否包含在內。"))
     else:
-        checks.append(SchoolListCheck(field="major", status="met", reason="PDF 未列科系限制。"))
+        checks.append(SchoolListCheck(field="major", status="met", reason="科系不限。"))
     if negative_major:
         checks.append(SchoolListCheck(field="notes", status="unknown",
                                       reason="PDF 備註含否定條件，尚未可靠解析適用對象，需人工核對。"))

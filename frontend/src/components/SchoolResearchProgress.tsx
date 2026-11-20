@@ -21,7 +21,7 @@ const outcomeLabels: Record<string, string> = {
 
 const activityLabels: Record<string, string> = {
   running: '處理中', complete: '完成', partial: '部分資料', missing: '未找到',
-  failed: '失敗', skipped: '重用或略過',
+  failed: '失敗', skipped: '略過',
 }
 
 function latestProgress(row: SchoolDetailResearchProgress | null, detail: SchoolDetailResearchProgress | null) {

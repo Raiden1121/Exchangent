@@ -9,6 +9,7 @@ import re
 from exangent.adapters.school_store import SchoolStore
 from exangent.domain.school_information import SchoolFact
 from exangent.domain.school_summary import (
+    DetailSummarySection,
     SchoolDetailSummaryDraft,
     SchoolSummaryDraft,
     SchoolSummaryGenerationError,
@@ -17,7 +18,7 @@ from exangent.domain.school_summary import (
 )
 
 SUMMARY_VERSION = 3
-DETAIL_SUMMARY_VERSION = 6
+DETAIL_SUMMARY_VERSION = 8
 _FIELDS = {
     "overview": "學校介紹", "programs": "交換方案", "courses": "課程", "housing": "住宿",
     "living_cost": "生活費", "transport": "交通", "student_life": "學生生活",
@@ -179,7 +180,7 @@ class SchoolSummaryService:
                        for fact_id in section.fact_ids):
                     rejected_fields.add(section.field)
                     continue
-                if self._sentence_supported(section, school_name, by_id):
+                if self._detail_sentence_supported(section, by_id):
                     sections[section.field] = SummarySentence(
                         text=section.text, fact_ids=section.fact_ids
                     )
@@ -239,6 +240,22 @@ class SchoolSummaryService:
         for symbol in ("€", "£", "¥", "$", "%"):
             if symbol in text and symbol not in cited:
                 return False
+        return True
+
+    @staticmethod
+    def _detail_sentence_supported(
+        section: DetailSummarySection,
+        by_id: dict[str, SchoolFact],
+    ) -> bool:
+        text = section.text.strip()
+        chinese_count = len(re.findall(r"[\u4e00-\u9fff]", text))
+        if chinese_count < 4 or _FORBIDDEN_CLAIMS.search(text):
+            return False
+        if not section.fact_ids or any(
+            fact_id not in by_id or by_id[fact_id].field != section.field
+            for fact_id in section.fact_ids
+        ):
+            return False
         return True
 
     @staticmethod

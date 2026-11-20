@@ -1,6 +1,8 @@
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
+
 from exangent import config
 from exangent.adapters.azure.school_summarizer import AzureSchoolSummarizer
 from exangent.adapters.school_store import SchoolStore
@@ -244,6 +246,107 @@ def test_detail_summary_keeps_home_pdf_condition_among_many_program_sources(tmp_
     assert result.status == "ready"
 
 
+def test_detail_summary_accepts_cited_same_topic_paraphrase(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    housing = fact("housing", "Student housing costs EUR 700 per month.")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, facts):
+            assert [item.id for item in facts] == [housing.id]
+            return {"sections": [{
+                "field": "housing",
+                "text": "每月住宿費約 850 歐元，附近也有學生住宿選擇。",
+                "fact_ids": [housing.id],
+            }]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [housing]
+    )
+
+    assert result.status == "ready"
+    assert result.sections["housing"].text == "每月住宿費約 850 歐元，附近也有學生住宿選擇。"
+    assert result.sections["housing"].fact_ids == [housing.id]
+
+
+def test_detail_summary_accepts_same_field_fact_when_paraphrase_mentions_courses(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    overview = fact("overview", "The university offers a wide range of engineering study programmes.")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, _facts):
+            return {"sections": [{
+                "field": "overview",
+                "text": "該校以工程研究聞名，也提供多元課程供交換學生修讀。",
+                "fact_ids": [overview.id],
+            }]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [overview]
+    )
+
+    assert result.sections["overview"].text == "該校以工程研究聞名，也提供多元課程供交換學生修讀。"
+
+
+def test_detail_summary_accepts_cited_chinese_text_with_many_english_names(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    programs = fact("programs", "IELTS, TOEFL iBT, TOEIC, Cambridge English Advanced and Duolingo English Test.")
+    text = "IELTS、TOEFL iBT、TOEIC、Cambridge English Advanced、Duolingo English Test 均是英語檢定選項。"
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, _facts):
+            return {"sections": [{"field": "programs", "text": text, "fact_ids": [programs.id]}]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [programs]
+    )
+
+    assert result.sections["programs"].text == text
+
+
+@pytest.mark.parametrize(
+    ("section_field", "fact_ids"),
+    [
+        ("overview", []),
+        ("overview", ["missing-fact"]),
+        ("housing", ["overview-fact"]),
+    ],
+)
+def test_detail_summary_rejects_empty_or_invalid_citations(tmp_path, section_field, fact_ids):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    overview = fact("overview", "The university has a central library.").model_copy(update={"id": "overview-fact"})
+    housing = fact("housing", "Student accommodation is available.").model_copy(update={"id": "housing-fact"})
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, _facts):
+            return {"sections": [{
+                "field": section_field,
+                "text": "整體環境舒適，日常活動便利，適合安排學習生活。",
+                "fact_ids": fact_ids,
+            }]}
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", [overview, housing]
+    )
+
+    assert result.status != "ready"
+    assert result.sections == {}
+
+
+def test_detail_summary_without_facts_does_not_call_generator(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+
+    class DetailGenerator:
+        def summarize_detail(self, _school_name, _facts):
+            pytest.fail("generator must not be called without source facts")
+
+    result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
+        "FRA:example", "Example University", []
+    )
+
+    assert result.status == "insufficient"
+    assert result.sections == {}
+
+
 def test_azure_summary_adapter_requests_structured_citations_and_closes_client():
     calls = []
     closed = []
@@ -296,6 +399,8 @@ def test_detail_adapter_receives_reference_status_and_requests_chinese_explanati
     assert adapter.summarize_detail("Example University", [housing]) == expected
     payload = calls[0]["messages"]
     assert "Traditional Chinese" in payload[0]["content"]
+    assert "one section for every field with supplied facts" in payload[0]["content"]
+    assert "only omit a field when no facts are supplied for it" in payload[0]["content"]
     assert "reference" in payload[0]["content"].lower()
     assert '"status": "stale"' in payload[1]["content"]
     assert '"document_year": null' in payload[1]["content"]

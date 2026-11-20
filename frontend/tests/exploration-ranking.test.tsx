@@ -133,10 +133,13 @@ it('shows PDF preliminary checks and preference estimates without promoting a pa
   const card = await screen.findByRole('article', { name: /University 1，/ })
   expect(card.textContent).toContain('預估第 1 名')
   expect(card.textContent).toContain('依學校清單 PDF 初判符合')
-  expect(card.textContent).toContain('TOEIC 855 參照約 B2')
+  expect(card.textContent).toContain('語言：符合')
+  expect(card.textContent).toContain('科系不限')
+  expect(card.textContent).not.toContain('TOEIC 855 參照約 B2')
   expect(card.textContent).toContain('含住宿')
   expect(card.textContent).toContain('依一般知識推估')
   expect(card.querySelector('.exploration-partial-cost')).toBeNull()
+  expect(card.textContent).not.toContain('PDF 初判不代表姊妹校已接受此檢定')
 })
 
 it('shows six provisional ranks and model reasons even when one school has no source facts', async () => {

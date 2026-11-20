@@ -538,7 +538,7 @@ export default function App() {
           {activeStep === 'interview' && activeStepStatus.state !== 'locked' && (
             <aside className="privacy-notice interview-privacy" role="note" aria-label="Azure 資料使用說明">
               <strong>作答前請先了解資料如何使用</strong>
-              <p>表格中的申請事實直接儲存為本次草稿。對話回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，處理後的偏好文字會傳送至 Foundry Agent。若在對話中輸入 GPA 或檢定分數，文字仍可能送至服務，但不會寫入申請事實；請改用上方表格。自動辨識可能漏掉個資。</p>
+              <p>表格中的申請事實直接儲存為本次草稿。對話回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，處理後的偏好文字會傳送至 Foundry Agent。若在對話中提及 GPA 或檢定分數，文字仍可能送至服務；GPA 不會保存為申請事實，也不會用於資格判斷。自動辨識可能漏掉個資。</p>
             </aside>
           )}
 
@@ -594,7 +594,7 @@ export default function App() {
 
           {activeStep !== 'interview' && <aside className="privacy-notice" role="note" aria-label="Azure 資料使用說明">
             <strong>資料如何使用</strong>
-            <p>原始回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，學校、科系、學位與一般日期可保留供訪談整理。處理後文字會傳送至 Foundry Agent，當中仍可能包含 GPA 與檢定分數。自動辨識可能漏掉個資；只有你確認的摘要才可作為後續研究資料。</p>
+            <p>原始回答會傳送至 Azure Language 執行 PII／NER；姓名、電話、證件號碼、聯絡方式等直接識別資訊會遮蔽，學校、科系、學位與一般日期可保留供訪談整理。處理後文字會傳送至 Foundry Agent，當中仍可能包含 GPA 與檢定分數；GPA 不會保存為申請事實，也不會用於資格判斷。自動辨識可能漏掉個資；只有你確認的摘要才可作為後續研究資料。</p>
             <p>資格結果依上傳文件與已確認的校方頁面整理，不代表錄取結果或即時名額保證。</p>
           </aside>}
         </div>

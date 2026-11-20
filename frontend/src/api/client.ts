@@ -19,8 +19,6 @@ export type AdvisorSlot =
   | 'year'
   | 'departure_year'
   | 'major'
-  | 'grade'
-  | 'grade_scale'
   | 'language_tests'
   | 'language_levels'
   | 'nationality'
@@ -72,8 +70,6 @@ export interface ProfileFacts {
   year: number | null
   departure_year: number | null
   major: string
-  grade: number | null
-  grade_scale: string
   language_tests: LanguageTest[]
   language_levels: LanguageLevel[]
   nationality: string
@@ -150,7 +146,7 @@ export interface AdvisorFactsPatchRequest {
   expected_revision: number
   expected_turn_count: number
   changes: Partial<Pick<ProfileFacts,
-    'major' | 'degree' | 'departure_year' | 'grade' | 'grade_scale' |
+    'major' | 'degree' | 'departure_year' |
     'language_tests' | 'language_levels' | 'nationality' | 'home_institution' | 'year' | 'term'
   >>
 }

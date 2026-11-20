@@ -9,7 +9,7 @@ import { AdvisorSummaryMessage } from '../src/components/AdvisorSummaryMessage'
 
 const facts = {
   home_institution: '', degree: 'Bachelor', year: null, departure_year: 2027,
-  major: '資訊工程', grade: null, grade_scale: '', language_tests: [{ exam: 'TOEIC', score: 855, sections: {}, taken_at: null }],
+  major: '資訊工程', language_tests: [{ exam: 'TOEIC', score: 855, sections: {}, taken_at: null }],
   language_levels: [], nationality: '', term: '',
 }
 
@@ -94,14 +94,13 @@ it('shows a derived language reference from a saved TOEIC score without claiming
 it('saves the form first, then confirms the current revision and turn count', async () => {
   const initial = advisor()
   const patched = advisor({ summary_revision: 5, draft: { ...initial.draft,
-    facts: { ...facts, grade: 3.8, grade_scale: '4.3' } } })
+    facts: { ...facts, major: '資訊工程系' } } })
   const confirmed = advisor({ ...patched, phase: 'research', confirmed_at: '2026-11-16T12:00:00Z',
     confirmed_revision: 5, confirmed_facts: patched.draft.facts, confirmed_preferences: { factors: [] } })
   const requests = stubApi(initial, { patch: patched, confirm: confirmed })
   render(<App />)
   const user = userEvent.setup()
-  await user.type(await screen.findByRole('spinbutton', { name: 'GPA' }), '3.8')
-  await user.selectOptions(screen.getByRole('combobox', { name: 'GPA 滿分制' }), '4.3')
+  await user.type(await screen.findByRole('textbox', { name: '主修科系' }), '系')
   await user.click(screen.getByRole('button', { name: '確認目前資料，前往 Step 4' }))
   expect(screen.getByText('申請事實尚未儲存，請先儲存或還原。')).toBeTruthy()
   expect(requests.mock.calls.some(([url]) => String(url).endsWith('/advisor/summary'))).toBe(false)
@@ -112,26 +111,21 @@ it('saves the form first, then confirms the current revision and turn count', as
   const patchCall = requests.mock.calls.find(([url]) => String(url).endsWith('/advisor/facts'))!
   const patchBody = JSON.parse(String((patchCall[1] as RequestInit).body))
   expect(patchBody).toEqual({ expected_revision: 4, expected_turn_count: 2,
-    changes: { grade: 3.8, grade_scale: '4.3' } })
+    changes: { major: '資訊工程系' } })
   const confirmCall = requests.mock.calls.find(([url]) => String(url).endsWith('/advisor/summary'))!
   const confirmBody = JSON.parse(String((confirmCall[1] as RequestInit).body))
   expect(confirmBody.expected_revision).toBe(5)
   expect(confirmBody.expected_turn_count).toBe(2)
-  expect(confirmBody.facts.grade).toBe(3.8)
+  expect(confirmBody.facts).not.toHaveProperty('grade')
 })
 
-it('keeps GPA optional and clears it with an explicit patch', async () => {
-  const initial = advisor({ draft: { ...advisor().draft, facts: { ...facts, grade: 3.7, grade_scale: '4.3' } } })
-  const requests = stubApi(initial)
+it('does not display or submit GPA in application facts', async () => {
+  const requests = stubApi(advisor())
   render(<App />)
-  const user = userEvent.setup()
-  const grade = await screen.findByRole('spinbutton', { name: 'GPA' })
-  await user.clear(grade)
-  await user.selectOptions(screen.getByRole('combobox', { name: 'GPA 滿分制' }), '')
-  await user.click(screen.getByRole('button', { name: '儲存申請資料' }))
-  await waitFor(() => expect(requests.mock.calls.some(([url]) => String(url).endsWith('/advisor/facts'))).toBe(true))
-  const patchCall = requests.mock.calls.find(([url]) => String(url).endsWith('/advisor/facts'))!
-  expect(JSON.parse(String((patchCall[1] as RequestInit).body)).changes).toEqual({ grade: null, grade_scale: '' })
+  expect(await screen.findByRole('textbox', { name: '主修科系' })).toBeTruthy()
+  expect(screen.queryByRole('spinbutton', { name: 'GPA' })).toBeNull()
+  expect(screen.queryByRole('combobox', { name: 'GPA 滿分制' })).toBeNull()
+  expect(requests.mock.calls.some(([url]) => String(url).endsWith('/advisor/facts'))).toBe(false)
 })
 
 it('shows a generic conflict and keeps the server detail private', async () => {

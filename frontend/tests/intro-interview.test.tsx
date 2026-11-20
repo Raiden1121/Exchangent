@@ -8,7 +8,7 @@ import type { AdvisorResponse } from '../src/api/client'
 
 const facts = {
   home_institution: '中央大學', degree: '', year: null, departure_year: null, major: '資訊管理系',
-  grade: null, grade_scale: '', language_tests: [], language_levels: [],
+  language_tests: [], language_levels: [],
   nationality: '', term: '',
 }
 

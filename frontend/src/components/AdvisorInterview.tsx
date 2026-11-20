@@ -12,7 +12,7 @@ const phaseLabels: Record<AdvisorPhase, string> = {
 const fieldLabels: Record<AdvisorSlot, string> = {
   home_institution: '就讀學校', degree: '學位類別', year: '出發時年級',
   departure_year: '預計出發年份',
-  major: '主修科系', grade: 'GPA', grade_scale: 'GPA 滿分制',
+  major: '主修科系',
   language_tests: '語言檢定', language_levels: '語言級別',
   nationality: '國籍或護照身份', term: '預計交換學期', preferences: '交換偏好',
 }
@@ -148,7 +148,7 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
   return (
     <section className="advisor-chat" aria-labelledby="advisor-interview-heading">
       <div className="advisor-chat-heading">
-        <div><h2 id="advisor-interview-heading">{title}</h2><p>{title === '補充資格資料' ? '依已審查的官方條件補充仍缺少的資格資料。' : structured ? '只談選校時在意的排名考量；GPA、檢定與出發年份請在上方表格修改。' : '先說明主修、學位與預計出發的西元年份，再自由補充申請資料與偏好。'}</p></div>
+        <div><h2 id="advisor-interview-heading">{title}</h2><p>{title === '補充資格資料' ? '依已審查的官方條件補充仍缺少的資格資料。' : structured ? '只談選校時在意的排名考量；申請事實請在上方表格修改。' : '先說明主修、學位與預計出發的西元年份，再自由補充申請資料與偏好。'}</p></div>
         {state && <span className="phase-badge">{state.service_error ? '等候重試' : phaseLabels[state.phase]}</span>}
       </div>
       {loading && <p role="status">正在載入本次訪談…</p>}

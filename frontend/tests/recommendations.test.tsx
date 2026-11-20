@@ -8,7 +8,7 @@ import { Recommendations } from '../src/components/Recommendations'
 function readyState(): AdvisorResponse {
   const facts = {
     home_institution: 'Home University', degree: 'Bachelor', year: 3, departure_year: 2027, major: 'Computer Science',
-    grade: 3.8, grade_scale: '4.3', language_tests: [], language_levels: [], nationality: 'Taiwan', term: '2027 Fall',
+    language_tests: [], language_levels: [], nationality: 'Taiwan', term: '2027 Fall',
   }
   return {
     phase: 'ready', question: null, question_field: null, pending_prompts: [], deferred_prompts: [],
@@ -34,14 +34,17 @@ it('groups all eligibility outcomes and explains missing evidence and supported 
     evaluated_at: '2026-11-15T04:00:00Z', summary_revision: 2, partial: true, warnings: [],
     eligible: [{
       candidate_id: 'candidate-1', school: '北方大學', program: '交換計畫', country: '日本', status: 'eligible', rank: 1, score: 0.82,
-      checks: [{ requirement: { side: 'home', field: 'grade', operator: 'gte', value: 3, evidence: { kind: 'home_pdf', title: 'partners.pdf', excerpt: 'GPA >= 3.0', page: 2 } }, status: 'met', reason: 'TOEIC 855 → CEFR B2 參考級別', reference_url: 'https://www.ets.org/toeic', reference_version: 'ETS 2025', reference_estimated: true, subchecks: [] }],
+      checks: [{ requirement: { side: 'home', field: 'major', operator: 'in', value: ['Engineering'], evidence: { kind: 'home_pdf', title: 'partners.pdf', excerpt: 'Engineering majors', page: 2 } }, status: 'met', reason: '已符合此項條件', subchecks: [] }],
       missing_fields: [], reasons: [], needed_evidence: [],
       sources: [{ kind: 'home_pdf', title: 'partners.pdf', excerpt: '交換計畫', page: 2, document_id: 'document-1' }],
       preference_matches: [{ key: 'regional_travel', value: '附近國家', status: 'matched', explanation: '日本有陸地鄰國；這只是鄰接近似訊號，不代表實際路線或入境可行。', citations: [{ kind: 'geo_reference', title: 'Natural Earth v5.1', excerpt: '陸地鄰接', url: 'https://example.org/geo' }] }],
     }],
     unknown: [{
       candidate_id: 'candidate-2', school: '中部大學', program: '春季交換', country: '韓國', status: 'unknown', rank: null, score: null,
-      checks: [{ requirement: { side: 'host', field: 'language', operator: 'gte', value: 'B2', evidence: { kind: 'host_web', title: '語言要求', excerpt: '尚未核准', url: 'https://example.edu/lang' } }, status: 'unknown', reason: '來源尚未核准。', subchecks: [] }],
+      checks: [
+        { requirement: { side: 'host', field: 'language', operator: 'gte', value: 'B2', evidence: { kind: 'host_web', title: '語言要求', excerpt: '尚未核准', url: 'https://example.edu/lang' } }, status: 'unknown', reason: '來源尚未核准。', subchecks: [] },
+        { requirement: { side: 'host', field: 'grade', operator: 'gte', value: { minimum: 3, scale: '4.0' }, evidence: { kind: 'host_web', title: 'GPA 條件', excerpt: 'GPA >= 3.0/4.0', url: 'https://example.edu/gpa' } }, status: 'unknown', reason: '此 GPA 條件未納入系統資格判定。', subchecks: [] },
+      ],
       missing_fields: [{ field: 'language_levels', question: '請補充你的 CEFR 英文級別。', reason: 'missing_applicant_fact', citations: [] }],
       reasons: ['語言：主辦校頁面尚未核准。'], needed_evidence: [{ side: 'host', source_id: 'host_web:https://example.edu/lang', status: 'unapproved', message: '此來源尚未由本 session 核准。', url: 'https://example.edu/lang' }], sources: [], preference_matches: [],
     }],
@@ -63,6 +66,7 @@ it('groups all eligibility outcomes and explains missing evidence and supported 
   expect(within(eligible).getByRole('link', { name: /partners.pdf，第 2 頁/ }).getAttribute('href')).toContain('/documents/document-1/file#page=2')
   const unknown = screen.getByRole('article', { name: '中部大學：春季交換' })
   expect(within(unknown).getByText('請補充你的 CEFR 英文級別。')).toBeTruthy()
+  expect(within(unknown).getByText('此 GPA 條件未納入系統資格判定。')).toBeTruthy()
   expect(within(unknown).getByText(/此來源尚未由本 session 核准/)).toBeTruthy()
   expect(fetchMock.mock.calls[0][0]).toContain('/recommendations')
 })

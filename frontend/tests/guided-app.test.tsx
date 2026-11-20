@@ -9,7 +9,7 @@ import { SESSION_STORAGE_KEY } from '../src/api/client'
 const advisor = {
   phase: 'intake', question: '你目前就讀哪一所大學？', question_field: 'home_institution',
   pending_prompts: [], deferred_prompts: [],
-  draft: { facts: { home_institution: '', degree: '', year: null, departure_year: null, major: '', grade: null, grade_scale: '', language_tests: [], language_levels: [], nationality: '', term: '' }, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
+  draft: { facts: { home_institution: '', degree: '', year: null, departure_year: null, major: '', language_tests: [], language_levels: [], nationality: '', term: '' }, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
   history: [], unresolved: [], turn_count: 0, summary_revision: 0,
   confirmed_at: null, confirmed_facts: null, confirmed_preferences: null,
   research_status: 'not_started', agent_status: 'available', service_error: null,

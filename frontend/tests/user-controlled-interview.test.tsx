@@ -10,18 +10,18 @@ import type { AdvisorResponse } from '../src/api/client'
 
 const facts = {
   home_institution: '國立中央大學', degree: '學士', year: 3, departure_year: null, major: '資訊工程系',
-  grade: null, grade_scale: '', language_tests: [], language_levels: [],
+  language_tests: [], language_levels: [],
   nationality: '', term: '',
 }
 
 function state(overrides: Partial<AdvisorResponse> = {}): AdvisorResponse {
   return {
-    phase: 'intake', question: '你的 GPA 是多少？', question_field: 'grade',
+    phase: 'intake', question: '你還想補充什麼？', question_field: 'additional_info',
     pending_prompts: [], deferred_prompts: [],
     draft: { facts, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
     history: [{
       question: '請自我介紹', redacted_answer: '我就讀國立中央大學資訊工程系學士，交換時大三',
-      skipped: false, field: 'introduction', revised_field: null, next_question: '你的 GPA 是多少？',
+      skipped: false, field: 'introduction', revised_field: null, next_question: '你還想補充什麼？',
     }],
     unresolved: ['grade'], turn_count: 1, summary_revision: 1, confirmed_revision: null,
     pending_confirmation: false, can_continue_interview: true,
@@ -41,7 +41,7 @@ it('shows the draft beside the next question and prevents confirmation from drop
   const onConfirm = vi.fn(async () => true)
   render(<AdvisorInterview state={state()} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} onConfirm={onConfirm} />)
   expect(screen.getByText(/我目前理解你的交換需求是/)).toBeTruthy()
-  expect(screen.getByText('你的 GPA 是多少？')).toBeTruthy()
+  expect(screen.getByText('你還想補充什麼？')).toBeTruthy()
   expect(screen.getByText(/可補充；若官網資格需要/)).toBeTruthy()
 
   const user = userEvent.setup()
@@ -62,9 +62,8 @@ it('shows the current empty draft before allowing an initial confirmation', () =
 })
 
 it('does not list an already verified fact as missing when unresolved metadata is stale', () => {
-  const knownGrade = { ...facts, grade: 3.8, grade_scale: '4.3' }
   render(<AdvisorInterview state={state({
-    draft: { facts: knownGrade, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
+    draft: { facts, preference_draft: { source_texts: [], redacted_texts: [], factors: [], entities: [], unresolved: [] } },
     unresolved: ['grade', 'grade_scale'],
   })} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} />)
   const missing = screen.getByText(/^還沒提供：/).textContent ?? ''
@@ -84,7 +83,7 @@ it('shows the departure calendar year and keeps optional school, grade year, and
       facts: yearFacts,
       preference_draft: state().draft.preference_draft,
     },
-    unresolved: ['home_institution', 'year', 'term', 'grade'],
+    unresolved: ['home_institution', 'year', 'term'],
   })} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} />)
 
   expect(screen.getByText('預計出發年份：2027 年')).toBeTruthy()

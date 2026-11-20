@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
 
 from exangent.domain.language import (
     exam_key,
@@ -34,18 +33,6 @@ from exangent.domain.models import (
 from exangent.domain.sources import canonicalize_https_url
 
 _CEFR_LEVEL_RANKS = {level: rank for rank, level in enumerate(("A1", "A2", "B1", "B2", "C1", "C2"))}
-
-
-def _same_grade_scale(actual: str, expected: object) -> bool:
-    if not actual or expected in (None, ""):
-        return False
-    if actual.casefold() == str(expected).casefold():
-        return True
-    try:
-        left, right = Decimal(actual), Decimal(str(expected))
-    except InvalidOperation:
-        return False
-    return left.is_finite() and right.is_finite() and left == right
 
 
 def _compare(actual: object, operator: str, expected: object) -> str:
@@ -245,10 +232,7 @@ def _check_leaf(requirement: Requirement, profile: Profile) -> str:
             return _check_cefr_level(requirement, profile)
         return _check_language_exam(requirement, profile)
     elif field == "grade":
-        value = requirement.value
-        if not isinstance(value, dict) or not _same_grade_scale(profile.grade_scale, value.get("scale")):
-            return "unknown"
-        return _compare(profile.grade, requirement.operator, value.get("minimum"))
+        return "unknown"
     elif field == "unparsed":
         return "unknown"
     elif field == "degree" and requirement.operator in {"eq", "in", "not_in"}:
@@ -350,9 +334,14 @@ def _check(requirement: Requirement, profile: Profile) -> RequirementCheck:
     else:
         subchecks = []
         status = _check_leaf(requirement, profile)
-    reason, reference_url, reference_version, reference_estimated = _language_check_details(
-        requirement, profile, status
-    ) if not subchecks else (_status_reason(status), None, None, False)
+    if requirement.field == "grade":
+        reason, reference_url, reference_version, reference_estimated = (
+            "此 GPA 條件未納入系統資格判定。", None, None, False
+        )
+    else:
+        reason, reference_url, reference_version, reference_estimated = _language_check_details(
+            requirement, profile, status
+        ) if not subchecks else (_status_reason(status), None, None, False)
     return RequirementCheck(
         requirement=requirement,
         status=status,
@@ -369,8 +358,6 @@ _FOLLOW_UP_QUESTIONS: dict[AdvisorSlot, str] = {
     "degree": "你目前就讀的學位類別是什麼？",
     "year": "你預計出發時會是大學幾年級？",
     "major": "你的主修科系是什麼？",
-    "grade": "你目前可提供的 GPA 或平均成績是多少？",
-    "grade_scale": "你的成績使用哪一種滿分或評分尺度？",
     "language_tests": "你有符合頁面要求的英語檢定成績嗎？",
     "language_levels": "你目前可直接確認的 CEFR 語言級別與語言是什麼？",
     "nationality": "你的國籍或護照身份是什麼？",
@@ -802,10 +789,15 @@ def _requirement_checks(
         status = "unknown"
     else:
         status = _check_leaf(requirement, facts)
-    reason, reference_url, reference_version, reference_estimated = (
-        _language_check_details(requirement, facts, status)
-        if trusted else (trust_reason, None, None, False)
-    )
+    if requirement.field == "grade":
+        reason, reference_url, reference_version, reference_estimated = (
+            "此 GPA 條件未納入系統資格判定。", None, None, False
+        )
+    else:
+        reason, reference_url, reference_version, reference_estimated = (
+            _language_check_details(requirement, facts, status)
+            if trusted else (trust_reason, None, None, False)
+        )
     return RequirementCheck(
         requirement=requirement,
         status=status,
@@ -823,13 +815,6 @@ def _missing_slots(requirement: Requirement, facts: ProfileFacts) -> list[Adviso
         return [slot for child in requirement.any_of for slot in _missing_slots(child, facts)]
 
     field = requirement.field
-    if field == "grade":
-        value = requirement.value if isinstance(requirement.value, dict) else {}
-        if facts.grade is None:
-            return ["grade"]
-        if not _same_grade_scale(facts.grade_scale, value.get("scale")):
-            return ["grade_scale"]
-        return []
     if field == "language":
         value = requirement.value if isinstance(requirement.value, dict) else {}
         if "framework" in value:

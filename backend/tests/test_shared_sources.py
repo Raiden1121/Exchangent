@@ -96,11 +96,11 @@ def test_sessions_share_approved_public_page_but_keep_private_data_isolated(stor
     store.save_advisor_turn(
         first_session,
         {
-            "question": "What is your GPA?",
+            "question": "What else would you like to add?",
             "raw_text": "private first-session answer",
             "redacted_text": "[REDACTED]",
             "skipped": False,
-            "field": "grade",
+            "field": "additional_info",
             "next_question": None,
         },
         {"phase": "review", "turn_count": 1},

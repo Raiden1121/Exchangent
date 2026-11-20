@@ -167,8 +167,6 @@ class ProfileFacts(BaseModel):
     year: int | None = None
     departure_year: int | None = Field(default=None, ge=1000, le=9999)
     major: str = ""
-    grade: float | None = None
-    grade_scale: str = ""
     language_tests: list[LanguageTest] = Field(default_factory=list)
     language_levels: list[LanguageLevel] = Field(default_factory=list)
     nationality: str = ""
@@ -195,8 +193,6 @@ AdvisorSlot = Literal[
     "year",
     "departure_year",
     "major",
-    "grade",
-    "grade_scale",
     "language_tests",
     "language_levels",
     "nationality",
@@ -440,8 +436,6 @@ class AdvisorFormFactChanges(BaseModel):
     major: str | None = None
     degree: str | None = None
     departure_year: int | None = Field(default=None, ge=1000, le=9999)
-    grade: float | None = None
-    grade_scale: str | None = None
     language_tests: list[LanguageTest] | None = None
     language_levels: list[LanguageLevel] | None = None
     nationality: str | None = None
@@ -501,8 +495,6 @@ class AdvisorFactUpdates(BaseModel):
     year: int | None = None
     departure_year: int | None = Field(default=None, ge=1000, le=9999)
     major: str | None = None
-    grade: float | None = None
-    grade_scale: str | None = None
     language_tests: list[LanguageTest] | None = None
     language_levels: list[LanguageLevel] | None = None
     nationality: str | None = None

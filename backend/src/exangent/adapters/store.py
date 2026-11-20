@@ -724,6 +724,7 @@ class Store:
 
     def save_profile(self, session_id: str, profile: dict) -> None:
         self._require_session(session_id)
+        profile = self._strip_applicant_gpa(profile)
         with self._db() as db:
             db.execute(
                 "INSERT INTO profiles(session_id, data) VALUES (?,?) "
@@ -734,16 +735,228 @@ class Store:
     def get_profile(self, session_id: str) -> dict | None:
         self._require_session(session_id)
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT data FROM profiles WHERE session_id=?", (session_id,)).fetchone()
-        return json.loads(row["data"]) if row else None
+            if row is None:
+                return None
+            profile = json.loads(row["data"])
+            cleaned = self._strip_applicant_gpa(profile)
+            if cleaned != profile:
+                db.execute(
+                    "UPDATE profiles SET data=? WHERE session_id=?",
+                    (json.dumps(cleaned, ensure_ascii=False), session_id),
+                )
+        return cleaned
+
+    @staticmethod
+    def _strip_applicant_gpa(profile: dict) -> dict:
+        """Drop legacy applicant GPA fields without touching source requirements."""
+        cleaned = {key: value for key, value in profile.items() if key not in {"grade", "grade_scale"}}
+        nested_facts = cleaned.get("facts")
+        if isinstance(nested_facts, dict):
+            nested_facts = dict(nested_facts)
+            nested_facts.pop("grade", None)
+            nested_facts.pop("grade_scale", None)
+            cleaned["facts"] = nested_facts
+        return cleaned
+
+    @classmethod
+    def _migrate_advisor_gpa(cls, state: dict) -> tuple[dict, bool, bool]:
+        """Remove applicant GPA from a stored advisor state while preserving source rules."""
+        changed = False
+        facts_changed = False
+
+        def strip_facts(value: object) -> None:
+            nonlocal changed, facts_changed
+            if not isinstance(value, dict):
+                return
+            for key in ("grade", "grade_scale"):
+                if key in value:
+                    del value[key]
+                    changed = True
+                    facts_changed = True
+
+        draft = state.get("draft")
+        if isinstance(draft, dict):
+            strip_facts(draft.get("facts"))
+        strip_facts(state.get("confirmed_facts"))
+
+        for key in ("pending_prompts", "deferred_prompts"):
+            prompts = state.get(key)
+            if isinstance(prompts, list):
+                kept = [
+                    prompt for prompt in prompts
+                    if not isinstance(prompt, dict)
+                    or prompt.get("field") not in {"grade", "grade_scale"}
+                ]
+                if len(kept) != len(prompts):
+                    state[key] = kept
+                    changed = True
+
+        unresolved = state.get("unresolved")
+        if isinstance(unresolved, list):
+            kept = [field for field in unresolved if field not in {"grade", "grade_scale"}]
+            if kept != unresolved:
+                state["unresolved"] = kept
+                changed = True
+
+        history = state.get("history")
+        if isinstance(history, list):
+            for turn in history:
+                if not isinstance(turn, dict):
+                    continue
+                if turn.get("field") in {"grade", "grade_scale"}:
+                    turn["field"] = "additional_info"
+                    changed = True
+                if turn.get("revised_field") in {"grade", "grade_scale"}:
+                    turn["revised_field"] = None
+                    changed = True
+
+        pending_field = state.get("pending_field")
+        resume_field = state.get("resume_field")
+        cleared_pending = pending_field in {"grade", "grade_scale"}
+        if cleared_pending:
+            state["pending_question"] = None
+            state["pending_field"] = None
+            state["revision_mode"] = False
+            state["revision_preference_key"] = None
+            state["resume_question"] = None
+            state["resume_field"] = None
+            state["resume_phase"] = None
+            state["agent_status"] = "available"
+            state["service_error"] = None
+            state["retry_available"] = False
+            changed = True
+        if resume_field in {"grade", "grade_scale"}:
+            state["resume_question"] = None
+            state["resume_field"] = None
+            state["resume_phase"] = None
+            state["revision_mode"] = False
+            state["revision_preference_key"] = None
+            state["agent_status"] = "available"
+            state["service_error"] = None
+            state["retry_available"] = False
+            changed = True
+
+        pending_prompts = state.get("pending_prompts")
+        if cleared_pending and state.get("phase") == "follow_up" and pending_prompts:
+            first = pending_prompts[0]
+            state["pending_question"] = first.get("question")
+            state["pending_field"] = first.get("field")
+        elif cleared_pending and state.get("phase") in {"intake", "follow_up"}:
+            state["phase"] = "review"
+            state["service_error"] = None
+            state["retry_available"] = False
+            if state.get("confirmed_at"):
+                state["pending_confirmation"] = True
+                state["research_status"] = "stale"
+                state["research_revision"] = None
+
+        if facts_changed:
+            state["summary_revision"] = int(state.get("summary_revision", 0)) + 1
+
+        return state, changed, facts_changed
 
     def get_advisor_state(self, session_id: str) -> dict | None:
         self._require_session(session_id)
+        facts_changed = False
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT data FROM advisor_states WHERE session_id=?", (session_id,)
             ).fetchone()
-        return json.loads(row["data"]) if row else None
+            if row is None:
+                return None
+            state = json.loads(row["data"])
+            pending = db.execute(
+                "SELECT field, revise_field FROM pending_advisor_turns WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            history = state.get("history") or []
+            last_history = history[-1] if history and isinstance(history[-1], dict) else {}
+            failed_state = (
+                state.get("agent_status") == "unavailable"
+                or bool(state.get("service_error"))
+            )
+            failed_review = (
+                failed_state
+                and state.get("phase") in {"review", "follow_up"}
+                and not (state.get("phase") == "review" and state.get("confirmed_at"))
+                and pending is None
+            )
+            latest_turn = db.execute(
+                "SELECT sequence, question, field FROM advisor_turns "
+                "WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            legacy_failed_gpa_turn = bool(
+                failed_review
+                and last_history.get("field") in {"grade", "grade_scale"}
+                and latest_turn is not None
+                and latest_turn["sequence"] == state.get("turn_count")
+                and latest_turn["question"] == last_history.get("question")
+                and latest_turn["field"] in {"grade", "grade_scale"}
+            )
+            migrated, changed, facts_changed = self._migrate_advisor_gpa(state)
+            turn_rows = db.execute(
+                "UPDATE advisor_turns SET field='additional_info' "
+                "WHERE session_id=? AND field IN ('grade', 'grade_scale')",
+                (session_id,),
+            )
+            if turn_rows.rowcount:
+                changed = True
+            if pending is not None and (
+                pending["field"] in {"grade", "grade_scale"}
+                or pending["revise_field"] in {"grade", "grade_scale"}
+            ):
+                db.execute("DELETE FROM pending_advisor_turns WHERE session_id=?", (session_id,))
+                migrated["retry_available"] = False
+                migrated["service_error"] = None
+                migrated["agent_status"] = "available"
+                if migrated.get("phase") in {"intake", "follow_up"}:
+                    migrated["phase"] = "review"
+                    migrated["pending_question"] = None
+                    migrated["pending_field"] = None
+                if migrated.get("confirmed_at"):
+                    migrated["pending_confirmation"] = True
+                    migrated["research_status"] = "stale"
+                    migrated["research_revision"] = None
+                    facts_changed = True
+                changed = True
+            if legacy_failed_gpa_turn:
+                migrated["agent_status"] = "available"
+                migrated["service_error"] = None
+                migrated["retry_available"] = False
+                if migrated.get("phase") == "review":
+                    migrated["pending_question"] = None
+                    migrated["pending_field"] = None
+                elif migrated.get("phase") == "follow_up":
+                    remaining_prompts = migrated.get("pending_prompts") or []
+                    if remaining_prompts:
+                        migrated["pending_question"] = remaining_prompts[0].get("question")
+                        migrated["pending_field"] = remaining_prompts[0].get("field")
+                    else:
+                        migrated["phase"] = "ready"
+                        migrated["pending_question"] = None
+                        migrated["pending_field"] = None
+                changed = True
+            if changed and migrated.get("confirmed_at"):
+                if not facts_changed:
+                    migrated["summary_revision"] = int(migrated.get("summary_revision", 0)) + 1
+                migrated["pending_confirmation"] = True
+                migrated["research_status"] = "stale"
+                migrated["research_revision"] = None
+                if migrated.get("phase") == "research":
+                    migrated["phase"] = "review"
+                facts_changed = True
+            if changed:
+                db.execute(
+                    "UPDATE advisor_states SET data=?, updated_at=CURRENT_TIMESTAMP WHERE session_id=?",
+                    (json.dumps(migrated, ensure_ascii=False, allow_nan=False), session_id),
+                )
+        if facts_changed:
+            self.invalidate_research_jobs(session_id, int(migrated.get("summary_revision", 0)))
+        return migrated
 
     def create_advisor_state(self, session_id: str, state: dict) -> dict:
         """Create initial state once, returning the winner if requests race."""
@@ -1575,25 +1788,92 @@ class Store:
             )
         return stored
 
+    @staticmethod
+    def _migrate_research_job_gpa(job: dict) -> tuple[dict, bool]:
+        """Remove obsolete applicant-GPA follow-ups while retaining source outcomes."""
+        migrated = dict(job)
+        changed = False
+        fields = migrated.get("missing_fields")
+        if isinstance(fields, list):
+            kept = [
+                field for field in fields
+                if not isinstance(field, dict)
+                or field.get("field") not in {"grade", "grade_scale"}
+            ]
+            if len(kept) != len(fields):
+                migrated["missing_fields"] = kept
+                changed = True
+        facts = migrated.get("missing_facts")
+        if isinstance(facts, list):
+            kept = [field for field in facts if field not in {"grade", "grade_scale"}]
+            if kept != facts:
+                migrated["missing_facts"] = kept
+                changed = True
+        if changed:
+            migrated.update(
+                {
+                    "status": "stale",
+                    "phase": "review",
+                    "message": "舊版 GPA 追問已移除，請重新開始研究。",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+            )
+        return migrated, changed
+
     def get_research_job(self, session_id: str, job_id: str) -> dict:
         self._require_session(session_id)
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT data FROM research_jobs WHERE id=? AND session_id=?",
                 (job_id, session_id),
             ).fetchone()
-        if row is None:
-            raise KeyError("research job not found")
-        return json.loads(row["data"])
+            if row is None:
+                raise KeyError("research job not found")
+            job, changed = self._migrate_research_job_gpa(json.loads(row["data"]))
+            if changed:
+                db.execute(
+                    "UPDATE research_jobs SET status=?, phase=?, progress=?, data=?, updated_at=? "
+                    "WHERE id=? AND session_id=?",
+                    (
+                        job["status"],
+                        job["phase"],
+                        int(job.get("progress", 0)),
+                        json.dumps(job, ensure_ascii=False, allow_nan=False),
+                        job["updated_at"],
+                        job_id,
+                        session_id,
+                    ),
+                )
+        return job
 
     def get_research_jobs(self, session_id: str) -> list[dict]:
         self._require_session(session_id)
+        migrated_jobs = []
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                "SELECT data FROM research_jobs WHERE session_id=? ORDER BY created_at, id",
+                "SELECT id, data FROM research_jobs WHERE session_id=? ORDER BY created_at, id",
                 (session_id,),
             ).fetchall()
-        return [json.loads(row["data"]) for row in rows]
+            for row in rows:
+                job, changed = self._migrate_research_job_gpa(json.loads(row["data"]))
+                if changed:
+                    db.execute(
+                        "UPDATE research_jobs SET status=?, phase=?, progress=?, data=?, updated_at=? "
+                        "WHERE id=? AND session_id=?",
+                        (
+                            job["status"],
+                            job["phase"],
+                            int(job.get("progress", 0)),
+                            json.dumps(job, ensure_ascii=False, allow_nan=False),
+                            job["updated_at"],
+                            row["id"],
+                            session_id,
+                        ),
+                    )
+                migrated_jobs.append(job)
+        return migrated_jobs
 
     def invalidate_research_jobs(self, session_id: str, current_revision: int) -> None:
         """Mark prior-revision jobs stale so they cannot be mistaken for current results."""

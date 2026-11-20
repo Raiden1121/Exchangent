@@ -1,7 +1,6 @@
 """Validation and partial merging for applicant-entered Step 3 facts."""
 
 from datetime import date
-from decimal import Decimal, InvalidOperation
 from math import isfinite
 
 from exangent.domain.language import normalized_exam_name
@@ -26,16 +25,6 @@ def _nonnegative(value: float, label: str) -> float:
     if not isfinite(value) or value < 0:
         raise ValueError(f"{label}必須是有限的非負數。")
     return value
-
-
-def _scale(value: str) -> tuple[str, Decimal]:
-    try:
-        number = Decimal(value.strip())
-    except (InvalidOperation, AttributeError) as exc:
-        raise ValueError("GPA 滿分制必須是大於零的數字。") from exc
-    if not number.is_finite() or number <= 0:
-        raise ValueError("GPA 滿分制必須是大於零的數字。")
-    return format(number.normalize(), "f"), number
 
 
 def _tests(values: list[LanguageTest] | None) -> list[LanguageTest]:
@@ -85,21 +74,8 @@ def merge_form_changes(facts: ProfileFacts, changes: AdvisorFormFactChanges) -> 
         value = getattr(changes, name)
         if name in {"language_tests", "language_levels"}:
             data[name] = _tests(value) if name == "language_tests" else _levels(value)
-        elif name in {"major", "degree", "nationality", "home_institution", "term", "grade_scale"}:
+        elif name in {"major", "degree", "nationality", "home_institution", "term"}:
             data[name] = (value or "").strip()
         else:
             data[name] = value
-
-    if {"grade", "grade_scale"} & changes.model_fields_set:
-        grade = data["grade"]
-        scale_text = data["grade_scale"]
-        if (grade is None) != (not scale_text):
-            raise ValueError("GPA 與滿分制必須一起填寫或一起清除。")
-        if grade is not None:
-            _nonnegative(grade, "GPA")
-            data["grade_scale"], scale = _scale(scale_text)
-            if data["grade_scale"] not in {"4", "4.3"}:
-                raise ValueError("GPA 滿分制只能選 4.0 或 4.3。")
-            if Decimal(str(grade)) > scale:
-                raise ValueError("GPA 不得高於滿分制。")
     return ProfileFacts.model_validate(data)

@@ -46,7 +46,7 @@ const IBT_COMPATIBLE_OLD: Record<string, [number, number]> = {
 type TestRow = { choice: string; exam: string; score: string; sections: string; taken_at: string; score_scale: string; reported_legacy_total: string }
 type LevelRow = { language: string; framework: string; level: string; assessed_at: string }
 type FormValues = {
-  major: string; degree: string; degree_choice: string; departure_year: string; grade: string; grade_scale: string
+  major: string; degree: string; degree_choice: string; departure_year: string
   nationality: string; language_tests: TestRow[]; language_levels: LevelRow[]
   home_institution: string; year: string; term: string
 }
@@ -56,7 +56,6 @@ function fromFacts(facts: ProfileFacts): FormValues {
     major: facts.major, degree: facts.degree,
     degree_choice: DEGREE_OPTIONS.includes(facts.degree) ? facts.degree : facts.degree ? 'other' : '',
     departure_year: facts.departure_year?.toString() ?? '',
-    grade: facts.grade?.toString() ?? '', grade_scale: facts.grade_scale === '4' ? '4.0' : facts.grade_scale,
     nationality: facts.nationality,
     language_tests: facts.language_tests.map((test) => ({
       choice: examChoice(test.exam),
@@ -262,23 +261,6 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
       if (values.year && (!Number.isInteger(year) || year < 1)) problems.push('出發時年級請填正整數。')
       else changes.year = values.year ? year : null
     }
-    if (values.grade !== baseline.grade || values.grade_scale !== baseline.grade_scale) {
-      if (Boolean(values.grade) !== Boolean(values.grade_scale)) {
-        problems.push('GPA 與滿分制必須一起填寫或一起清除。')
-      } else if (values.grade) {
-        const grade = score(values.grade)
-        const scale = Number(values.grade_scale)
-        if (grade === null || !['4.0', '4.3'].includes(values.grade_scale) || grade > scale) {
-          problems.push('GPA 及滿分制請填有效數值，GPA 不得高於滿分制。')
-        } else {
-          changes.grade = grade
-          changes.grade_scale = values.grade_scale.trim()
-        }
-      } else {
-        changes.grade = null
-        changes.grade_scale = ''
-      }
-    }
     if (JSON.stringify(values.language_tests) !== JSON.stringify(baseline.language_tests)) {
       const tests: LanguageTest[] = []
       values.language_tests.forEach((row, index) => {
@@ -334,7 +316,7 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
 
   return <section className="advisor-facts-form" aria-labelledby="advisor-facts-heading">
     <h2 id="advisor-facts-heading">申請事實</h2>
-    <p>先填可核對的資料。GPA 與檢定可留空；只在按下儲存後更新草稿。</p>
+    <p>先填可核對的資料；只在按下儲存後更新草稿。</p>
     <form onSubmit={save} noValidate>
       <div className="advisor-facts-grid">
         <label>主修科系<input value={values.major} onChange={(event) => update('major', event.target.value)} /></label>
@@ -348,13 +330,6 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
           <option value="other">其他</option>
         </select></label>
         {values.degree_choice === 'other' && <label>其他學位類別<input value={values.degree} onChange={(event) => update('degree', event.target.value)} /></label>}
-        <label>預計出發西元年份<input type="number" min="1000" max="9999" step="1" value={values.departure_year} onChange={(event) => update('departure_year', event.target.value)} placeholder="例如：2027" /></label>
-        <label>GPA<input type="number" min="0" step="any" value={values.grade} onChange={(event) => update('grade', event.target.value)} /></label>
-        <label>GPA 滿分制<select value={values.grade_scale} onChange={(event) => update('grade_scale', event.target.value)}>
-          <option value="">未填</option><option value="4.0">4.0</option><option value="4.3">4.3</option>
-          {values.grade_scale && !['4.0', '4.3'].includes(values.grade_scale) && <option value={values.grade_scale}>目前資料：{values.grade_scale}</option>}
-        </select></label>
-        <label>國籍或護照身份（選填）<input value={values.nationality} onChange={(event) => update('nationality', event.target.value)} /></label>
       </div>
       <div className="advisor-facts-list">
         <h3>語言檢定（必填）</h3>
@@ -383,7 +358,6 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
               <input type="number" min={min} max={max} step={step} value={row.score} onChange={(event) => updateTest(index, 'score', event.target.value)} />
             }</label>}
             {row.choice === 'TOEFL iBT' && row.score_scale === '1-6' && <label>檢定 {index + 1} 成績單可比舊制總分<input type="number" min="0" max="120" step="1" value={row.reported_legacy_total} onChange={(event) => updateTest(index, 'reported_legacy_total', event.target.value)} /></label>}
-            <label>檢定 {index + 1} 日期<input type="date" value={row.taken_at} onChange={(event) => updateTest(index, 'taken_at', event.target.value)} /></label>
           </div>
           <details open={row.choice === 'TOEIC Speaking and Writing' ? true : undefined}><summary>各科分數（選填）</summary>
             {sectionNames.length ? <div className="advisor-facts-grid">
@@ -412,7 +386,6 @@ export function AdvisorFactsForm({ state, busy, onSave, onPreview, onDirtyChange
             <label>語言 {index + 1}<input value={row.language} onChange={(event) => updateLevel(index, 'language', event.target.value)} placeholder="英文" /></label>
             <label>標準 {index + 1}<input value={row.framework} onChange={(event) => updateLevel(index, 'framework', event.target.value)} placeholder="CEFR" /></label>
             <label>級別 {index + 1}<input value={row.level} onChange={(event) => updateLevel(index, 'level', event.target.value)} placeholder="B2" /></label>
-            <label>評估日期 {index + 1}<input type="date" value={row.assessed_at} onChange={(event) => updateLevel(index, 'assessed_at', event.target.value)} /></label>
           </div>
           <button type="button" className="secondary-button" onClick={() => update('language_levels', values.language_levels.filter((_, i) => i !== index))}>移除語言級別 {index + 1}</button>
         </fieldset>)}

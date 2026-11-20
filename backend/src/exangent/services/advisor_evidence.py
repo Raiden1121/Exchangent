@@ -7,7 +7,6 @@ from exangent.domain.models import AdvisorAgentProposal, ProfileFacts
 from exangent.services.explicit_facts import extract_explicit_core_facts
 
 _NUMBERS = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])")
-_GPA_PAIR = re.compile(r"(\d+(?:\.\d+)?)\s*[／/]\s*(\d+(?:\.\d+)?)")
 _EXAM_LABEL = re.compile(
     r"(?i)\b(?:TOEFL|IELTS|TOEIC|JLPT|TOPIK|DELF|DALF|DELE|TestDaF|Goethe)\b"
 )
@@ -99,26 +98,6 @@ def fact_matches_quote(
             extract_explicit_core_facts(full_answer, source_field).get("departure_year") == value
             and re.search(rf"(?<!\d){re.escape(str(value))}(?!\d)", quote) is not None
         )
-    if field == "grade":
-        labelled = re.search(r"(?i)\bGPA\s*(?:是|為|:|：)?\s*(\d+(?:\.\d+)?)", quote)
-        if labelled:
-            return float(labelled.group(1)) == float(value)
-        numbers = list(_NUMBERS.finditer(quote))
-        return bool(numbers and float(numbers[0].group()) == float(value) and (
-            len(numbers) == 1 or re.search(r"\d+(?:\.\d+)?\s*[／/]\s*\d", quote)
-        ))
-    if field == "grade_scale":
-        proposed = _normal(str(value))
-        pairs = _GPA_PAIR.findall(full_answer)
-        if pairs:
-            return proposed in _normal(quote) and {proposed} == {
-                _normal(denominator) for _, denominator in pairs
-            }
-        if _normal(quote) == proposed:
-            return pending_field == field
-        if re.search(r"(?:滿分|總分|分制|評分制)", quote):
-            return proposed in _normal(quote)
-        return pending_field == field and proposed in _normal(quote)
     if field == "language_tests":
         return bool(value) and all(_test_matches_quote(test, quote) for test in value)
     if field == "language_levels":
@@ -163,7 +142,7 @@ def filter_fact_updates(
         if value is None:
             continue
         old = getattr(previous, field)
-        revision_targets = {"grade", "grade_scale"} if revision_field == "grade" else {revision_field}
+        revision_targets = {revision_field}
         if old not in (None, "", []) and field not in revision_targets:
             discarded[field] = "known_field"
         else:

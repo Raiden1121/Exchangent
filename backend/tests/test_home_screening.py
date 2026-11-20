@@ -53,7 +53,7 @@ def _candidate():
     )
 
 
-def test_confirmed_home_gpa_language_and_year_failures_are_unmet():
+def test_home_gpa_is_unknown_while_language_and_year_failures_are_unmet():
     rules = [
         _rule("grade", "gte", {"minimum": 3.0, "scale": "4.0"}, "GPA 至少 3.0"),
         _rule(
@@ -67,8 +67,6 @@ def test_confirmed_home_gpa_language_and_year_failures_are_unmet():
 
     result = evaluate_home(
         ProfileFacts(
-            grade=2.5,
-            grade_scale="4.0",
             year=2,
             language_levels=[{"language": "English", "level": "B1"}],
         ),
@@ -78,19 +76,18 @@ def test_confirmed_home_gpa_language_and_year_failures_are_unmet():
     )
 
     assert result.status == "unmet"
-    assert [check.status for check in result.checks] == ["unmet", "unmet", "unmet"]
+    assert [check.status for check in result.checks] == ["unknown", "unmet", "unmet"]
     assert result.administrative_todos == []
 
 
-def test_missing_answerable_fact_links_to_step_three_supplement_prompt():
+def test_home_gpa_requirement_does_not_create_a_step_three_prompt():
     requirement = _rule("grade", "gte", {"minimum": 3.0, "scale": "4.0"}, "GPA 至少 3.0")
 
     result = evaluate_home(ProfileFacts(), _candidate(), [requirement], _evidence())
 
     assert result.status == "unknown"
-    assert len(result.supplemental_prompts) == 1
-    assert result.supplemental_prompts[0].field == "grade"
-    assert result.supplemental_prompts[0].requirement.source_id == requirement.source_id
+    assert result.supplemental_prompts == []
+    assert result.checks[0].reason == "此 GPA 條件未納入系統資格判定。"
 
 
 def test_unresolved_or_unconfirmed_home_rule_remains_unknown():
@@ -98,7 +95,7 @@ def test_unresolved_or_unconfirmed_home_rule_remains_unknown():
     unconfirmed = _rule("grade", "gte", {"minimum": 3.0, "scale": "4.0"}, "GPA 至少 3.0", "eligibility", False)
 
     result = evaluate_home(
-        ProfileFacts(grade=4.0, grade_scale="4.0"),
+        ProfileFacts(),
         _candidate(),
         [unresolved, unconfirmed],
         _evidence(),
@@ -132,10 +129,11 @@ def test_home_rule_without_a_reviewed_home_pdf_is_unknown():
     rule = _rule("grade", "gte", {"minimum": 3.0, "scale": "4.0"}, "GPA 至少 3.0")
     evidence = _evidence().model_copy(update={"home_sources": []})
 
-    result = evaluate_home(ProfileFacts(grade=4.0, grade_scale="4.0"), _candidate(), [rule], evidence)
+    result = evaluate_home(ProfileFacts(), _candidate(), [rule], evidence)
 
     assert result.status == "unknown"
     assert result.checks[0].status == "unknown"
+    assert result.checks[0].reason == "此 GPA 條件未納入系統資格判定。"
 
 
 def test_existing_formal_evaluator_still_requires_host_evidence():
@@ -143,7 +141,7 @@ def test_existing_formal_evaluator_still_requires_host_evidence():
 
     rule = _rule("grade", "gte", {"minimum": 3.0, "scale": "4.0"}, "GPA 至少 3.0")
     result = evaluate(
-        ProfileFacts(grade=4.0, grade_scale="4.0"),
+        ProfileFacts(),
         _candidate(),
         [rule],
         [],

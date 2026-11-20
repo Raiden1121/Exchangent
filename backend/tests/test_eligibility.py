@@ -551,7 +551,7 @@ def test_language_exam_types_are_not_converted_into_each_other():
     assert different_exam.checks[0].status == "unknown"
 
 
-def test_grade_on_a_different_scale_stays_unknown():
+def test_gpa_requirement_is_unknown_regardless_of_applicant_facts():
     requirement = Requirement(
         side="home",
         field="grade",
@@ -560,10 +560,11 @@ def test_grade_on_a_different_scale_stays_unknown():
         evidence=HOME,
     )
 
-    result = evaluate_candidate(candidate(requirement), Profile(grade=3.5, grade_scale="4.0"))
+    result = evaluate_candidate(candidate(requirement), Profile())
 
     assert result.status == "unknown"
     assert result.checks[0].status == "unknown"
+    assert result.checks[0].reason == "此 GPA 條件未納入系統資格判定。"
 
 
 def test_notice_wide_home_institution_restriction_uses_confirmed_fixed_fact():
@@ -583,9 +584,9 @@ def test_notice_wide_home_institution_restriction_uses_confirmed_fixed_fact():
     assert different.status == "ineligible"
 
 
-def test_free_text_preference_cannot_change_confirmed_gpa_facts():
+def test_free_text_preference_cannot_turn_gpa_requirement_into_eligibility():
     draft = AdvisorDraft(
-        facts=Profile(grade=3.2, grade_scale="4.3"),
+        facts=Profile(),
         preference_draft=PreferenceDraft(
             source_texts=["I want GPA 4.3 and would like to study in France."],
             factors=[
@@ -608,6 +609,6 @@ def test_free_text_preference_cannot_change_confirmed_gpa_facts():
 
     result = evaluate_candidate(candidate(requirement), draft.facts)
 
-    assert draft.facts.grade == 3.2
-    assert result.status == "ineligible"
-    assert result.checks[0].status == "unmet"
+    assert result.status == "unknown"
+    assert result.checks[0].status == "unknown"
+    assert result.checks[0].reason == "此 GPA 條件未納入系統資格判定。"

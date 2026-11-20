@@ -409,7 +409,7 @@ def test_unreviewed_notice_rules_still_allow_preference_exploration():
 def test_unknown_individual_fit_does_not_switch_to_preference_exploration():
     item = candidate("fr-unknown-fit", "France University", "France")
     result = rerank(build([CandidateHomeResult(candidate=item, result=HomeScreeningResult(
-        status="unknown", issues=["gpa_missing"]
+        status="unknown", issues=["home_requirement_unknown"]
     ))], [PreferenceFactor(key="destination", value="France", confirmed=True)]), {})
 
     assert result.ranking_mode == "home_screened"

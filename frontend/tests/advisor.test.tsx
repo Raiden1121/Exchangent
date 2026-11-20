@@ -8,7 +8,7 @@ import App from '../src/App'
 
 const facts = {
   home_institution: '', degree: '', year: null, departure_year: null,
-  major: '', grade: null, grade_scale: '', language_tests: [],
+  major: '', language_tests: [],
   language_levels: [], nationality: '', term: '',
 }
 
@@ -89,7 +89,7 @@ it('skips a preference question without inventing applicant facts', async () => 
   await userEvent.click(await screen.findByRole('button', { name: '略過此題' }))
   expect(await screen.findByText('還有其他選校考量嗎？')).toBeTruthy()
   expect(JSON.parse(String((requests.mock.calls[2][1] as RequestInit).body))).toEqual({ skip: true })
-  expect(screen.getByRole('spinbutton', { name: 'GPA' })).toHaveProperty('value', '')
+  expect(screen.queryByRole('spinbutton', { name: 'GPA' })).toBeNull()
 })
 
 it('sends an explicit category revision instead of a fact revision', async () => {

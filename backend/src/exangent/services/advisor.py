@@ -446,11 +446,6 @@ class AdvisorService:
         unresolved.update(deferred_fields)
         if request.skip and state.pending_field not in {"preferences", "introduction"}:
             unresolved.add(state.pending_field or "unknown")
-        if draft.facts.grade is not None and not draft.facts.grade_scale:
-            unresolved.add("grade_scale")
-        elif draft.facts.grade_scale:
-            unresolved.discard("grade_scale")
-
         skipped_fields = {turn.field for turn in state.history if turn.skipped}
         if request.skip and state.pending_field is not None:
             skipped_fields.add(state.pending_field)
@@ -468,7 +463,7 @@ class AdvisorService:
             sorted(
                 field for field in unresolved
                 if field in {
-                    "nationality", "term", "year", "grade", "grade_scale",
+                    "nationality", "term", "year",
                     "language_tests", "language_levels", "major", "degree",
                 }
                 and field not in updated_fields
@@ -1359,7 +1354,6 @@ class AdvisorService:
         if target_field == "introduction" or request.skip or not request.revise_field:
             return
         allowed = {
-            "grade": {"grade", "grade_scale"},
             "language_tests": {"language_tests"},
             "preferences": set(),
         }.get(target_field, {target_field} if target_field else set())
@@ -1389,7 +1383,6 @@ class AdvisorService:
         updates = proposal.fact_updates.model_dump(exclude_none=True)
         target_field = request.revise_field or state.pending_field
         allowed = {
-            "grade": {"grade", "grade_scale"},
             "language_tests": {"language_tests"},
             "preferences": set(),
         }.get(target_field, {target_field} if target_field else set())
@@ -1508,7 +1501,7 @@ class AdvisorService:
         labels = {
             "home_institution": "就讀學校", "degree": "學位類別", "year": "出發時年級",
             "departure_year": "預計出發年份",
-            "major": "主修科系", "grade": "GPA 與滿分制", "grade_scale": "GPA 滿分制",
+            "major": "主修科系",
             "language_tests": "語言檢定", "language_levels": "語言級別",
             "nationality": "國籍或護照身份", "term": "預計交換學期", "preferences": "交換偏好",
         }

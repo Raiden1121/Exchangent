@@ -21,8 +21,6 @@ function advisorState(overrides: Partial<AdvisorResponse> = {}): AdvisorResponse
         year: 3,
         departure_year: 2027,
         major: 'Computer Science',
-        grade: 3.8,
-        grade_scale: '4.3',
         language_tests: [],
         language_levels: [],
         nationality: 'Taiwan',
@@ -43,8 +41,6 @@ function advisorState(overrides: Partial<AdvisorResponse> = {}): AdvisorResponse
       year: 3,
       departure_year: 2027,
       major: 'Computer Science',
-      grade: 3.8,
-      grade_scale: '4.3',
       language_tests: [],
       language_levels: [],
       nationality: 'Taiwan',
@@ -200,14 +196,14 @@ it('shows official-source approval actions and refreshes the job after a decisio
   expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe('PUT')
 })
 
-it('surfaces a single follow-up and returns control to the interview so it can be answered or skipped', async () => {
+it('does not surface a GPA follow-up from an official GPA condition', async () => {
   const refresh = vi.fn().mockResolvedValue(undefined)
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(jsonResponse({ job_id: 'job-follow-up', status: 'queued' }, 202))
     .mockResolvedValueOnce(jsonResponse({
-      job_id: 'job-follow-up', status: 'complete', phase: 'follow_up', progress: 1, total: 1,
-      message: '研究完成，需補問一項資料。', source_coverage: { ready: 1, awaiting_approval: 0, failed: 0, stale: 0 },
-      missing_fields: [{ field: 'grade', candidate_id: 'candidate-1', question: '主辦校要求的最低 GPA 是多少？', reason: 'host_requirement' }],
+      job_id: 'job-follow-up', status: 'complete', phase: 'ready', progress: 1, total: 1,
+      message: '研究完成，GPA 條件未納入資格判定。', source_coverage: { ready: 1, awaiting_approval: 0, failed: 0, stale: 0 },
+      missing_fields: [],
       approval_requests: [], outcomes: [],
     }))
   vi.stubGlobal('fetch', fetchMock)
@@ -217,16 +213,16 @@ it('surfaces a single follow-up and returns control to the interview so it can b
 
   await userEvent.click(screen.getByRole('button', { name: '開始研究' }))
 
-  expect(await screen.findByText('主辦校要求的最低 GPA 是多少？')).toBeTruthy()
-  expect(screen.getByText(/回答這一題，或選擇/)).toBeTruthy()
+  expect(await screen.findByText('研究完成，GPA 條件未納入資格判定。')).toBeTruthy()
+  expect(screen.queryByText(/最低 GPA/)).toBeNull()
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
 })
 
-it('keeps skip and correction controls available for the follow-up phase', async () => {
+it('keeps skip and correction controls available for a supported follow-up phase', async () => {
   const followUp = advisorState({
     phase: 'follow_up',
-    question: '主辦校要求的最低 GPA 是多少？',
-    question_field: 'grade',
+    question: '你有符合頁面要求的 IELTS 檢定成績嗎？',
+    question_field: 'language_tests',
   })
   const onTurn = vi.fn().mockResolvedValue(true)
   render(
@@ -239,7 +235,7 @@ it('keeps skip and correction controls available for the follow-up phase', async
     />,
   )
 
-  expect(screen.getByText('主辦校要求的最低 GPA 是多少？')).toBeTruthy()
+  expect(screen.getByText('你有符合頁面要求的 IELTS 檢定成績嗎？')).toBeTruthy()
   await userEvent.click(screen.getByRole('button', { name: '略過此題' }))
   expect(onTurn).toHaveBeenCalledWith({ skip: true })
 })

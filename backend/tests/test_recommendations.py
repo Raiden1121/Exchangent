@@ -298,7 +298,9 @@ def test_trusted_failure_stays_ineligible_even_when_another_fact_is_missing():
     )
 
     assert result.status == "ineligible"
-    assert [prompt.field for prompt in result.missing_fields] == ["grade"]
+    assert result.missing_fields == []
+    assert result.checks[1].status == "unknown"
+    assert result.checks[1].reason == "此 GPA 條件未納入系統資格判定。"
 
 
 def test_home_host_rule_conflict_is_unknown_and_cites_both_sources():
@@ -449,17 +451,15 @@ def test_new_host_requirement_returns_a_typed_cited_follow_up_field():
     assert skipped_answer.status == "unknown"
 
 
-def test_form_exam_name_and_numeric_grade_scale_match_equivalent_official_labels():
+def test_form_exam_name_matches_official_label_but_gpa_remains_unjudged():
     language_rule = _host_rule("language", "gte", {"exam": "IELTS　Academic", "score": 7})
     grade_rule = _host_rule("grade", "gte", {"scale": "4.0", "minimum": 3.5})
     facts = ProfileFacts(
         language_tests=[{"exam": "IELTS Academic", "score": 7.5}],
-        grade=3.8,
-        grade_scale="4",
-    )
+        )
 
     assert eligibility.requirement_fact_status(language_rule, facts) == "met"
-    assert eligibility.requirement_fact_status(grade_rule, facts) == "met"
+    assert eligibility.requirement_fact_status(grade_rule, facts) == "unknown"
 
 
 def test_store_builds_a_versioned_evidence_snapshot_and_records_empty_home_coverage(tmp_path):

@@ -276,8 +276,6 @@ def _confirm_summary(
             confirmed_facts=facts
             or ProfileFacts(
                 home_institution="Home University",
-                grade=3.8,
-                grade_scale="4.3",
                 language_tests=[{"exam": "TOEFL", "score": 100}],
             ),
             confirmed_preferences=ConfirmedPreference(
@@ -922,7 +920,7 @@ def test_research_discovered_restriction_creates_one_follow_up_question(research
     assert state.pending_question.count("？") + state.pending_question.count("?") == 1
 
 
-def test_research_uses_evaluator_for_missing_gpa_scale_and_test_sections(research_client):
+def test_research_does_not_follow_up_for_gpa_but_still_checks_test_sections(research_client):
     client, store = research_client
     session_id = _new_session(client)
     now = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
@@ -960,7 +958,6 @@ def test_research_uses_evaluator_for_missing_gpa_scale_and_test_sections(researc
         session_id,
         facts=ProfileFacts(
             home_institution="Home University",
-            grade=3.5,
             language_tests=[
                 {"exam": "IELTS", "score": 7.0, "sections": {"Listening": 7.0}}
             ],
@@ -991,16 +988,13 @@ def test_research_uses_evaluator_for_missing_gpa_scale_and_test_sections(researc
     state = AdvisorState.model_validate(store.get_advisor_state(session_id))
 
     assert job["phase"] == "follow_up"
-    assert [item["field"] for item in job["missing_fields"]] == [
-        "grade_scale",
-        "language_tests",
-    ]
-    assert job["missing_facts"] == ["grade_scale", "language_tests"]
+    assert [item["field"] for item in job["missing_fields"]] == ["language_tests"]
+    assert job["missing_facts"] == ["language_tests"]
     assert state.phase == "follow_up"
-    assert state.pending_field == "grade_scale"
+    assert state.pending_field == "language_tests"
     assert state.pending_prompts
-    assert state.pending_prompts[0].requirement.field == "grade"
-    assert state.unresolved == ["grade_scale", "language_tests"]
+    assert state.pending_prompts[0].requirement.field == "language"
+    assert state.unresolved == ["language_tests"]
 
 
 def test_structured_official_rules_can_request_optional_school_study_year_and_term(research_client):
@@ -1154,7 +1148,6 @@ def test_source_approval_rechecks_structured_rules_for_missing_profile_details(r
         session_id,
         facts=ProfileFacts(
             home_institution="Home University",
-            grade=3.5,
             language_tests=[{"exam": "IELTS", "score": 7.0}],
         ),
     )
@@ -1192,15 +1185,12 @@ def test_source_approval_rechecks_structured_rules_for_missing_profile_details(r
     complete = _get_job(client, session_id, started["job_id"])
     state = AdvisorState.model_validate(store.get_advisor_state(session_id))
     assert complete["phase"] == "follow_up"
-    assert [item["field"] for item in complete["missing_fields"]] == [
-        "grade_scale",
-        "language_tests",
-    ]
+    assert [item["field"] for item in complete["missing_fields"]] == ["language_tests"]
     assert state.phase == "follow_up"
-    assert state.pending_field == "grade_scale"
+    assert state.pending_field == "language_tests"
     assert state.pending_prompts
-    assert state.pending_prompts[0].requirement.field == "grade"
-    assert state.unresolved == ["grade_scale", "language_tests"]
+    assert state.pending_prompts[0].requirement.field == "language"
+    assert state.unresolved == ["language_tests"]
 
 
 def test_unapproved_web_text_cannot_trigger_follow_up_until_source_is_approved(research_client):

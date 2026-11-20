@@ -1038,7 +1038,7 @@ class WebResearchService:
             return text
         cues = (
             "nationality", "citizenship", "passport", "semester", "academic term",
-            "year of study", "degree program", "major", "gpa", "toefl", "ielts",
+            "year of study", "degree program", "major", "toefl", "ielts",
             "cefr", "language level",
         )
         folded = text.casefold()
@@ -1085,7 +1085,6 @@ class WebResearchService:
             ("nationality", ("nationality", "citizenship", "citizen", "passport", "國籍", "公民"), not facts.nationality),
             ("degree", ("degree program", "undergraduate", "bachelor degree", "master degree", "學位"), not facts.degree),
             ("major", ("field of study", "academic major", "discipline", "major requirement", "主修", "科系"), not facts.major),
-            ("grade", ("gpa", "grade point average", "最低成績", "平均成績"), facts.grade is None),
             ("language_tests", ("toefl", "ielts", "language test", "english proficiency", "英語檢定"), not facts.language_tests),
             ("language_levels", ("cefr", "language level", "proficiency level", "語言級別"), not facts.language_levels),
         )
@@ -1100,8 +1099,6 @@ class WebResearchService:
             "term": "你預計申請哪一個交換學期？",
             "year": "你預計出發時會是大學幾年級？",
             "major": "你的主修科系是什麼？",
-            "grade": "你目前可提供的 GPA 或平均成績是多少？",
-            "grade_scale": "你的成績使用哪一種滿分或評分尺度？",
             "language_tests": "你有符合頁面要求的英語檢定成績嗎？",
             "language_levels": "你目前可直接確認的 CEFR 語言級別與語言是什麼？",
         }

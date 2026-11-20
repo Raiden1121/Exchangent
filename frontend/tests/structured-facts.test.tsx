@@ -9,7 +9,7 @@ import { AdvisorInterview } from '../src/components/AdvisorInterview'
 
 const facts = {
   home_institution: '', degree: '', year: null, departure_year: null, major: '',
-  grade: null, grade_scale: '', language_tests: [], language_levels: [],
+  language_tests: [], language_levels: [],
   nationality: '', term: '',
 }
 
@@ -36,12 +36,11 @@ describe('structured Step 3', () => {
     render(<AdvisorInterview state={current} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} />)
     expect(screen.getByText(/待釐清的偏好：排名可以好一點/)).toBeTruthy()
   })
-  it('saves multiple tests and leaves an empty GPA unknown', async () => {
+  it('saves multiple tests without a GPA fact field', async () => {
     const onSave = vi.fn(async (_request: AdvisorFactsPatchRequest) => true)
     render(<AdvisorFactsForm state={state()} busy={false} onSave={onSave} onDirtyChange={vi.fn()} />)
     const user = userEvent.setup()
     await user.type(screen.getByRole('textbox', { name: '主修科系' }), '資管系')
-    await user.type(screen.getByRole('spinbutton', { name: '預計出發西元年份' }), '2027')
     await user.click(screen.getByRole('button', { name: '新增語言檢定' }))
     await user.selectOptions(screen.getByRole('combobox', { name: '檢定 1 考試名稱' }), 'IELTS')
     await user.selectOptions(screen.getByRole('combobox', { name: '檢定 1 總分' }), '7')
@@ -52,30 +51,28 @@ describe('structured Step 3', () => {
     await user.click(screen.getByRole('button', { name: '儲存申請資料' }))
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
       expected_revision: 0, expected_turn_count: 0,
-      changes: expect.objectContaining({ major: '資管系', departure_year: 2027,
+      changes: expect.objectContaining({ major: '資管系',
         language_tests: [
           expect.objectContaining({ exam: 'IELTS', score: 7 }),
           expect.objectContaining({ exam: 'TOEFL iBT', score: 100 }),
         ],
       }),
     }))
-    expect(onSave.mock.calls[0]?.[0].changes.grade).toBeUndefined()
+    expect(onSave.mock.calls[0]?.[0].changes).not.toHaveProperty('grade')
   })
 
-  it('shows row errors instead of sending partial tests or unpaired GPA', async () => {
+  it('shows row errors instead of sending partial tests', async () => {
     const onSave = vi.fn(async (_request: AdvisorFactsPatchRequest) => true)
     render(<AdvisorFactsForm state={state()} busy={false} onSave={onSave} onDirtyChange={vi.fn()} />)
     const user = userEvent.setup()
-    await user.type(screen.getByRole('spinbutton', { name: 'GPA' }), '3.8')
     await user.click(screen.getByRole('button', { name: '新增語言檢定' }))
     await user.selectOptions(screen.getByRole('combobox', { name: '檢定 1 考試名稱' }), 'IELTS')
     await user.click(screen.getByRole('button', { name: '儲存申請資料' }))
-    expect(screen.getByText('GPA 與滿分制必須一起填寫或一起清除。')).toBeTruthy()
     expect(screen.getByText('請填寫考試名稱與總分，或移除此筆檢定。')).toBeTruthy()
     expect(onSave).not.toHaveBeenCalled()
   })
 
-  it('chooses degree and GPA scale and previews an unsaved TOEIC reference', async () => {
+  it('chooses a degree and previews an unsaved TOEIC reference', async () => {
     const onSave = vi.fn(async (_request: AdvisorFactsPatchRequest) => true)
     const onPreview = vi.fn(async () => ({
       status: 'mapped' as const, language: 'English', level: 'B2', basis: 'total_estimate',
@@ -85,8 +82,6 @@ describe('structured Step 3', () => {
     render(<AdvisorFactsForm state={state()} busy={false} onSave={onSave} onPreview={onPreview} onDirtyChange={vi.fn()} />)
     const user = userEvent.setup()
     await user.selectOptions(screen.getByRole('combobox', { name: '學位類別' }), '學士')
-    await user.type(screen.getByRole('spinbutton', { name: 'GPA' }), '3.8')
-    await user.selectOptions(screen.getByRole('combobox', { name: 'GPA 滿分制' }), '4.3')
     await user.click(screen.getByRole('button', { name: '新增語言檢定' }))
     await user.selectOptions(screen.getByRole('combobox', { name: '檢定 1 考試名稱' }), 'TOEIC')
     await user.type(screen.getByRole('spinbutton', { name: '檢定 1 總分' }), '855')
@@ -95,7 +90,7 @@ describe('structured Step 3', () => {
     expect(onSave).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: '儲存申請資料' }))
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ changes: expect.objectContaining({
-      degree: '學士', grade: 3.8, grade_scale: '4.3',
+      degree: '學士',
       language_tests: [expect.objectContaining({ exam: 'TOEIC', score: 855 })],
     }) }))
   })
@@ -175,12 +170,10 @@ describe('structured Step 3', () => {
     }) }))
   })
 
-  it('keeps an old unsupported GPA scale visible until it is cleared or changed', async () => {
-    const prior = state({ draft: { ...state().draft, facts: { ...facts, grade: 85, grade_scale: '100' } } })
-    render(<AdvisorFactsForm state={prior} busy={false} onSave={vi.fn(async () => true)} onDirtyChange={vi.fn()} />)
-    const scale = screen.getByRole('combobox', { name: 'GPA 滿分制' }) as HTMLSelectElement
-    expect(scale.value).toBe('100')
-    expect(screen.getByRole('option', { name: '目前資料：100' })).toBeTruthy()
+  it('does not render applicant GPA fields', () => {
+    render(<AdvisorFactsForm state={state()} busy={false} onSave={vi.fn(async () => true)} onDirtyChange={vi.fn()} />)
+    expect(screen.queryByRole('spinbutton', { name: 'GPA' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'GPA 滿分制' })).toBeNull()
   })
 
   it('keeps an unchanged legacy iBT score when another test is removed', async () => {

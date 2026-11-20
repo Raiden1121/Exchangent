@@ -33,8 +33,6 @@ from exangent.services.explicit_facts import extract_explicit_core_facts
 @pytest.mark.parametrize(
     ("field", "value", "quote", "pending_field", "expected"),
     [
-        ("grade_scale", "3.8", "GPA 3.8／4.3", "additional_info", False),
-        ("grade_scale", "4.3", "GPA 3.8／4.3", "additional_info", True),
         ("term", "2027 秋季", "2027", "additional_info", False),
         ("term", "2027 秋季", "2027 秋季", "additional_info", True),
         ("home_institution", "國立東京大學", "我想去國立東京大學交換", "introduction", False),
@@ -44,7 +42,6 @@ from exangent.services.explicit_facts import extract_explicit_core_facts
         ("nationality", "台灣", "我是台灣人", "introduction", True),
         ("year", 2, "大二", "introduction", False),
         ("year", 2, "大二", "year", True),
-        ("grade_scale", "3.8", "3.8", "grade", False),
         ("language_tests", [LanguageTest(exam="TOEFL", score=100)],
          "TOEFL 80，IELTS 100", "language_tests", False),
     ],
@@ -181,17 +178,6 @@ def test_plain_calendar_year_answer_updates_departure_year_only(advisor_client):
     assert body["draft"]["facts"]["departure_year"] == 2027
     assert body["draft"]["facts"]["year"] is None
     assert body["draft"]["facts"]["term"] == ""
-
-
-def test_grade_scale_quote_cannot_hide_gpa_denominator():
-    assert not fact_matches_quote(
-        "grade_scale", "3.8", "3.8", pending_field="grade_scale",
-        full_answer="GPA 3.8／4.3",
-    )
-    assert not fact_matches_quote(
-        "grade_scale", "4.3", "3.8", pending_field="grade_scale",
-        full_answer="GPA 3.8／4.3",
-    )
 
 
 class FakeLanguageAnalyzer:
@@ -339,51 +325,6 @@ def _start(client: TestClient, session_id: str) -> dict:
     response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
     assert response.status_code == 200
     return response.json()
-
-
-@pytest.mark.parametrize("confirmed_phase", ["ready", "review"])
-def test_home_screening_missing_fact_is_queued_into_the_existing_step_three_follow_up(advisor_client, confirmed_phase):
-    client, store, session_id, _, _ = advisor_client
-    _start(client, session_id)
-    state = AdvisorState(
-        phase=confirmed_phase,
-        summary_revision=1,
-        confirmed_revision=1,
-        confirmed_facts=ProfileFacts(),
-        confirmed_preferences=ConfirmedPreference(factors=[]),
-        confirmed_at=datetime.now(UTC),
-    )
-    store.save_advisor_state(session_id, state.model_dump(mode="json"))
-    requirement = Requirement(
-        side="home",
-        field="grade",
-        operator="gte",
-        value={"minimum": 3.0, "scale": "4.0"},
-        evidence=Evidence(
-            kind="home_pdf", title="home rules.pdf", page=2, excerpt="GPA 至少 3.0"
-        ),
-        home_rule_classification="eligibility",
-        home_rule_classification_confirmed=True,
-    )
-    prompt = MissingFieldPrompt(
-        field="grade",
-        candidate_id="home_rules",
-        question="你目前可提供的 GPA 或平均成績是多少？",
-        reason="required_by_confirmed_eligibility_rule",
-        requirement=requirement,
-        citations=[requirement.evidence],
-    )
-
-    queued = app.state.advisor_service.queue_home_screening_prompts(session_id, [prompt])
-    repeated = app.state.advisor_service.queue_home_screening_prompts(session_id, [prompt])
-    persisted = store.get_advisor_state(session_id)
-
-    assert queued["phase"] == "follow_up"
-    assert queued["question_field"] == "grade"
-    assert queued["question"] == prompt.question
-    assert repeated["pending_prompts"] == queued["pending_prompts"]
-    assert len(persisted["pending_prompts"]) == 1
-    assert persisted["pending_prompts"][0]["candidate_id"] == "home_rules"
 
 
 def test_legacy_introduction_asks_for_departure_calendar_year(advisor_client):
@@ -570,18 +511,16 @@ def test_agent_complete_keeps_open_supplement_and_requires_user_confirmation(adv
 def test_answer_can_add_other_unknown_facts_and_preferences_with_current_evidence(advisor_client):
     client, store, session_id, _, agent = advisor_client
     store.create_advisor_state(session_id, AdvisorState(
-        pending_question="你的 GPA 是多少？", pending_field="grade",
+        pending_question="還有其他資料想補充嗎？", pending_field="additional_info",
         draft={"facts": ProfileFacts(home_institution="國立中央大學", degree="學士")},
     ).model_dump(mode="json"))
     agent.proposals.append({
         "question": None, "question_field": None, "complete": True,
         "fact_updates": {
-            "grade": 3.8, "grade_scale": "4.3", "term": "2027 秋季",
-            "home_institution": "國立臺灣大學",
+            "term": "2027 秋季", "home_institution": "國立臺灣大學",
         },
         "fact_evidence": {
-            "grade": "3.8", "grade_scale": "4.3", "term": "2027 秋季",
-            "home_institution": "國立臺灣大學",
+            "term": "2027 秋季", "home_institution": "國立臺灣大學",
         },
         "preference_factors": [{
             "key": "transport", "value": "交通方便", "evidence": "交通方便",
@@ -594,8 +533,7 @@ def test_answer_can_add_other_unknown_facts_and_preferences_with_current_evidenc
     )
     assert response.status_code == 200, response.text
     facts = response.json()["draft"]["facts"]
-    assert facts["grade"] == 3.8
-    assert facts["grade_scale"] == "4.3"
+    assert "grade" not in facts and "grade_scale" not in facts
     assert facts["term"] == "2027 秋季"
     assert facts["home_institution"] == "國立中央大學"
     assert response.json()["draft"]["preference_draft"]["factors"][0]["key"] == "transport"
@@ -604,12 +542,12 @@ def test_answer_can_add_other_unknown_facts_and_preferences_with_current_evidenc
 def test_cross_question_fact_without_matching_evidence_is_not_saved(advisor_client):
     client, store, session_id, _, agent = advisor_client
     store.create_advisor_state(session_id, AdvisorState(
-        pending_question="你的 GPA 是多少？", pending_field="grade",
+        pending_question="還有其他資料想補充嗎？", pending_field="additional_info",
     ).model_dump(mode="json"))
     agent.proposals.append({
         "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 3.8, "term": "2027 秋季"},
-        "fact_evidence": {"grade": "GPA 是 3.8"},
+        "fact_updates": {"term": "2027 秋季"},
+        "fact_evidence": {},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
     response = client.post(
@@ -617,7 +555,8 @@ def test_cross_question_fact_without_matching_evidence_is_not_saved(advisor_clie
         json={"answer": "我的 GPA 是 3.8，還沒有決定交換學期。"},
     )
     assert response.status_code == 200, response.text
-    assert response.json()["draft"]["facts"]["grade"] == 3.8
+    assert "grade" not in response.json()["draft"]["facts"]
+    assert "grade_scale" not in response.json()["draft"]["facts"]
     assert response.json()["draft"]["facts"]["term"] == ""
     assert response.json()["turn_count"] == 1
     assert response.json()["service_error"] is None
@@ -643,45 +582,6 @@ def test_negated_fragment_cannot_create_an_applicant_fact(advisor_client):
     assert response.json()["service_error"] is None
 
 
-def test_explicit_gpa_revision_can_update_its_known_scale(advisor_client):
-    client, store, session_id, _, agent = advisor_client
-    store.create_advisor_state(session_id, AdvisorState(
-        phase="review", draft={"facts": ProfileFacts(grade=3.8, grade_scale="4.3")},
-    ).model_dump(mode="json"))
-    agent.proposals.append({
-        "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 3.5, "grade_scale": "4.0"},
-        "fact_evidence": {"grade": "GPA 3.5", "grade_scale": "4.0"},
-        "preference_factors": [], "unresolved": [], "tool_call_count": 1,
-    })
-    revised = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "GPA 3.5／4.0", "revise_field": "grade"},
-    )
-    assert revised.status_code == 200, revised.text
-    assert revised.json()["draft"]["facts"]["grade"] == 3.5
-    assert revised.json()["draft"]["facts"]["grade_scale"] == "4.0"
-
-
-def test_gpa_scale_number_cannot_be_saved_as_the_gpa_value(advisor_client):
-    client, store, session_id, _, agent = advisor_client
-    store.create_advisor_state(session_id, AdvisorState(
-        pending_question="你的 GPA 是多少？", pending_field="grade",
-    ).model_dump(mode="json"))
-    agent.proposals.append({
-        "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 4.3},
-        "fact_evidence": {"grade": "GPA 3.8／4.3"},
-        "preference_factors": [], "unresolved": [], "tool_call_count": 1,
-    })
-    response = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "GPA 3.8／4.3"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["draft"]["facts"]["grade"] is None
-
-
 def _summary_payload(state: dict) -> dict:
     return {
         "expected_revision": state["summary_revision"],
@@ -705,14 +605,14 @@ def test_facts_patch_merges_only_supplied_fields_and_clears_explicit_values(advi
         "expected_turn_count": started["turn_count"],
         "changes": {
             "major": "資訊管理學系", "departure_year": 2027,
-            "grade": 3.8, "grade_scale": "4.3",
             "language_tests": [{"exam": "IELTS", "score": 7.0, "sections": {}, "taken_at": "2026-10-01"}],
         },
     })
     assert saved.status_code == 200, saved.text
     first = saved.json()
     assert first["draft"]["facts"]["departure_year"] == 2027
-    assert first["draft"]["facts"]["grade"] == 3.8
+    assert "grade" not in first["draft"]["facts"]
+    assert "grade_scale" not in first["draft"]["facts"]
     assert first["draft"]["facts"]["language_tests"][0]["exam"] == "IELTS"
     assert first["summary_revision"] == started["summary_revision"] + 1
 
@@ -725,8 +625,7 @@ def test_facts_patch_merges_only_supplied_fields_and_clears_explicit_values(advi
     facts = cleared.json()["draft"]["facts"]
     assert facts["major"] == ""
     assert facts["language_tests"] == []
-    assert facts["grade"] == 3.8
-    assert facts["grade_scale"] == "4.3"
+    assert "grade" not in facts and "grade_scale" not in facts
     assert facts["departure_year"] == 2027
 
 
@@ -749,7 +648,7 @@ def test_language_preview_uses_backend_mapping_without_changing_session(advisor_
 
 
 @pytest.mark.parametrize("changes", [
-    {"grade": 3.5, "grade_scale": "5.0"},
+    {"grade": 3.5},
     {"language_tests": [{"exam": "IELTS", "score": 6.3}]},
     {"language_tests": [{"exam": "TOEIC", "score": 1000}]},
     {"language_tests": [{"exam": "TOEIC", "score": 855, "sections": {"Listening": 400}}]},
@@ -760,7 +659,7 @@ def test_language_preview_uses_backend_mapping_without_changing_session(advisor_
     {"language_tests": [{"exam": "TOEFL iBT", "score": 4.5, "score_scale": "1-6", "taken_at": "2025-10-25"}]},
     {"language_tests": [{"exam": "TOEFL iBT", "score": 90, "score_scale": "0-120", "taken_at": "2026-10-25"}]},
 ])
-def test_facts_patch_rejects_unsupported_new_scores_atomically(advisor_client, changes):
+def test_facts_patch_rejects_removed_gpa_fields_and_unsupported_scores_atomically(advisor_client, changes):
     client, store, session_id, _, _ = advisor_client
     started = _start(client, session_id)
     response = client.patch(f"/api/sessions/{session_id}/advisor/facts", json={
@@ -802,15 +701,12 @@ def test_section_only_exam_saves_without_inventing_total(advisor_client):
 
 
 @pytest.mark.parametrize("changes", [
-    {"grade": -1, "grade_scale": "4.3"},
     {"grade": 3.8},
-    {"grade": 4.5, "grade_scale": "4.3"},
-    {"grade": 3.8, "grade_scale": "not a scale"},
     {"language_tests": [{"exam": "IELTS"}]},
     {"language_tests": [{"exam": "IELTS", "score": -1}]},
     {"language_tests": [{"exam": "IELTS", "score": 7, "taken_at": "yesterday"}]},
 ])
-def test_facts_patch_rejects_invalid_grade_and_partial_test_without_mutation(advisor_client, changes):
+def test_facts_patch_rejects_removed_gpa_fields_and_partial_test_without_mutation(advisor_client, changes):
     client, store, session_id, _, _ = advisor_client
     started = _start(client, session_id)
     response = client.patch(f"/api/sessions/{session_id}/advisor/facts", json={
@@ -889,7 +785,7 @@ def test_new_intake_asks_only_ranking_preferences_and_ignores_fact_proposals(adv
     assert "GPA" not in opened.json()["question"]
     agent.proposals.append({
         "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 4.0, "major": "資管系"},
+        "fact_updates": {"major": "資管系"},
         "preference_factors": [{"key": "destination", "value": "日本", "evidence": "日本"}],
         "unresolved": [], "tool_call_count": 1,
     })
@@ -897,7 +793,7 @@ def test_new_intake_asks_only_ranking_preferences_and_ignores_fact_proposals(adv
         f"/api/sessions/{session_id}/advisor/turns", json={"answer": "想去日本，GPA 4.0"}
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json()["draft"]["facts"]["grade"] is None
+    assert "grade" not in saved.json()["draft"]["facts"]
     assert saved.json()["draft"]["facts"]["major"] == ""
     assert saved.json()["draft"]["preference_draft"]["factors"][0]["value"] == "日本"
 
@@ -1031,7 +927,8 @@ def test_intake_can_confirm_unknown_facts_and_clears_pending_question(advisor_cl
     assert body["question"] is None
     assert body["confirmed_revision"] == body["summary_revision"]
     assert body["pending_confirmation"] is False
-    assert body["confirmed_facts"]["grade"] is None
+    assert "grade" not in body["confirmed_facts"]
+    assert "grade_scale" not in body["confirmed_facts"]
 
 
 def test_saved_toeic_score_has_derived_language_reference_in_advisor_response(advisor_client):
@@ -1158,17 +1055,17 @@ def test_supplement_after_research_requires_reconfirmation_and_research_refresh(
     assert client.post(f"/api/sessions/{session_id}/advisor/continue").status_code == 200
     agent.proposals.append({
         "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 3.8, "grade_scale": "4.3"},
-        "fact_evidence": {"grade": "GPA 3.8", "grade_scale": "4.3"},
+        "fact_updates": {"language_tests": [{"exam": "IELTS", "score": 7.0}]},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
     answer = client.post(
         f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "GPA 3.8／4.3"},
+        json={"answer": "IELTS 7.0"},
     )
     assert answer.status_code == 200, answer.text
     body = answer.json()
-    assert body["draft"]["facts"]["grade"] == 3.8
+    assert body["draft"]["facts"]["language_tests"][0]["score"] == 7.0
+    assert "grade" not in body["draft"]["facts"]
     assert body["summary_revision"] == 3
     assert body["confirmed_revision"] == 2
     assert body["pending_confirmation"] is True
@@ -1202,13 +1099,13 @@ def test_failed_supplement_cannot_be_confirmed_while_retry_is_pending(advisor_cl
     app.state.advisor_service.language_analyzer = FakeLanguageAnalyzer()
     agent.proposals.append({
         "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 3.8}, "fact_evidence": {"grade": "GPA 3.8"},
+        "fact_updates": {},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
     retried = client.post(f"/api/sessions/{session_id}/advisor/turns", json={"retry": True})
     assert retried.status_code == 200, retried.text
     assert retried.json()["retry_available"] is False
-    assert retried.json()["draft"]["facts"]["grade"] == 3.8
+    assert "grade" not in retried.json()["draft"]["facts"]
     assert store.get_pending_advisor_turn(session_id) is None
 
 
@@ -1368,7 +1265,7 @@ def test_introduction_extracts_multiple_facts_and_asks_for_missing_degree(adviso
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你有 GPA 嗎？", "question_field": "grade", "complete": False,
+        "question": "還有其他想補充的資料嗎？", "question_field": "additional_info", "complete": False,
         "fact_updates": {
             "home_institution": "中央大學", "major": "資訊管理系", "year": 3,
         },
@@ -1685,7 +1582,7 @@ def test_question_repair_ignores_its_fact_updates(advisor_client, caplog):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你的 GPA 是多少？", "question_field": "grade", "complete": False,
+        "question": "你預計在哪個年級出發？", "question_field": "year", "complete": False,
         "fact_updates": {"home_institution": "中央大學", "major": "資訊管理系"},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
@@ -1778,7 +1675,7 @@ def test_question_repair_service_failure_is_reported_as_foundry_unavailable(advi
     client.app.state.advisor_service = None
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你的 GPA 是多少？", "question_field": "grade", "complete": False,
+        "question": "你預計在哪個年級出發？", "question_field": "year", "complete": False,
         "fact_updates": {"home_institution": "中央大學", "major": "資訊管理系"},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
@@ -1855,7 +1752,7 @@ def test_proposal_regeneration_does_not_allow_a_third_question_repair(advisor_cl
         "tool_call_count": 1,
     })
     agent.proposals.append({
-        "question": "你的 GPA 是多少？", "question_field": "grade",
+        "question": "還有其他想補充的資料嗎？", "question_field": "additional_info",
         "complete": False,
         "fact_updates": {"home_institution": "中央大學"},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
@@ -1965,7 +1862,7 @@ def test_complete_introduction_keeps_agent_question_after_four_facts(advisor_cli
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你有 GPA 嗎？", "question_field": "grade", "complete": False,
+        "question": "還有其他想補充的資料嗎？", "question_field": "additional_info", "complete": False,
         "fact_updates": {
             "home_institution": "中央大學", "major": "資訊管理系",
             "degree": "學士", "year": 3,
@@ -1979,7 +1876,7 @@ def test_complete_introduction_keeps_agent_question_after_four_facts(advisor_cli
     ).json()
 
     assert body["draft"]["facts"]["degree"] == "學士"
-    assert body["question_field"] == "grade"
+    assert body["question_field"] == "additional_info"
     assert body["phase"] == "intake"
 
 
@@ -2009,70 +1906,6 @@ def test_introduction_does_not_reask_voluntarily_supplied_nationality(advisor_cl
     assert body["phase"] == "intake"
     assert body["question_field"] == "additional_info"
     assert "nationality" not in body["unresolved"]
-
-
-def test_introduction_asks_missing_grade_scale_instead_of_reasking_grade(advisor_client):
-    client, _, session_id, _, agent = advisor_client
-    _start(client, session_id)
-    agent.proposals.append({
-        "question": "你的 GPA 是多少？", "question_field": "grade", "complete": False,
-        "fact_updates": {
-            "home_institution": "中央大學", "major": "資訊管理系",
-            "degree": "學士", "year": 3, "grade": 3.8,
-        },
-        "preference_factors": [], "unresolved": [], "tool_call_count": 1,
-    })
-    agent.proposals.append({
-        "question": "你提到 GPA 3.8；這是 4.0、4.3，還是其他滿分制？",
-        "question_field": "grade_scale", "complete": False,
-        "fact_updates": {}, "preference_factors": [], "unresolved": [],
-        "tool_call_count": 1,
-    })
-
-    body = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "我讀中央大學資訊管理系學士班，預計 2027 年出發，出發時大三，GPA 3.8。"},
-    ).json()
-
-    assert body["draft"]["facts"]["grade"] == 3.8
-    assert body["question_field"] == "grade_scale"
-    assert body["question"] == "你提到 GPA 3.8；這是 4.0、4.3，還是其他滿分制？"
-
-
-def test_skipped_optional_field_is_not_reasked_after_introduction(advisor_client):
-    client, _, session_id, _, agent = advisor_client
-    _start(client, session_id)
-    agent.proposals.append({
-        "question": "你有 GPA 嗎？", "question_field": "grade", "complete": False,
-        "fact_updates": {
-            "home_institution": "中央大學", "major": "資訊管理系",
-            "degree": "學士", "year": 3,
-        },
-        "preference_factors": [], "unresolved": [], "tool_call_count": 1,
-    })
-    first = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "我讀中央大學資訊管理系學士班，預計 2027 年出發，出發時大三。"},
-    ).json()
-    assert first["question_field"] == "grade"
-    agent.proposals.append({
-        "question": "你有 GPA 嗎？", "question_field": "grade", "complete": False,
-        "fact_updates": {}, "preference_factors": [], "unresolved": ["grade"],
-        "tool_call_count": 1,
-    })
-    agent.proposals.append({
-        "question": None, "question_field": None, "complete": True,
-        "fact_updates": {}, "preference_factors": [], "unresolved": [],
-        "tool_call_count": 1,
-    })
-
-    skipped = client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"skip": True}
-    ).json()
-
-    assert skipped["phase"] == "intake"
-    assert skipped["question_field"] == "additional_info"
-    assert "grade" in skipped["unresolved"]
 
 
 def test_intro_complete_proposal_at_turn_limit_shows_review_not_locked_question(advisor_client):
@@ -2140,50 +1973,11 @@ def test_research_in_progress_rejects_field_revision(advisor_client):
     assert agent.seen_histories == []
 
 
-def test_follow_up_revision_does_not_restore_a_filled_requirement(advisor_client):
-    client, store, session_id, _, agent = advisor_client
-    requirement = Requirement(
-        side="host", field="grade", operator="gte",
-        value={"minimum": 3.0, "scale": "4.3"},
-        evidence=Evidence(
-            kind="host_web", title="GPA requirement",
-            url="https://host.example.edu/conditions", excerpt="GPA 3.0 or higher",
-        ),
-    )
-    prompt = MissingFieldPrompt(
-        field="grade", candidate_id="school-1", question="你的 GPA 是多少？",
-        reason="required_by_confirmed_eligibility_rule",
-        requirement=requirement, citations=[requirement.evidence],
-    )
-    store.create_advisor_state(session_id, AdvisorState(
-        phase="follow_up", pending_question=prompt.question, pending_field="grade",
-        pending_prompts=[prompt], unresolved=["grade"],
-    ).model_dump(mode="json"))
-    agent.proposals.append({
-        "question": None, "question_field": None, "complete": True,
-        "fact_updates": {"grade": 3.8, "grade_scale": "4.3"},
-        "fact_evidence": {"grade": "GPA 3.8", "grade_scale": "4.3"},
-        "preference_factors": [], "unresolved": [], "tool_call_count": 1,
-    })
-
-    response = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "GPA 3.8／4.3", "revise_field": "grade"},
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["draft"]["facts"]["grade"] == 3.8
-    assert body["phase"] == "ready"
-    assert body["pending_prompts"] == []
-    assert body["question"] is None
-
-
 def test_intro_facts_survive_agent_question_with_two_parts(advisor_client):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你有 GPA 嗎？滿分制是什麼？", "question_field": "grade",
+        "question": "你還有其他資料想補充嗎？喜歡去哪個國家？", "question_field": "additional_info",
         "complete": False,
         "fact_updates": {
             "home_institution": "中央大學", "major": "資訊管理系",
@@ -2192,7 +1986,7 @@ def test_intro_facts_survive_agent_question_with_two_parts(advisor_client):
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
     agent.proposals.append({
-        "question": "你有想提供 GPA 嗎？", "question_field": "grade",
+        "question": "還有其他資料想補充嗎？", "question_field": "additional_info",
         "complete": False, "fact_updates": {}, "preference_factors": [],
         "unresolved": [], "tool_call_count": 1,
     })
@@ -2204,7 +1998,7 @@ def test_intro_facts_survive_agent_question_with_two_parts(advisor_client):
 
     assert body["service_error"] is None
     assert body["draft"]["facts"]["degree"] == "學士"
-    assert body["question_field"] == "grade"
+    assert body["question_field"] == "additional_info"
     assert body["question"].count("？") + body["question"].count("?") == 1
 
 
@@ -2436,7 +2230,7 @@ def test_question_repair_receives_only_redacted_dialogue(advisor_client):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
     agent.proposals.append({
-        "question": "你有 GPA 嗎？", "question_field": "grade", "complete": False,
+        "question": "還有其他想補充的資料嗎？", "question_field": "additional_info", "complete": False,
         "fact_updates": {"home_institution": "中央大學", "major": "資訊管理系"},
         "preference_factors": [], "unresolved": [], "tool_call_count": 1,
     })
@@ -2589,7 +2383,7 @@ def test_deferred_requirement_question_repairs_to_other_missing_field(advisor_cl
 
 def test_follow_up_answer_updates_confirmed_facts_and_finishes_interview(advisor_client):
     client, store, session_id, _language, agent = advisor_client
-    initial_facts = ProfileFacts(home_institution="Home University", grade=3.8, grade_scale="4.3")
+    initial_facts = ProfileFacts(home_institution="Home University")
     store.create_advisor_state(
         session_id,
         AdvisorState(
@@ -2657,55 +2451,6 @@ def test_follow_up_answer_updates_confirmed_facts_and_finishes_interview(advisor
     assert final["confirmed_facts"]["nationality"] == ""
     assert final["pending_confirmation"] is True
     assert final["summary_revision"] == 4
-
-
-def test_follow_up_keeps_missing_grade_scale_after_answering_another_field(advisor_client):
-    client, store, session_id, _language, agent = advisor_client
-    facts = ProfileFacts(home_institution="Home University", grade=3.5)
-    store.create_advisor_state(
-        session_id,
-        AdvisorState(
-            phase="follow_up",
-            pending_question="你的國籍或護照身份是什麼？",
-            pending_field="nationality",
-            draft={"facts": facts},
-            confirmed_facts=facts,
-            confirmed_preferences=ConfirmedPreference(),
-            confirmed_at="2026-11-14T00:00:00Z",
-            summary_revision=2,
-            research_status="complete",
-            research_revision=2,
-            unresolved=["grade_scale", "nationality"],
-        ).model_dump(mode="json"),
-    )
-    agent.proposals.append(
-        {
-            "question": None,
-            "question_field": None,
-            "complete": True,
-            "fact_updates": {"nationality": "加拿大籍"},
-            "preference_factors": [],
-            "unresolved": [],
-            "tool_call_count": 1,
-        }
-    )
-    agent.proposals.append({
-        "question": "你剛才提到 GPA 3.5；使用哪一種評分尺度？",
-        "question_field": "grade_scale", "complete": False,
-        "fact_updates": {}, "preference_factors": [], "unresolved": [],
-        "tool_call_count": 1,
-    })
-
-    response = client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "加拿大籍"}
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["phase"] == "follow_up"
-    assert body["question_field"] == "grade_scale"
-    assert "評分尺度" in body["question"]
-    assert body["unresolved"] == ["grade_scale"]
 
 
 def test_requirement_prompt_reaches_agent_and_wrong_exam_does_not_clear_follow_up(advisor_client):
@@ -3096,71 +2841,6 @@ def test_follow_up_limit_defers_typed_prompts_that_remain_in_queue(advisor_clien
     assert body["unresolved"] == ["language_tests"]
 
 
-def test_follow_up_retargets_missing_gpa_scale_after_grade_is_supplied(advisor_client):
-    client, store, session_id, _language, agent = advisor_client
-    requirement = Requirement(
-        side="host",
-        field="grade",
-        operator="gte",
-        value={"minimum": 3.0, "scale": "4.3"},
-        evidence=Evidence(
-            kind="host_web",
-            title="Exchange Requirements",
-            url="https://host.example.edu/eligibility",
-            excerpt="GPA at least 3.0 on a 4.3 scale is required.",
-        ),
-    )
-    prompt = MissingFieldPrompt(
-        field="grade",
-        candidate_id="school-1",
-        question="你目前可提供的 GPA 或平均成績是多少？",
-        reason="required_by_confirmed_eligibility_rule",
-        requirement=requirement,
-        citations=[requirement.evidence],
-    )
-    facts = ProfileFacts(home_institution="Home University")
-    store.create_advisor_state(
-        session_id,
-        AdvisorState(
-            phase="follow_up",
-            pending_question=prompt.question,
-            pending_field="grade",
-            pending_prompts=[prompt],
-            draft={"facts": facts},
-            confirmed_facts=facts,
-            confirmed_preferences=ConfirmedPreference(),
-            confirmed_at="2026-11-14T00:00:00Z",
-            summary_revision=2,
-            research_status="complete",
-            research_revision=2,
-            unresolved=["grade"],
-        ).model_dump(mode="json"),
-    )
-    agent.proposals.append(
-        {
-            "question": None,
-            "question_field": None,
-            "complete": True,
-            "fact_updates": {"grade": 3.5},
-            "preference_factors": [],
-            "unresolved": [],
-            "tool_call_count": 1,
-        }
-    )
-
-    response = client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "GPA 3.5"}
-    )
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["phase"] == "follow_up"
-    assert body["question_field"] == "grade_scale"
-    assert "評分尺度" in body["question"]
-    assert body["unresolved"] == ["grade_scale"]
-    assert body["pending_prompts"][0]["field"] == "grade_scale"
-
-
 def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     client, _, session_id, _, agent = advisor_client
     _start(client, session_id)
@@ -3194,7 +2874,7 @@ def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     factor = body["draft"]["preference_draft"]["factors"][0]
     assert factor["key"] == "regional_travel"
     assert factor["confirmed"] is False
-    assert body["draft"]["facts"]["grade"] is None
+    assert "grade" not in body["draft"]["facts"]
     assert body["phase"] == "intake"
 
 
@@ -3250,58 +2930,6 @@ def test_preference_draft_preserves_the_original_phrase_for_review(advisor_clien
     assert response.status_code == 200
     assert response.json()["draft"]["preference_draft"]["source_texts"] == []
     assert store.get_advisor_state(session_id)["draft"]["preference_draft"]["source_texts"] == [original_phrase]
-
-
-def test_skip_keeps_required_fact_unknown_and_revision_can_fill_it(advisor_client):
-    client, store, session_id, _, agent = advisor_client
-    store.create_advisor_state(session_id, AdvisorState(
-        pending_question="你預計出發時會是大學幾年級？", pending_field="year",
-    ).model_dump(mode="json"))
-    agent.proposals.append(
-        {
-            "question": "你的 GPA 與滿分制是多少？",
-            "question_field": "grade",
-            "complete": False,
-            "fact_updates": {},
-            "preference_factors": [],
-            "unresolved": [],
-            "tool_call_count": 1,
-        }
-    )
-    assert client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "大三"}
-    ).status_code == 200
-
-    skipped = client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"skip": True}
-    )
-    assert skipped.status_code == 200
-    assert skipped.json()["draft"]["facts"]["grade"] is None
-    assert "grade" in skipped.json()["unresolved"]
-
-    agent.proposals.append(
-        {
-            "question": "請提供語言考試成績，或確認沒有成績。",
-            "question_field": "language_tests",
-            "complete": False,
-            "fact_updates": {"grade": 3.7, "grade_scale": "4.0"},
-            "preference_factors": [],
-            "unresolved": ["language_tests"],
-            "tool_call_count": 1,
-        }
-    )
-    revised = client.post(
-        f"/api/sessions/{session_id}/advisor/turns",
-        json={"answer": "GPA 3.7 / 4.0", "revise_field": "grade"},
-    )
-    assert revised.status_code == 200
-    assert revised.json()["draft"]["facts"]["grade"] == 3.7
-    assert revised.json()["draft"]["facts"]["grade_scale"] == "4.0"
-    assert "language_tests" in revised.json()["unresolved"]
-    assert revised.json()["history"][1]["skipped"] is True
-    assert revised.json()["history"][1]["field"] == "grade"
-    assert revised.json()["history"][2]["revised_field"] == "grade"
-    assert revised.json()["history"][2]["redacted_answer"] == "GPA 3.7 / 4.0"
 
 
 def test_pii_redacted_history_is_the_only_user_text_sent_to_foundry(advisor_client, caplog):
@@ -3400,44 +3028,6 @@ def test_language_entities_are_validated_before_persistence(advisor_client):
     ]
 
 
-def test_missing_gpa_and_language_scores_stay_unresolved_when_skipped(advisor_client):
-    client, store, session_id, _, agent = advisor_client
-    store.create_advisor_state(session_id, AdvisorState(
-        pending_question="你的主修科系是什麼？", pending_field="major",
-    ).model_dump(mode="json"))
-    agent.proposals.append(
-        {
-            "question": "你的 GPA 是多少？",
-            "question_field": "grade",
-            "complete": False,
-            "fact_updates": {},
-            "preference_factors": [],
-            "unresolved": [],
-            "tool_call_count": 1,
-        }
-    )
-    assert client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"answer": "資管系"}
-    ).status_code == 200
-    agent.proposals.append(
-        {
-            "question": "你有托福、雅思或其他英檢成績嗎？",
-            "question_field": "language_tests",
-            "complete": False,
-            "fact_updates": {},
-            "preference_factors": [],
-            "unresolved": ["grade"],
-            "tool_call_count": 1,
-        }
-    )
-    skipped = client.post(
-        f"/api/sessions/{session_id}/advisor/turns", json={"skip": True}
-    ).json()
-    assert skipped["draft"]["facts"]["grade"] is None
-    assert skipped["draft"]["facts"]["language_tests"] == []
-    assert set(skipped["unresolved"]) >= {"grade", "language_tests"}
-
-
 def test_cefr_follow_up_is_not_dropped_after_answering_another_required_fact(advisor_client):
     client, store, session_id, _language, agent = advisor_client
     store.create_advisor_state(
@@ -3488,7 +3078,7 @@ def test_summary_must_be_confirmed_and_stale_revision_is_rejected(advisor_client
             "complete": True,
             "fact_updates": {"home_institution": "National Central University"},
             "preference_factors": [],
-            "unresolved": ["grade", "language_tests"],
+            "unresolved": ["language_tests"],
             "tool_call_count": 1,
         }
     )
@@ -4017,8 +3607,8 @@ def test_foundry_adapter_uses_one_function_proposal_and_deletes_conversation(
     assert definition.tool_choice == "required"
     assert definition.tools[0].name == "propose_advisor_turn"
     allowed_slots = {
-        "home_institution", "degree", "year", "departure_year", "major", "grade",
-        "grade_scale", "language_tests", "language_levels", "nationality",
+        "home_institution", "degree", "year", "departure_year", "major",
+        "language_tests", "language_levels", "nationality",
         "term", "preferences",
     }
     properties = definition.tools[0].parameters["properties"]

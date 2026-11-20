@@ -12,8 +12,6 @@ const facts = {
   year: null,
   departure_year: null,
   major: '',
-  grade: null,
-  grade_scale: '',
   language_tests: [],
   language_levels: [],
   nationality: '',

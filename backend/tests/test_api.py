@@ -1590,9 +1590,9 @@ def test_recommendations_returns_typed_pending_follow_up(session_client):
         phase="follow_up",
         pending_prompts=[
             MissingFieldPrompt(
-                field="grade",
+                field="language_tests",
                 candidate_id="candidate-1",
-                question="What is your GPA?",
+                question="What is your IELTS score?",
                 reason="required_by_confirmed_eligibility_rule",
             )
         ],
@@ -1604,7 +1604,7 @@ def test_recommendations_returns_typed_pending_follow_up(session_client):
     assert response.status_code == 409
     detail = response.json()["detail"]
     assert detail["code"] == "follow_up_required"
-    assert detail["missing_fields"][0]["field"] == "grade"
+    assert detail["missing_fields"][0]["field"] == "language_tests"
 
 
 def test_recommendations_group_three_statuses_and_keep_program_rows_distinct(
@@ -1703,7 +1703,8 @@ def test_recommendations_group_three_statuses_and_keep_program_rows_distinct(
     }
     assert body["ineligible"][0]["candidate_id"] == "restricted"
     assert body["unknown"][0]["candidate_id"] == "missing-gpa"
-    assert body["unknown"][0]["missing_fields"][0]["field"] == "grade"
+    assert body["unknown"][0]["missing_fields"] == []
+    assert body["unknown"][0]["checks"][0]["reason"] == "此 GPA 條件未納入系統資格判定。"
 
     host_source = next(
         source

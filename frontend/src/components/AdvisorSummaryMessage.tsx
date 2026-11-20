@@ -17,8 +17,6 @@ const factLabels: Record<string, string> = {
   year: '出發時年級',
   departure_year: '預計出發年份',
   major: '主修科系',
-  grade: 'GPA',
-  grade_scale: 'GPA 滿分制',
   language_tests: '語言檢定',
   language_levels: '語言級別',
   nationality: '國籍或護照身份',
@@ -33,7 +31,6 @@ function factLines(facts: ProfileFacts): string[] {
     facts.year !== null && `出發時年級：${facts.year} 年級`,
     facts.departure_year != null && `預計出發年份：${facts.departure_year} 年`,
     facts.major && `主修：${facts.major}`,
-    facts.grade !== null && `GPA：${facts.grade}${facts.grade_scale ? `／${facts.grade_scale} 分制` : '（滿分制待補充）'}`,
     facts.nationality && `國籍或護照身份：${facts.nationality}`,
     facts.term && `預計交換學期：${facts.term}`,
     ...facts.language_tests.map((test) =>
@@ -68,7 +65,7 @@ export function AdvisorSummaryMessage({ state }: { state: AdvisorResponse }) {
     const value = facts[field as keyof ProfileFacts]
     return value === null || value === '' || (Array.isArray(value) && value.length === 0)
   }))
-  for (const field of ['degree', 'departure_year', 'major', 'grade', 'grade_scale', 'language_tests', 'language_levels', 'nationality'] as const) {
+  for (const field of ['degree', 'departure_year', 'major', 'language_tests', 'language_levels', 'nationality'] as const) {
     if (field === 'language_levels' && hasMappedReference) continue
     const value = facts[field]
     if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) {

@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from exangent.domain.models import Candidate
+
 COUNTRY_ALIASES = {
     "美國": "USA", "美利堅合眾國": "USA", "加拿大": "CAN", "墨西哥": "MEX",
     "巴西": "BRA", "阿根廷": "ARG", "智利": "CHL", "哥倫比亞": "COL",
@@ -30,6 +32,23 @@ def normalize_identity_name(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).casefold()
     without_marks = "".join(char for char in normalized if not unicodedata.combining(char))
     return " ".join(re.findall(r"[\w]+", without_marks, flags=re.UNICODE))
+
+
+def candidate_school_aliases(candidate: Candidate) -> list[str]:
+    """Names from the selected PDF row that can identify public school pages."""
+    aliases = [candidate.name]
+    for header, value in candidate.raw_cells.items():
+        label = "".join(header.casefold().split())
+        if (
+            ("學校" in label and "英文" in label)
+            or ("english" in label and ("school" in label or "university" in label))
+        ) and value.strip():
+            aliases.append(value.strip())
+    for line in candidate.notes_text.splitlines():
+        match = re.search(r"(?:^|[\s;；])(?:原名|原)\s*[:：]\s*([^,，;；\n\u4e00-\u9fff]{4,120})", line)
+        if match and re.search(r"[A-Za-zÀ-ž]", match.group(1)):
+            aliases.append(match.group(1).strip())
+    return list(dict.fromkeys(aliases))
 
 
 @lru_cache(maxsize=1)

@@ -205,13 +205,17 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
   disabled: boolean
   onToggle: (schoolId: string) => void
 }) {
+  const hasGeneralKnowledgeWithoutFacts = school.facts.length === 0 && school.preference_matches.some(
+    (match) => match.estimate_basis === 'general_knowledge' && match.status !== 'unknown')
   const intro = school.summary?.sentences.slice(0, 3).map((sentence) => sentence.text.trim()).join('')
     || school.facts.find((fact) => fact.field === 'overview' && fact.status === 'usable')?.value
     || school.facts.find((fact) => fact.status === 'usable' && [
       'programs', 'courses', 'student_life', 'facilities', 'housing', 'transport',
       'support_services', 'academic_calendar',
     ].includes(fact.field))?.value
-    || '目前尚無可核對的中文學校簡介。'
+    || (hasGeneralKnowledgeWithoutFacts
+      ? '目前尚無可核對的學校簡介；下方偏好比較包含依一般知識推估的內容，實際校區資訊仍待核對。'
+      : '目前尚無可核對的中文學校簡介。')
   const reasons = school.preference_matches.filter((match) => match.estimate_basis && match.status !== 'unknown' || match.status === 'matched').slice(0, 2)
   const hasEstimates = school.preference_matches.some((match) => match.estimate_basis)
   const compared = school.preference_matches.filter((match) => match.comparison_group_size && match.raw_value !== null)

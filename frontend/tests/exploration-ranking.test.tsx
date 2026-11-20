@@ -139,6 +139,35 @@ it('shows PDF preliminary checks and preference estimates without promoting a pa
   expect(card.querySelector('.exploration-partial-cost')).toBeNull()
 })
 
+it('shows six provisional ranks and model reasons even when one school has no source facts', async () => {
+  const all = Array.from({ length: 6 }, (_, index) => school(index + 1, {
+    rank: index + 1, score: .8 - index * .1, coverage: 1,
+    summary_status: index === 5 ? 'insufficient' : 'ready',
+    summary: index === 5 ? null : school(index + 1).summary,
+    facts: [],
+    preference_matches: [{
+      preference_id: 'airport', key: 'transport', value: '離機場近一點',
+      status: 'matched', explanation: `依一般知識估計交通便利程度 ${6 - index}。`,
+      contribution: .8 - index * .1, estimate_basis: 'general_knowledge',
+      estimate_value: '可能有大眾運輸可抵達機場', estimate_uncertainty: '未核對實際校區路線', citations: [],
+    }],
+  }))
+  mockApi(ranking({ all, top10: all, estimated: true,
+    preferences: [{ id: 'airport', key: 'transport', value: '離機場近一點', default_weight: 3 }],
+    weights: { airport: 3 } }), job({ processed_schools: 6, total_schools: 6,
+      estimate_status: 'complete' }))
+
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+
+  const cards = await screen.findAllByRole('article', { name: /University \d，/ })
+  expect(cards).toHaveLength(6)
+  const noSource = cards[5]
+  expect(noSource.textContent).toContain('預估第 6 名')
+  expect(noSource.querySelector('.exploration-card-intro')?.textContent).toContain('依一般知識推估')
+  expect(noSource.textContent).toContain('依一般知識估計交通便利程度 1。')
+  expect(noSource.textContent).toContain('未核對實際校區路線')
+})
+
 it('shows the PDF reason and page for an initially ineligible school', async () => {
   const ineligible = school(1, {
     home_status: 'unmet', rank: null, score: null,

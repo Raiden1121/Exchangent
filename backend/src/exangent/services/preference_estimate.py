@@ -11,7 +11,7 @@ from exangent.domain.preference_estimate import (
     SchoolEstimateInput,
 )
 
-ESTIMATE_PROMPT_VERSION = 2
+ESTIMATE_PROMPT_VERSION = 3
 
 _COST_WORDS = re.compile(
     r"生活費|物價|花費|費用|預算|住宿|房租|租金|每月支出|"
@@ -81,7 +81,9 @@ class PreferenceEstimateService:
                     } and is_cost:
                         continue
                     if is_cost and estimate.basis != "unknown" and (
-                        interval is None or interval.includes_housing is not True
+                        (interval is None and (not estimate.value.strip() or
+                                               bool(re.search(r"\d", estimate.value))))
+                        or (interval is not None and interval.includes_housing is not True)
                     ):
                         continue
                     matched_excerpts = []
@@ -111,7 +113,20 @@ class PreferenceEstimateService:
                 except (TypeError, ValueError):
                     continue
 
-        collect(adapter.estimate(payload))
+        try:
+            collect(adapter.estimate(payload))
+        except (OSError, RuntimeError, ValueError, TypeError):
+            # A long excerpt batch can fail structured output parsing. Keep the
+            # entire cohort for a consistent comparison while shrinking context.
+            compact_payload = {
+                **payload,
+                "schools": [school.model_copy(update={"evidence": school.evidence[:3]})
+                            .model_dump(mode="json") for school in schools],
+                "focus_pairs": [{"school_id": school.school_id, "preference_id": preference.id}
+                                for preference in preferences for school in schools],
+                "reference_estimates": [],
+            }
+            collect(adapter.estimate(compact_payload))
         unresolved = [pair for pair in allowed if pair not in saved or saved[pair].score is None]
         if unresolved:
             focus = set(unresolved)

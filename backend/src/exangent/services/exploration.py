@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Callable
@@ -51,7 +50,10 @@ from exangent.domain.ranking import (
     parse_budget_preference,
 )
 from exangent.domain.school_cost import summarize_school_costs
-from exangent.domain.school_identity import make_school_identity
+from exangent.domain.school_identity import (
+    candidate_school_aliases,
+    make_school_identity,
+)
 from exangent.domain.school_information import (
     SchoolFact,
     SchoolSource,
@@ -79,7 +81,7 @@ from exangent.services.school_summary import SUMMARY_VERSION, SchoolSummaryServi
 
 BATCH_SIZE = 20
 RESEARCH_WORKERS = 2
-RESEARCH_PIPELINE_VERSION = 11
+RESEARCH_PIPELINE_VERSION = 12
 SCHOOL_LIST_FILENAME = "116exchangeschoollist-1022.pdf"
 logger = logging.getLogger(__name__)
 
@@ -189,9 +191,11 @@ class SelectedSchoolResearcher:
         )
         school_cost_intents = [intent for intent in intents or []
                                if intent.metric == "monthly_student_budget" and intent.scope == "school"]
+        aliases = self._candidate_aliases(candidate)
+        search_name = aliases[1] if len(aliases) > 1 else candidate.name
         cost_queries = None if intents is None else [
             template.format(
-                school=candidate.name, name=candidate.name, country=candidate.country,
+                school=search_name, name=search_name, country=candidate.country,
                 city=city or "", campus=self._candidate_campus(candidate) or "",
             )
             for intent in intents if intent.metric in {"city_price_index", "monthly_student_budget"}
@@ -204,7 +208,7 @@ class SelectedSchoolResearcher:
             for fact in cached.facts
         ):
             school_queries = [
-                template.format(school=candidate.name, name=candidate.name,
+                template.format(school=search_name, name=search_name,
                                 country=candidate.country, city=city or "",
                                 campus=self._candidate_campus(candidate) or "")
                 for intent in school_cost_intents for template in intent.query_templates
@@ -425,6 +429,7 @@ class SelectedSchoolResearcher:
                                 f"{url}\0{page.page_number}".encode()).hexdigest()[:24],
                             source_type="general_web", school_id=school_id,
                             school_name=candidate.name, country=candidate.country,
+                            aliases=self._candidate_aliases(candidate),
                             campus_name=self._candidate_campus(candidate),
                             url=document.final_url, title=str(result.get("title") or candidate.name)[:300],
                             page_number=page.page_number, content_hash=document.content_hash,
@@ -440,6 +445,7 @@ class SelectedSchoolResearcher:
                     source_id="school-cost:" + hashlib.sha256(url.encode()).hexdigest()[:24],
                     source_type="general_web", school_id=school_id,
                     school_name=candidate.name, country=candidate.country,
+                    aliases=self._candidate_aliases(candidate),
                     campus_name=self._candidate_campus(candidate), url=url,
                     title=str(result.get("title") or "學校學生月費")[:300],
                     observed_at=self.today,
@@ -500,19 +506,7 @@ class SelectedSchoolResearcher:
 
     @staticmethod
     def _candidate_aliases(candidate: Candidate) -> list[str]:
-        aliases = [candidate.name]
-        for header, value in candidate.raw_cells.items():
-            label = "".join(header.casefold().split())
-            if (
-                ("學校" in label and "英文" in label)
-                or ("english" in label and ("school" in label or "university" in label))
-            ) and value.strip():
-                aliases.append(value.strip())
-        for line in candidate.notes_text.splitlines():
-            match = re.search(r"(?:^|[\s;；])(?:原名|原)\s*[:：]\s*([^,，;；\n\u4e00-\u9fff]{4,120})", line)
-            if match and re.search(r"[A-Za-zÀ-ž]", match.group(1)):
-                aliases.append(match.group(1).strip())
-        return list(dict.fromkeys(aliases))
+        return candidate_school_aliases(candidate)
 
     @staticmethod
     def _candidate_campus(candidate: Candidate) -> str | None:
@@ -1284,6 +1278,9 @@ class ExplorationService:
                 )],
                 "school_name": entries[0].candidate.name,
                 "country": entries[0].candidate.country,
+                "school_aliases": list(dict.fromkeys(
+                    alias for entry in entries for alias in candidate_school_aliases(entry.candidate)
+                ))[:20],
             }
             for school_id, entries in sorted(groups.items())
         ]
@@ -1518,7 +1515,7 @@ class ExplorationService:
             ))
         return SchoolEstimateInput(
             school_id=group["school_id"], school_name=group["school_name"],
-            country=group["country"], city=facts.city,
+            country=group["country"], aliases=group.get("school_aliases", []), city=facts.city,
             evidence=evidence[:25], exchange_rates=facts.exchange_rates,
         )
 

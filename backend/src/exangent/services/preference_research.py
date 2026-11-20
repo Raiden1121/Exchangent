@@ -26,7 +26,10 @@ from exangent.domain.preference_research import (
     ResearchPlanDraft,
 )
 from exangent.domain.ranking import confirmed_preference_factors
-from exangent.domain.school_identity import make_school_identity
+from exangent.domain.school_identity import (
+    candidate_school_aliases,
+    make_school_identity,
+)
 from exangent.domain.school_information import (
     SchoolSource,
     city_identity_key,
@@ -35,7 +38,7 @@ from exangent.domain.school_information import (
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.services.school_information import SchoolInformationService
 
-PLANNER_VERSION = 1
+PLANNER_VERSION = 2
 _PUBLIC_FIELDS = ("name", "country", "city", "campus")
 _ALLOWED_PLACEHOLDERS = set(_PUBLIC_FIELDS) | {"school"}
 _EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
@@ -94,6 +97,18 @@ class PreferenceResearchPlanner:
             if intent.preference_id not in originals or intent.preference_id in seen:
                 continue
             seen.add(intent.preference_id)
+            if intent.metric == "city_price_index" or (
+                intent.metric == "monthly_student_budget" and intent.scope == "city"
+            ):
+                # There is no licensed common city-price index in this pipeline.
+                # School-level monthly budget pages remain useful without a
+                # verified campus city and are searched only for a cost intent.
+                intent = intent.model_copy(update={
+                    "topic": "學生每月生活費（含住宿）", "scope": "school",
+                    "metric": "monthly_student_budget",
+                    "query_templates": ["{school} {country} student monthly living cost rent housing"],
+                    "unresolved_reason": None,
+                })
             valid = [query for query in intent.query_templates if _safe_template(query, intent.scope)]
             invalid_target = any(
                 value and value.casefold() not in originals[intent.preference_id].casefold()
@@ -162,13 +177,18 @@ class PreferenceResearchService:
         tried: set[str] = {source.url for source in sources if source.url}
         unavailable = False
         campus = self._campus(candidate)
+        aliases = candidate_school_aliases(candidate)
+        search_name = aliases[1] if len(aliases) > 1 else candidate.name
         for template in intent.query_templates[:3]:
             if not _safe_template(template, intent.scope):
                 continue
-            query = template.format(
-                school=candidate.name, name=candidate.name, country=candidate.country,
-                city=city or "", campus=campus or "",
-            )
+            if intent.scope == "campus" and not campus and intent.metric in {"transit_minutes", "distance_km"}:
+                query = f"{search_name} {candidate.country} campus airport public transport time"
+            else:
+                query = template.format(
+                    school=search_name, name=search_name, country=candidate.country,
+                    city=city or "", campus=campus or "",
+                )
             try:
                 results = self.searcher.search(query)
             except (FoundryWebSearchUnavailable, OSError, RuntimeError):
@@ -281,20 +301,25 @@ class PreferenceResearchService:
                     continue
                 if intent.scope == "campus":
                     campus = self._campus(candidate)
-                    if (not campus or not proposal.airport or not proposal.campus
-                            or " ".join(campus.casefold().split()) != " ".join(proposal.campus.casefold().split())
+                    if (not proposal.airport or not proposal.campus
                             or (intent.requested_airport and
                                 intent.requested_airport.casefold() not in proposal.airport.casefold())
                             or (intent.requested_transport_mode and
                                 intent.requested_transport_mode.casefold() not in
                                 (proposal.transport_mode or "").casefold())
-                            or campus.casefold() not in proposal.excerpt.casefold()
                             or proposal.airport.casefold() not in proposal.excerpt.casefold()
                             or proposal.campus.casefold() not in proposal.excerpt.casefold()):
+                        continue
+                    if campus and (
+                        " ".join(campus.casefold().split()) != " ".join(proposal.campus.casefold().split())
+                        or campus.casefold() not in proposal.excerpt.casefold()
+                    ):
                         continue
                 if intent.scope == "city" and city and city.casefold() not in proposal.excerpt.casefold():
                     continue
                 status = "usable" if (not is_numeric or proposal.period or verified.document_year) else "partial"
+                if intent.scope == "campus" and not self._campus(candidate):
+                    status = "partial"
                 evidence.append(PreferenceEvidence(
                     preference_id=intent.preference_id, school_id=school_id, metric=intent.metric,
                     scope=intent.scope, status=status, numeric_value=numeric, raw_value=raw,
@@ -313,7 +338,7 @@ class PreferenceResearchService:
     def _result(intent: ResearchIntent, evidence: list[PreferenceEvidence]) -> PreferenceTopicResult:
         usable = any(item.status == "usable" for item in evidence)
         return PreferenceTopicResult(intent=intent, status="usable" if usable else "partial",
-                                     reason="已取得可核對來源。" if usable else "有來源但期間或口徑不足。",
+                                     reason="已取得可核對來源。" if usable else "有來源，但校區、期間或口徑尚未核對。",
                                      evidence=evidence)
 
     @staticmethod
@@ -334,6 +359,7 @@ class PreferenceResearchService:
             school_name=city if city_scope else candidate.name,
             city_name=city if city_scope else None, country=candidate.country,
             campus_name=None if city_scope else PreferenceResearchService._campus(candidate),
+            aliases=[] if city_scope else candidate_school_aliases(candidate),
             url=url, title=title,
         )
 

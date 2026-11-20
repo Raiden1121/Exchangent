@@ -36,6 +36,7 @@ class SchoolEstimateInput(BaseModel):
     school_id: str
     school_name: str
     country: str
+    aliases: list[str] = Field(default_factory=list, max_length=20)
     city: str | None = None
     evidence: list[EstimateEvidence] = Field(default_factory=list)
     exchange_rates: ExchangeRateSnapshot | None = None

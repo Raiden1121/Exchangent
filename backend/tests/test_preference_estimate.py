@@ -115,6 +115,23 @@ def test_cost_estimate_requires_month_and_housing():
         assert result.basis == "unknown"
 
 
+def test_cost_preference_accepts_labelled_qualitative_estimate_without_a_monthly_number():
+    preferences, schools = _inputs()
+    preferences[0] = ExplorationPreference(id="p1", key="lifestyle", value="生活費不要太高")
+    schools[0].evidence = []
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.65,
+        "value": "生活成本可能相對較低", "reason": "依學校所在國家的整體生活成本概況推估。",
+        "basis": "general_knowledge", "uncertainty": "沒有核對校區城市與住宿價格",
+    }]})
+
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+
+    assert result.score == 0.65
+    assert result.basis == "general_knowledge"
+    assert result.estimate_range is None
+
+
 def test_partial_price_cannot_be_claimed_as_sourced_monthly_budget():
     preferences, schools = _inputs()
     preferences[0] = ExplorationPreference(id="p1", key="other", value="生活費低一點")
@@ -185,6 +202,40 @@ def test_missing_and_rejected_estimates_retry_with_the_same_school_cohort():
         ("s1", "p1"), ("s2", "p1"),
     }
     assert adapter.calls[1]["reference_estimates"][0]["school_id"] == "s0"
+
+
+def test_failed_large_estimate_batch_retries_all_six_schools_with_less_evidence():
+    preferences = [ExplorationPreference(id="p1", key="transport", value="離機場近一點")]
+    schools = [SchoolEstimateInput(
+        school_id=f"s{i}", school_name=f"School {i}", country="France",
+        evidence=[] if i == 5 else [EstimateEvidence(
+            source_id=f"source-{i}-{j}", excerpt=f"Fact {j} for School {i}.", title="School page",
+        ) for j in range(8)],
+    ) for i in range(6)]
+
+    class LimitedAdapter:
+        def __init__(self):
+            self.calls = []
+
+        def estimate(self, payload):
+            self.calls.append(payload)
+            if any(len(school["evidence"]) > 3 for school in payload["schools"]):
+                raise RuntimeError("request too large")
+            return {"estimates": [{
+                "school_id": school["school_id"], "preference_id": "p1",
+                "score": 0.8 - index * 0.1, "value": "依區域交通概況推估",
+                "reason": "一般知識估計", "basis": "general_knowledge",
+                "uncertainty": "未核對實際校區路線",
+            } for index, school in enumerate(payload["schools"])]}
+
+    adapter = LimitedAdapter()
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)
+
+    assert len(adapter.calls) == 2
+    assert [school["school_id"] for school in adapter.calls[1]["schools"]] == [f"s{i}" for i in range(6)]
+    assert max(len(school["evidence"]) for school in adapter.calls[1]["schools"]) == 3
+    assert [round(item.score, 1) for item in result] == [0.8, 0.7, 0.6, 0.5, 0.4, 0.3]
+    assert result[-1].basis == "general_knowledge"
 
 
 def test_unresolved_model_output_reports_which_stage_left_the_pair_unknown():

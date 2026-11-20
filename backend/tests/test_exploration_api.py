@@ -6,6 +6,8 @@ from threading import Barrier, Event, Lock
 from time import sleep
 
 import pytest
+from fastapi.testclient import TestClient
+
 from exangent.adapters.azure.foundry_web import FoundryWebSearchUnavailable
 from exangent.adapters.school_store import ExplorationConcurrencyError, SchoolStore
 from exangent.adapters.store import Store
@@ -33,7 +35,6 @@ from exangent.services.exploration import (
 )
 from exangent.services.school_information import SchoolInformationService
 from exangent.services.school_summary import SchoolSummaryService
-from fastapi.testclient import TestClient
 
 
 def _home_requirement():
@@ -212,6 +213,45 @@ def test_estimated_preferences_are_saved_and_slider_only_reranks(services):
     service.update_weights(session_id, snapshot_id=ranking["snapshot_id"],
                            expected_revision=ranking["revision"], weights={ranking["preferences"][0]["id"]: 5})
     assert estimator.calls == 1
+
+
+def test_all_six_selected_schools_rank_when_one_has_no_public_facts(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 6)
+
+    class FiveSourcedSchools(Researcher):
+        def __call__(self, candidate, school_id):
+            if candidate.name.endswith("005"):
+                self.calls.append(candidate.id)
+                return SchoolRankingFacts()
+            return super().__call__(candidate, school_id)
+
+    class GeneralKnowledgeEstimator:
+        def estimate(self, preferences, schools):
+            from exangent.domain.preference_estimate import PreferenceEstimate
+
+            assert len(schools) == 6
+            assert schools[-1].evidence == []
+            return [PreferenceEstimate(
+                school_id=school.school_id, preference_id=preference.id,
+                score=0.9 - index * 0.1,
+                value="依學校所在國家與一般知識推估", reason="仍須核對實際校區資料。",
+                basis="general_knowledge", uncertainty="未取得公開來源",
+            ) for preference in preferences for index, school in enumerate(schools)]
+
+    service = ExplorationService(
+        store, school_store, researcher=FiveSourcedSchools(),
+        estimate_service=GeneralKnowledgeEstimator(),
+    )
+    job_id = service.start(session_id)["job_id"]
+    service.run_job(session_id, job_id)
+    ranking = service.get_ranking(session_id)
+
+    assert service.get_job(session_id, job_id)["estimate_status"] == "complete"
+    assert ranking["score_enabled"] is True
+    assert [school["rank"] for school in ranking["all"]] == [1, 2, 3, 4, 5, 6]
+    assert ranking["all"][-1]["facts"] == []
+    assert ranking["all"][-1]["preference_matches"][0]["estimate_basis"] == "general_knowledge"
 
 
 def test_estimate_failure_keeps_researched_school_facts(services):
@@ -1301,6 +1341,26 @@ def test_reviewed_original_school_name_is_used_as_a_search_and_page_identity_ali
     aliases = SelectedSchoolResearcher._candidate_aliases(candidate)
 
     assert aliases == ["布拉格捷克理工大學", "České vysoké učení technické v Praze"]
+
+
+def test_zero_source_estimate_input_retains_school_english_alias():
+    from exangent.domain.exploration_ranking import CandidateHomeResult
+    from exangent.domain.models import HomeScreeningResult
+
+    candidate = Candidate(
+        id="candidate-1", name="米尼奧大學", country="葡萄牙",
+        document_id="document-1", source_page=1, home_reviewed=True,
+        raw_cells={"學校(英文)": "University of Minho"},
+    )
+    group = ExplorationService._group([
+        CandidateHomeResult(candidate=candidate, result=HomeScreeningResult(status="unknown")),
+    ])[0]
+
+    estimate_input = ExplorationService._estimate_input(group, SchoolRankingFacts())
+
+    assert estimate_input.school_name == "米尼奧大學"
+    assert estimate_input.aliases == ["米尼奧大學", "University of Minho"]
+    assert estimate_input.evidence == []
 
 
 def test_same_day_empty_public_search_reuses_attempt_instead_of_searching_again(services):

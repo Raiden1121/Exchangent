@@ -47,6 +47,29 @@ def test_planner_uses_confirmed_original_text_and_public_school_fields_only():
     assert calls[0]["schools"] == [{"name": "Example University", "country": "France", "city": "Lyon", "campus": "Main"}]
 
 
+def test_planner_replaces_unavailable_city_index_with_school_budget_search():
+    from exangent.services.preference_research import PreferenceResearchPlanner
+
+    class Adapter:
+        def plan(self, payload):
+            return {"intents": [{
+                "preference_id": payload["preferences"][0]["id"],
+                "text": "生活費不要太高", "topic": "相對城市物價",
+                "scope": "city", "metric": "city_price_index", "direction": "lower",
+                "query_templates": ["{city} city cost of living index for students"],
+            }]}
+
+    intent = PreferenceResearchPlanner(adapter=Adapter()).plan(
+        [PreferenceFactor(key="lifestyle", value="生活費不要太高", confirmed=True)],
+        [{"name": "Example University", "country": "France", "city": ""}],
+    )[0]
+
+    assert intent.metric == "monthly_student_budget"
+    assert intent.scope == "school"
+    assert intent.unresolved_reason is None
+    assert intent.query_templates == ["{school} {country} student monthly living cost rent housing"]
+
+
 def test_planner_rejects_queries_outside_selected_scope():
     from exangent.services.preference_research import PreferenceResearchPlanner
     class Adapter:
@@ -157,6 +180,57 @@ def test_topic_research_uses_planned_query_and_verifies_campus_airport_excerpt(t
     assert result.status == "usable"
     assert result.evidence[0].numeric_value == 35
     assert result.evidence[0].airport == "Paris Airport"
+
+
+def test_airport_search_uses_english_alias_and_retains_route_when_campus_is_unknown(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.domain.preference_research import ResearchIntent
+    from exangent.services.preference_research import PreferenceResearchService
+    from exangent.services.school_information import SchoolInformationService
+
+    queries = []
+
+    class Searcher:
+        def search(self, query):
+            queries.append(query)
+            return [{"url": "https://example.edu/airport", "title": "Example University airport route"}]
+
+    class Reader:
+        def read(self, _url):
+            return {"title": "Example University route", "text": (
+                "Example University Main campus to Paris Airport: 35 minutes by train (2026)."
+            )}
+
+    class Extractor:
+        def extract(self, _text, _intent):
+            return {"observations": [{
+                "excerpt": "Example University Main campus to Paris Airport: 35 minutes by train (2026).",
+                "value_text": "35", "unit": "minutes", "airport": "Paris Airport",
+                "campus": "Main", "transport_mode": "train", "period": "2026",
+            }]}
+
+    store = SchoolStore(tmp_path / "schools.sqlite")
+    service = PreferenceResearchService(
+        store, information_service=SchoolInformationService(store, page_reader=Reader()),
+        searcher=Searcher(), extractor=Extractor(),
+    )
+    candidate = Candidate(
+        id="one", name="範例大學", country="France", program="Exchange",
+        document_id="notice", source_page=1, source_filename="notice.pdf", home_reviewed=True,
+        raw_cells={"學校(英文)": "Example University"},
+    )
+    intent = ResearchIntent(
+        preference_id="pref-one", text="離機場近", topic="校區到機場交通",
+        scope="campus", metric="transit_minutes", direction="lower",
+        query_templates=["public transit time from {campus} of {school} to nearest airport"],
+    )
+
+    result = service.research(candidate, "school-one", None, intent)
+
+    assert queries == ["Example University France campus airport public transport time"]
+    assert result.status == "partial"
+    assert result.evidence[0].status == "partial"
+    assert result.evidence[0].numeric_value == 35
 
 
 def test_unknown_metric_with_safe_query_still_searches_free_text_preference(tmp_path):

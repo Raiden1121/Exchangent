@@ -105,6 +105,11 @@ function addFooterSource(sources: FooterSource[], source: Record<string, unknown
 function footerSourcesFor(detail: SchoolDetailResponse, messages: SchoolConversationMessage[]): FooterSource[] {
   const sources: FooterSource[] = []
   detail.sources.forEach((source, index) => addFooterSource(sources, source, { fallbackId: `source-${index + 1}` }))
+  const cityIndex = detail.school_cost?.city_index
+  if (cityIndex?.source_url) addFooterSource(sources, {
+    source_type: 'city_web', title: `${cityIndex.provider} 生活成本指標`, url: cityIndex.source_url,
+    observed_at: cityIndex.observed_at,
+  }, { fallbackId: `city-index:${cityIndex.city}:${cityIndex.period}`, topic: '生活費' })
   detail.facts.forEach((fact) => addFooterSource(sources, {
     source_id: fact.source_id, source_type: fact.source_type, title: fact.source_title, url: fact.source_url,
     page_number: fact.source_page, document_year: fact.document_year, observed_at: fact.observed_at,
@@ -134,25 +139,6 @@ function footerSourcesFor(detail: SchoolDetailResponse, messages: SchoolConversa
   return sources
 }
 
-function sourceIndex(sources: FooterSource[], candidate: Record<string, unknown>): number {
-  return sources.findIndex((source) => sameSource(source, candidate))
-}
-
-function sourceNumber(sources: FooterSource[], sourceId: string): number {
-  return sources.findIndex((source) => source.source_id === sourceId) + 1
-}
-
-function sourceLink(schoolId: string, sources: FooterSource[], fact: ExplorationSchoolFact) {
-  const number = sourceNumber(sources, fact.source_id)
-  const source = sources[number - 1]
-  return number > 0 && source ? <a href={`#${schoolSourceAnchor(schoolId, source.source_id)}`} aria-label={`查看來源 ${number}`}>[{number}]</a> : null
-}
-
-function displayableChineseSummary(value: string): boolean {
-  const chinese = (value.match(/[\u3400-\u9fff]/gu) ?? []).length
-  return chinese >= 4 && value.length <= 240
-}
-
 const summaryIssueMessages: Record<string, string> = {
   azure_unavailable: 'Azure LLM 尚未設定或暫時無法使用，因此沒有產生中文說明。',
   generation_failed: 'LLM 摘要生成失敗，尚未產生可引用的中文說明。',
@@ -171,14 +157,14 @@ function summaryIssueMessage(detail: SchoolDetailResponse, field: string): strin
   return `已找到${topicNames[field] ?? field}來源，中文說明暫時未完成；可查看頁尾來源。`
 }
 
-function TopicSection({ detail, footerSources, field, title, facts, supplementalSummary }: { detail: SchoolDetailResponse; footerSources: FooterSource[]; field: string; title: string; facts: ExplorationSchoolFact[]; supplementalSummary?: { text: string; fact_ids: string[] } | null }) {
+function TopicSection({ detail, field, title, facts, supplementalSummary }: { detail: SchoolDetailResponse; field: string; title: string; facts: ExplorationSchoolFact[]; supplementalSummary?: { text: string; fact_ids: string[] } | null }) {
   const summary = detail.detail_summary?.sections[field] ?? supplementalSummary
-  const cited = summary?.fact_ids.map((id) => detail.facts.find((fact) => fact.id === id)).filter((fact): fact is ExplorationSchoolFact => Boolean(fact)) ?? []
-  const hasChineseSummary = Boolean(summary?.text && cited.length && displayableChineseSummary(summary.text))
+  const hasEligibleFacts = facts.some((fact) => fact.status === 'usable' || fact.status === 'stale')
+  const hasSummary = Boolean(summary?.text?.trim() && hasEligibleFacts)
   const originalFacts = facts.filter((fact) => fact.excerpt || fact.value)
   return <section className="school-detail-section school-detail-topic" aria-label={title}>
     <h3>{title}</h3>
-    {hasChineseSummary ? <p>{summary?.text} {cited.map((fact) => <span key={fact.id}>{sourceLink(detail.school_id, footerSources, fact)} </span>)}</p>
+    {hasSummary ? <p>{summary?.text}</p>
       : originalFacts.length ? <p className="school-detail-summary-status"><strong>中文說明尚未完成</strong>：{summaryIssueMessage(detail, field)}</p>
         : <p className="school-detail-unknown">尚無可核對的{title}資料。</p>}
     {facts.some((fact) => fact.status === 'conflict') && <p className="school-detail-fact-warning">來源有衝突，請查看頁尾原文。</p>}
@@ -190,12 +176,8 @@ function costRange(facts: SchoolDetailCostFact[]): SchoolDetailCostFact | null {
   return usable.find((fact) => fact.monthly_range?.source_scope === 'school') ?? usable[0] ?? null
 }
 
-function referenceForCitation(sources: FooterSource[], citation: NonNullable<SchoolConversationMessage['citations']>[number]): number {
-  const citationIndex = sources.findIndex((source) => source.citation_ids?.includes(citation.evidence_id))
-  if (citationIndex >= 0) return citationIndex + 1
-  const index = sourceIndex(sources, { source_id: citation.source_id, url: citation.url,
-    document_id: citation.document_id, page_number: citation.page })
-  return index + 1
+function withoutInlineCitationMarkers(text: string): string {
+  return text.replace(/\s*\[\d+\]/g, '').trim()
 }
 
 export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSchool, onSupplementHomeRules, onSupplementHomeFacts }: SchoolDetailProps) {
@@ -203,7 +185,6 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
   const [detailContext, setDetailContext] = useState<{ sessionId: string; schoolId: string; selectionVersion: string } | null>(null)
   const [comparison, setComparison] = useState<SchoolComparisonResponse | null>(null)
   const [ranking, setRanking] = useState<ExplorationRankingResponse | null>(null)
-  const [pendingSource, setPendingSource] = useState<{ schoolId: string; sourceId: string } | null>(null)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [schoolNames, setSchoolNames] = useState<Record<string, string>>({})
   const [selectionVersion, setSelectionVersion] = useState<string | null>(null)
@@ -293,18 +274,6 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
   }, [sessionId, selectedIds, selectionVersion, refreshRevision])
 
   useEffect(() => {
-    if (!pendingSource || !detail || !detailContext || detailContext.sessionId !== sessionId ||
-      detailContext.selectionVersion !== selectionVersion || pendingSource.schoolId !== schoolId ||
-      pendingSource.schoolId !== detail.school_id || !selectedIds.includes(schoolId) ||
-      !isSchoolResearchReady(detail.research_progress.status)) return
-    const anchor = schoolSourceAnchor(pendingSource.schoolId, pendingSource.sourceId)
-    const target = document.getElementById(anchor)
-    if (!target) return
-    target.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
-    setPendingSource(null)
-  }, [detail, detailContext, pendingSource, schoolId, selectedIds, selectionVersion, sessionId])
-
-  useEffect(() => {
     if (!sessionId || !schoolId || !selectionVersion || selectedSessionId !== sessionId ||
       !selectedIds.includes(schoolId)) { setLoading(false); return }
     let active = true
@@ -315,7 +284,6 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
     setMessages([])
     setQuestion('')
     setAsking(false)
-    setPendingSource((current) => current?.schoolId === schoolId ? current : null)
     setError(null)
     setDetailError(null)
     setLoading(true)
@@ -365,15 +333,10 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
 
   const selectedCost = costRange(detail?.living_cost ?? [])
   const partialCosts = detail?.living_cost.filter((fact) => fact.status !== 'conflict' && !fact.monthly_range) ?? []
-  const programFacts = detail?.facts.filter((fact) => fact.field === 'programs' && fact.status === 'usable') ?? []
+  const programFacts = detail?.facts.filter((fact) => fact.field === 'programs' &&
+    (fact.status === 'usable' || fact.status === 'stale')) ?? []
   const programSummary = detail?.detail_summary?.sections.programs
-  const programSummaryFacts = programSummary?.fact_ids
-    .map((id) => detail?.facts.find((fact) => fact.id === id))
-    .filter((fact): fact is ExplorationSchoolFact => Boolean(fact)) ?? []
-  const hasChineseProgramSummary = Boolean(
-    programSummary?.text && displayableChineseSummary(programSummary.text) && programSummaryFacts.length,
-  )
-  const cityFact = detail?.other_facts.campus_city?.find((fact) => fact.status === 'usable')
+  const hasProgramSummary = Boolean(programSummary?.text?.trim() && programFacts.length)
   const footerSources = detail ? footerSourcesFor(detail, messages) : []
   const groupedSources = detail ? Object.entries(footerSources.reduce<Record<string, FooterSource[]>>((groups, source) => {
     const matching = detail.facts.filter((item) => item.source_id === source.source_id || source.fact_ids?.includes(item.id))
@@ -408,14 +371,7 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
     {comparisonError && <p role="alert">{comparisonError}</p>}
     {currentComparison && <SchoolComparison comparison={currentComparison} selectedSchools={selectedSchools}
       rankedSchools={currentRanking ? [...currentRanking.all, ...currentRanking.unknown, ...currentRanking.ineligible] : []} selectedSchoolId={schoolId}
-      onSelect={(school) => onSelectSchool?.(school)}
-      onSourceSelect={(selectedSchoolId, sourceId) => {
-        setPendingSource({ schoolId: selectedSchoolId, sourceId })
-        if (selectedSchoolId !== schoolId) {
-          const school = currentComparison.schools.find((item) => item.school_id === selectedSchoolId)
-          if (school) onSelectSchool?.({ schoolId: selectedSchoolId, schoolName: school.school_name })
-        }
-      }} />}
+      onSelect={(school) => onSelectSchool?.(school)} />}
     <div className="school-detail-navigation">
       <button type="button" className="secondary-button" onClick={onBackToRanking}>← 返回 Step 4 選校</button>
       {selectedIds.length > 0 && <nav aria-label="深入研究學校切換">{selectedIds.map((id, index) => <button
@@ -439,11 +395,11 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
     </header>}
     {detailReady && detail && <>
       <header className="school-detail-heading">
-        <p>{detail.city ? `${detail.city} · ` : detail.region ? `${detail.region} · ` : ''}{detail.country} {cityFact && sourceLink(detail.school_id, footerSources, cityFact)}</p>
+        <p>{detail.city ? `${detail.city} · ` : detail.region ? `${detail.region} · ` : ''}{detail.country}</p>
         <h2 id="school-detail-heading">{detail.school_name}</h2>
-        <p>依主題深入整理；每一項資訊可用編號跳到頁尾來源。</p>
+        <p>依主題整理學校資訊；來源與原文集中在頁尾。</p>
       </header>
-      {(detail.linked_materials?.length ?? 0) > 0 && <p className="school-linked-materials-note">來源資料與原文已整理在頁尾「資料來源與原文」。</p>}
+      {(detail.linked_materials?.length ?? 0) > 0 && <p className="school-linked-materials-note">來源資料與原文集中在頁尾「資料來源與原文」。</p>}
       {homeRulesMissing && <section className="school-home-action" role="status">
         <strong>本校資格待核對：缺少本校甄選公告</strong>
         <p>「本校」是申請者所屬大學；需要該校的交換申請簡章才能核對申請資格。目前的偏好排序不代表符合資格。</p>
@@ -468,74 +424,56 @@ export function SchoolDetail({ sessionId, schoolId, onBackToRanking, onSelectSch
         </li>)}</ul>
       </section> : null}
       <div className="school-detail-grid">
-        <TopicSection detail={detail} footerSources={footerSources} {...topics[0]} facts={topics[0].facts(detail)} supplementalSummary={overviewSummary} />
+        <TopicSection detail={detail} {...topics[0]} facts={topics[0].facts(detail)} supplementalSummary={overviewSummary} />
         <section className="school-detail-section" aria-label="交換方案">
           <h3>交換方案</h3>
-          {hasChineseProgramSummary ? <p>{programSummary?.text} {programSummaryFacts.map((fact) =>
-            <span key={fact.id}>{sourceLink(detail.school_id, footerSources, fact)} </span>,
-          )}</p> : programFacts.length ? <p className="school-detail-summary-status"><strong>中文說明尚未完成</strong>：{summaryIssueMessage(detail, 'programs')}</p> : <p className="school-detail-unknown">尚無可核對的交換方案資料。</p>}
+          {hasProgramSummary ? <p>{programSummary?.text}</p> : programFacts.length ? <p className="school-detail-summary-status"><strong>中文說明尚未完成</strong>：{summaryIssueMessage(detail, 'programs')}</p> : <p className="school-detail-unknown">尚無可核對的交換方案資料。</p>}
           {detail.programs.length ? <div className="school-detail-program-list">{detail.programs.map((program) => <article className="school-detail-program" key={program.candidate_id}>
             <h4>{program.program || '交換方案'}</h4>
             <dl><div><dt>名額</dt><dd>{program.quota || '尚無資料'}</dd></div>
               <div><dt>語言條件</dt><dd>{program.language ? (
-                programSummary?.fact_ids.some((id) => detail.facts.some((fact) => fact.id === id && fact.source_id === `home-row:${program.source.document_id}:${program.source.page || 0}`))
-                  ? '詳見上方中文說明。' : '已找到 PDF 語言條件，中文說明暫時未完成。'
+                hasProgramSummary ? '詳見上方中文說明。' : '已找到 PDF 語言條件，中文說明暫時未完成。'
               ) : '尚無資料'}</dd></div></dl>
-            {(() => {
-              const number = sourceIndex(footerSources, { document_id: program.source.document_id, page_number: program.source.page }) + 1
-              const source = footerSources[number - 1]
-              return number > 0 && source ? <small>來源 <a href={`#${schoolSourceAnchor(detail.school_id, source.source_id)}`} aria-label={`查看來源 ${number}`}>[{number}]</a></small> : null
-            })()}
           </article>)}</div> : <p className="school-detail-unknown">目前沒有方案資料。</p>}
         </section>
-        {topics.slice(1, 3).map((topic) => <TopicSection key={topic.field} detail={detail} footerSources={footerSources} {...topic} facts={topic.facts(detail)} />)}
+        {topics.slice(1, 3).map((topic) => <TopicSection key={topic.field} detail={detail} {...topic} facts={topic.facts(detail)} />)}
         <section className="school-detail-section" aria-label="生活費"><h3>生活費</h3>
           {detail.school_cost ? <>
             {detail.school_cost.monthly_budget ? <p>{detail.school_cost.monthly_budget.status === 'comparable' ? '學生完整月預算' : '完整月預算參考'}：
               {detail.school_cost.monthly_budget.currency} {detail.school_cost.monthly_budget.lower}–{detail.school_cost.monthly_budget.upper}／月。
-              {detail.school_cost.monthly_budget.reason} {(() => {
-                const linked = detail.facts.find((fact) => fact.source_id === detail.school_cost?.monthly_budget?.source_id)
-                return linked ? sourceLink(detail.school_id, footerSources, linked) : null
-              })()}</p> : estimatedCost?.estimate_range ? <p>Step 4 模型預估（含住宿，非核對月費）：
+              {detail.school_cost.monthly_budget.reason}</p> : estimatedCost?.estimate_range ? <p>Step 4 模型預估（含住宿，非核對月費）：
                 {estimatedCost.estimate_range.unit} {estimatedCost.estimate_range.lower}–{estimatedCost.estimate_range.upper}／月。
                 {estimatedCost.estimate_uncertainty}</p>
                 : <p className="school-detail-unknown">尚無可比較的完整月生活費。{detail.school_cost.comparison_reason}</p>}
             {detail.school_cost.partial_prices.length > 0 && <><h4>已找到但不能合計的部分價格</h4>
               <ul>{detail.school_cost.partial_prices.map((price) => <li key={price.fact_id}>
                 {price.item}：{price.currency} {price.amount}{price.period ? `／${price.period}` : ''}
-                {(() => { const linked = detail.facts.find((fact) => fact.id === price.fact_id); return linked ? sourceLink(detail.school_id, footerSources, linked) : null })()}
               </li>)}</ul><p>部分價格不換算成完整月費，也不參與預算排名。</p></>}
             {detail.school_cost.city_index && <p>相對消費指標 {detail.school_cost.city_index.value}（{detail.school_cost.city_index.baseline}，
               {detail.school_cost.city_index.includes_rent ? '含房租' : '不含房租'}；{detail.school_cost.city_index.period}）。
-              此指標不是學生月花費。<a href={detail.school_cost.city_index.source_url} target="_blank" rel="noreferrer">指標來源</a></p>}
+              此指標不是學生月花費。</p>}
           </> : <>
-            {selectedCost?.monthly_range ? <><p>完整月費（原幣）：{selectedCost.monthly_range.currency} {selectedCost.monthly_range.lower}–{selectedCost.monthly_range.upper}／月 {sourceLink(detail.school_id, footerSources, selectedCost)}</p>
+            {selectedCost?.monthly_range ? <><p>完整月費（原幣）：{selectedCost.monthly_range.currency} {selectedCost.monthly_range.lower}–{selectedCost.monthly_range.upper}／月</p>
               {selectedCost.monthly_range.lower_twd === null && <p>跨幣別預算比較仍未知：{selectedCost.estimate?.unknown_reason ?? '缺少可核對的匯率或日期。'}</p>}</>
               : estimatedCost?.estimate_range ? <p>Step 4 模型預估（含住宿，非核對月費）：
                 {estimatedCost.estimate_range.unit} {estimatedCost.estimate_range.lower}–{estimatedCost.estimate_range.upper}／月。
                 {estimatedCost.estimate_uncertainty}</p>
               : <p className="school-detail-unknown">尚無可比較的完整月生活費。</p>}
             {partialCosts.length > 0 && <><h4>已找到但不能合計的部分價格</h4><ul>{partialCosts.map((fact) => <li key={fact.id}>
-              {fact.value} {sourceLink(detail.school_id, footerSources, fact)}<p>{fact.unknown_reason}{fact.status === 'stale' ? ' 資料年度未明或已過期，僅供參考。' : ''}</p>
+              {fact.value}<p>{fact.unknown_reason}{fact.status === 'stale' ? ' 資料年度未明或已過期，僅供參考。' : ''}</p>
             </li>)}</ul><p>上述數字不會換算成完整月費，也不參與預算排名。</p></>}
           </>}
         </section>
-        {topics.slice(3).map((topic) => <TopicSection key={topic.field} detail={detail} footerSources={footerSources} {...topic} facts={topic.facts(detail)} />)}
+        {topics.slice(3).map((topic) => <TopicSection key={topic.field} detail={detail} {...topic} facts={topic.facts(detail)} />)}
       </div>
       {detail.research_progress.status === 'partial' && <p className="school-detail-missing">部分主題仍缺少可核對資料；各主題已逐項標示。</p>}
       <section className="school-questions" aria-labelledby="school-question-heading">
         <h3 id="school-question-heading">和 {detail.school_name} 的研究 Agent 對話</h3>
         <p>每次回答都重新檢索這所學校的來源；無法核對時會標示「證據不足」。</p>
         <div className="school-chat-log" role="log" aria-live="polite">{messages.length ? messages.map((message) => <article key={message.id} className={`school-chat-message school-chat-${message.role}`}>
-          <strong>{message.role === 'user' ? '你' : '研究 Agent'}</strong><p>{message.text}</p>
+          <strong>{message.role === 'user' ? '你' : '研究 Agent'}</strong>
+          <p>{message.role === 'assistant' ? withoutInlineCitationMarkers(message.text) : message.text}</p>
           {message.insufficient_evidence && <span>證據不足</span>}
-          {message.citations?.length ? <ul>{message.citations.map((citation) => {
-            const number = referenceForCitation(footerSources, citation)
-            const target = footerSources[number - 1]
-            return <li key={citation.evidence_id}>{number > 0 && target
-              ? <a href={'#' + schoolSourceAnchor(detail.school_id, target.source_id)} aria-label={`來源 [${number}]`}>[{number}]</a>
-              : <span>[{number || citation.label}]</span>}</li>
-          })}</ul> : null}
         </article>) : <p>可先問課程、住宿、生活費或交換方案。</p>}</div>
         <form onSubmit={(event) => void submitQuestion(event)}><label htmlFor="school-question">訊息</label>
           <textarea id="school-question" value={question} maxLength={2000} onChange={(event) => setQuestion(event.currentTarget.value)} placeholder="例如：住宿有哪些選擇？" />

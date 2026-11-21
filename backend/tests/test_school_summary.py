@@ -304,32 +304,34 @@ def test_detail_summary_accepts_cited_chinese_text_with_many_english_names(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("section_field", "fact_ids"),
-    [
-        ("overview", []),
-        ("overview", ["missing-fact"]),
-        ("housing", ["overview-fact"]),
-    ],
+    "fact_ids",
+    [pytest.param(None, id="absent"), pytest.param(["missing-fact"], id="unknown"),
+     pytest.param(["overview-fact"], id="cross-field")],
 )
-def test_detail_summary_rejects_empty_or_invalid_citations(tmp_path, section_field, fact_ids):
+def test_detail_summary_accepts_fact_bearing_topic_with_missing_or_mismatched_citations(
+    tmp_path, fact_ids,
+):
     store = SchoolStore(tmp_path / "app.sqlite")
     overview = fact("overview", "The university has a central library.").model_copy(update={"id": "overview-fact"})
     housing = fact("housing", "Student accommodation is available.").model_copy(update={"id": "housing-fact"})
 
     class DetailGenerator:
         def summarize_detail(self, _school_name, _facts):
-            return {"sections": [{
-                "field": section_field,
-                "text": "整體環境舒適，日常活動便利，適合安排學習生活。",
-                "fact_ids": fact_ids,
-            }]}
+            section = {
+                "field": "housing",
+                "text": "學校附近有學生住宿選擇，適合安排交換期間居住。",
+            }
+            if fact_ids is not None:
+                section["fact_ids"] = fact_ids
+            return {"sections": [section]}
 
     result = SchoolSummaryService(store, generator=DetailGenerator()).summarize_detail(
         "FRA:example", "Example University", [overview, housing]
     )
 
-    assert result.status != "ready"
-    assert result.sections == {}
+    assert result.status == "ready"
+    assert result.sections["housing"].text == "學校附近有學生住宿選擇，適合安排交換期間居住。"
+    assert result.sections["housing"].fact_ids == []
 
 
 def test_detail_summary_without_facts_does_not_call_generator(tmp_path):

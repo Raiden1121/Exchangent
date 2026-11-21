@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -28,7 +27,7 @@ from exangent.domain.school_information import (
     city_identity_key,
     verified_city,
 )
-from exangent.domain.school_summary import SchoolSummaryResult
+from exangent.domain.school_summary import DetailSummarySentence, SchoolSummaryResult
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.domain.sources import canonicalize_https_url
 from exangent.domain.student_budget import parse_monthly_total
@@ -114,7 +113,9 @@ class SchoolDetailService:
             introduction = next((sentence for sentence in (prior.sentences if prior and prior.status == "ready" else [])
                                  if sentence.fact_ids and set(sentence.fact_ids) <= overview_ids), None)
             if introduction is not None:
-                sections = {**(detail_summary.sections if detail_summary else {}), "overview": introduction}
+                sections = {**(detail_summary.sections if detail_summary else {}), "overview": DetailSummarySentence(
+                    text=introduction.text, fact_ids=introduction.fact_ids,
+                )}
                 detail_summary = (detail_summary.model_copy(update={"status": "ready", "sections": sections})
                                   if detail_summary else SchoolSummaryResult(
                                       status="ready", fingerprint=self.summary_service.fingerprint(all_facts),
@@ -271,12 +272,9 @@ class SchoolDetailService:
                 selected = usable or stale
                 summary = (detail["detail_summary"] or {}).get("sections", {}).get(field, {})
                 summary_text = str(summary.get("text") or "")
-                if selected and (not summary_text or len(summary_text) > 180
-                                 or not re.search(r"[\u3400-\u9fff]", summary_text)):
-                    summary_text = f"已找到{label}來源，中文說明暫時未完成；請查看來源。"
                 topic_rows[field] = {
                     "status": "available" if usable else "reference" if stale else "missing",
-                    "summary": summary_text if selected else None,
+                    "summary": summary_text if selected and summary_text else None,
                     "reason": None if usable else "資料年度未明或已過期，僅供參考。" if stale else f"尚無可核對的{label}資料。",
                     "source_ids": [selected["source_id"]] if selected else [],
                     "document_year": selected["document_year"] if selected else None,

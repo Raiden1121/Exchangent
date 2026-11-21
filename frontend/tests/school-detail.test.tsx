@@ -172,13 +172,17 @@ it('keeps unfinished comparison rows as status only, including rows not yet retu
   const selectedSchools = ['finished-school', 'running-school', 'stale-school', 'failed-school', 'waiting-school']
     .map((school_id) => ({ school_id, school_name: school_id }))
   render(<SchoolComparison comparison={comparison} selectedSchools={selectedSchools}
-    selectedSchoolId="running-school" onSelect={vi.fn()} onSourceSelect={vi.fn()} />)
+    selectedSchoolId="running-school" onSelect={vi.fn()} />)
 
   const table = screen.getByRole('table')
+  expect(within(table).getAllByRole('columnheader').map((item) => item.textContent)).toEqual([
+    '學校', '資格摘要', '課程', '住宿', '完整月預算', '交通', '學生支援',
+  ])
   expect(within(table).getAllByRole('row')).toHaveLength(6)
   expect(within(table).getByRole('row', { name: /finished-school/ }).textContent).toContain('Private course detail')
   for (const schoolId of ['running-school', 'stale-school', 'failed-school', 'waiting-school']) {
     const row = within(table).getByRole('row', { name: new RegExp(schoolId) })
+    expect(row.querySelectorAll('td')).toHaveLength(1)
     expect(row.textContent).not.toContain('Private course detail')
     expect(row.textContent).not.toContain('EUR 900')
     expect(row.textContent).not.toContain('本校條件初步符合')
@@ -189,15 +193,20 @@ it('keeps unfinished comparison rows as status only, including rows not yet retu
 it('shows the completed parts of a partial comparison row', () => {
   const comparison: SchoolComparisonResponse = { selection_version: 'selection-1', schools: [comparisonRow('partial-school', 'partial')] }
   render(<SchoolComparison comparison={comparison} selectedSchools={[{ school_id: 'partial-school', school_name: 'partial-school' }]}
-    selectedSchoolId="partial-school" onSelect={vi.fn()} onSourceSelect={vi.fn()} />)
+    selectedSchoolId="partial-school" onSelect={vi.fn()} />)
 
   const row = screen.getByRole('row', { name: /partial-school/ })
   expect(row.textContent).toContain('Private course detail')
-  expect(row.textContent).toContain('尚無住宿資料')
-  expect(within(row).getAllByRole('link', { name: '來源 [1]' }).length).toBeGreaterThan(0)
+  expect(row.textContent).toContain('尚無摘要')
+  expect(row.querySelectorAll('th, td')).toHaveLength(7)
+  expect(within(row).queryByRole('link')).toBeNull()
+  expect(row.textContent).not.toContain('已有資料')
+  expect(row.textContent).not.toContain('部分價格')
+  expect(row.textContent).not.toContain('相對指標')
+  expect(row.textContent).not.toContain('研究與資料新舊')
 })
 
-it('uses the merged PDF qualification as one preliminary result', async () => {
+it('shows PDF language and major checks as one concise qualification summary', async () => {
   mockApi({ 'school-1': detail() }, {}, { rankingSchools: [{
     school_id: 'school-1', home_status: 'unknown', preference_matches: [],
     school_list_fit: { status: 'met', source_title: '合作學校清單.pdf', source_page: 4, warnings: [], checks: [
@@ -208,12 +217,12 @@ it('uses the merged PDF qualification as one preliminary result', async () => {
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
 
   const row = await screen.findByRole('row', { name: /哥白尼大學/ })
-  await waitFor(() => expect(row.querySelectorAll('th, td')[1]?.textContent).toContain('本校資格初步符合'))
+  await waitFor(() => expect(row.querySelectorAll('th, td')[1]?.textContent).toContain('語言符合'))
   const qualification = row.querySelectorAll('th, td')[1]?.textContent ?? ''
-  expect(qualification).toContain('本校資格初步符合')
-  expect(qualification).toContain('語言：符合')
+  expect(qualification).toBe('語言符合・科系不限')
   expect(qualification).toContain('科系不限')
-  expect(qualification).not.toContain('本校資格待核對')
+  expect(qualification).not.toContain('本校資格初步符合')
+  expect(qualification).not.toContain('已有資料')
   expect(qualification).not.toContain('TOEIC 855')
 })
 
@@ -228,22 +237,22 @@ it('uses concise qualification labels for an unknown language check and an unres
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
 
   const row = await screen.findByRole('row', { name: /哥白尼大學/ })
-  await waitFor(() => expect(row.querySelectorAll('th, td')[1]?.textContent).toContain('本校資格待核對'))
+  await waitFor(() => expect(row.querySelectorAll('th, td')[1]?.textContent).toContain('語言待核對'))
   const qualification = row.querySelectorAll('th, td')[1]?.textContent ?? ''
-  expect(qualification).toContain('本校資格待核對')
-  expect(qualification).toContain('語言：待核對')
+  expect(qualification).toContain('語言待核對・科系不限')
   expect(qualification).toContain('科系不限')
+  expect(qualification).not.toContain('本校資格待核對')
   expect(qualification).not.toContain('本校條件初步符合')
   expect(qualification).not.toContain('需要人工檢查完整申請頁面')
 })
 
-it('falls back to the home-rule qualification when the school-list PDF check is absent', () => {
+it('shows a short placeholder when qualification checks are unavailable', () => {
   const comparison: SchoolComparisonResponse = { selection_version: 'selection-1', schools: [comparisonRow('fallback-school', 'complete')] }
   render(<SchoolComparison comparison={comparison} selectedSchools={[{ school_id: 'fallback-school', school_name: 'fallback-school' }]}
-    selectedSchoolId="fallback-school" onSelect={vi.fn()} onSourceSelect={vi.fn()} />)
+    selectedSchoolId="fallback-school" onSelect={vi.fn()} />)
 
   const row = screen.getByRole('row', { name: /fallback-school/ })
-  expect(row.querySelectorAll('th, td')[1]?.textContent).toBe('本校條件初步符合')
+  expect(row.querySelectorAll('th, td')[1]?.textContent).toBe('尚無資格摘要')
 })
 
 it('replaces the duplicate home notice when a school-list result is available', async () => {
@@ -322,23 +331,14 @@ it('does not reveal a completed detail before confirming the current school sele
   expect(await screen.findByRole('region', { name: '學校介紹' })).toBeTruthy()
 })
 
-it('keeps the target source jump when switching to another researched school', async () => {
-  const scroll = vi.fn()
-  const originalScroll = HTMLElement.prototype.scrollIntoView
-  HTMLElement.prototype.scrollIntoView = scroll
-  try {
-    const onSelect = vi.fn()
-    mockApi({ 'school-1': detail(), 'school-2': detail('school-2') })
-    const view = render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
-    const row = within(await screen.findByRole('table')).getByRole('row', { name: /第二所大學/ })
-    await userEvent.click(within(row).getByRole('link', { name: '來源 [1]' }))
-    expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
-    view.rerender(<SchoolDetail sessionId="session-1" schoolId="school-2" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
-    await screen.findByRole('region', { name: '資料來源' })
-    await waitFor(() => expect(scroll).toHaveBeenCalled())
-  } finally {
-    HTMLElement.prototype.scrollIntoView = originalScroll
-  }
+it('selects another researched school from the comparison without inline source links', async () => {
+  const onSelect = vi.fn()
+  mockApi({ 'school-1': detail(), 'school-2': detail('school-2') })
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
+  const row = within(await screen.findByRole('table')).getByRole('row', { name: /第二所大學/ })
+  expect(within(row).queryByRole('link')).toBeNull()
+  await userEvent.click(within(row).getByRole('button', { name: '第二所大學' }))
+  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
 })
 
 it('lets a new school ask while an old school response is still pending', async () => {
@@ -446,7 +446,7 @@ it('batch starts selected schools, shows a single home notice and a footer sourc
   expect(screen.getAllByText(/本校資格待核對：缺少本校甄選公告/)).toHaveLength(1)
   expect(screen.getByText(/申請者所屬大學/)).toBeTruthy()
   expect(screen.getByRole('region', { name: '交換方案' }).textContent).not.toContain('待補本校甄選公告')
-  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')?.getAttribute('href')).toBe('#school-source-school-1-source-overview')
+  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')).toBeNull()
   expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('University official page')
   expect(screen.getByRole('region', { name: /研究 Agent 對話/ }).compareDocumentPosition(screen.getByRole('region', { name: '資料來源' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(calls.filter((call) => call.url.endsWith('/research-batch'))).toHaveLength(1)
@@ -468,7 +468,7 @@ it('keeps source text in the footer and shows Chinese status when no topic summa
   expect(within(screen.getByRole('region', { name: '資料來源' })).getByText(/This university offers a broad range/)).toBeTruthy()
 })
 
-it('keeps PDF language conditions concise in the program and puts the original in the footer', async () => {
+it('shows the program summary and keeps its source only in the footer', async () => {
   const programs = fact('programs', 'Minimum B1 French, B2 recommended.', { id: 'program-fact', source_id: 'home-row:document-1:4', source_type: 'school_material' })
   const current = detail('school-1', {
     facts: [fact('overview', '哥白尼大學。'), programs],
@@ -483,19 +483,20 @@ it('keeps PDF language conditions concise in the program and puts the original i
   const section = await screen.findByRole('region', { name: '交換方案' })
   expect(section.textContent).toContain('交換方案的法語條件至少為 B1')
   expect(section.textContent).not.toContain('Minimum of B1 level of French')
+  expect(section.querySelector('a')).toBeNull()
   expect(section.querySelector('.school-topic-originals')).toBeNull()
   expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('Minimum of B1 level of French, B2 and above recommended.')
 })
 
-it('shows cited LLM summaries that contain English exam names', async () => {
+it('shows LLM summaries based on topic facts even when citation IDs do not map', async () => {
   const text = 'IELTS、TOEFL iBT、TOEIC、Cambridge English Advanced、Duolingo English Test 均是英語檢定選項。'
   const overview = fact('overview', 'The university provides guidance about language tests.', { id: 'overview-fact' })
   const programs = fact('programs', 'IELTS, TOEFL iBT, TOEIC, Cambridge English Advanced and Duolingo English Test.', { id: 'program-fact' })
   mockApi({ 'school-1': detail('school-1', {
     facts: [overview, programs], overview: [overview],
     detail_summary: { status: 'ready', fingerprint: 'summary-english-names', sections: {
-      overview: { text, fact_ids: [overview.id] },
-      programs: { text, fact_ids: [programs.id] },
+      overview: { text, fact_ids: ['stale-overview-id'] },
+      programs: { text, fact_ids: ['stale-program-id'] },
     }, missing_fields: [] },
   }) })
 
@@ -503,6 +504,8 @@ it('shows cited LLM summaries that contain English exam names', async () => {
 
   expect((await screen.findByRole('region', { name: '學校介紹' })).textContent).toContain(text)
   expect(screen.getByRole('region', { name: '交換方案' }).textContent).toContain(text)
+  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')).toBeNull()
+  expect(screen.getByRole('region', { name: '交換方案' }).querySelector('a')).toBeNull()
 })
 
 it('collects linked uploads and deduplicated conversation citations in the footer', async () => {
@@ -521,19 +524,13 @@ it('collects linked uploads and deduplicated conversation citations in the foote
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
 
   const log = await screen.findByRole('log')
-  const citations = within(log).getAllByRole('link', { name: /來源 \[\d+\]/ })
-  expect(citations).toHaveLength(3)
-  expect(citations[0].textContent).toBe('[4]')
-  expect(citations[1].textContent).toBe('[4]')
-  expect(citations[0].getAttribute('href')).toBe('#school-source-school-1-chat-source')
-  expect(citations[1].getAttribute('href')).toBe(citations[0].getAttribute('href'))
-  expect(citations[2].textContent).toBe('[5]')
-  expect(citations[2].getAttribute('href')).toContain('school-source-school-1-conversation-answer-1-2')
+  expect(within(log).queryByRole('link')).toBeNull()
+  expect(log.textContent).not.toMatch(/\[\d+\]/)
   expect(log.textContent).not.toContain('Chat source title')
   expect(log.textContent).not.toContain('Citation without source ID')
 
   expect(screen.queryByRole('region', { name: '已對應的上傳學校資料' })).toBeNull()
-  expect(screen.getByText(/來源資料與原文已整理在頁尾/)).toBeTruthy()
+  expect(screen.getByText(/來源資料與原文集中在頁尾/)).toBeTruthy()
   const footer = screen.getByRole('region', { name: '資料來源' })
   expect(footer.textContent).toContain('已上傳交換清單.pdf')
   expect(footer.textContent).toContain('TOEIC 800 以上可申請。')
@@ -542,6 +539,20 @@ it('collects linked uploads and deduplicated conversation citations in the foote
   expect(footer.textContent).toContain('The university welcomes exchange students in autumn.')
   expect(footer.textContent).toContain('Citation without source ID')
   expect(footer.textContent).toContain('This citation still belongs in the footer.')
+})
+
+it('preserves bracketed numbers in user messages while hiding assistant citation markers', async () => {
+  const histories = { 'school-1': [
+    { id: 'question', role: 'user', text: '請解釋表格 [2026] 的條件。', created_at: '2026-11-17T00:00:00Z' },
+    { id: 'answer', role: 'assistant', text: '英語門檻為 B2 [1]。', created_at: '2026-11-17T00:00:01Z' },
+  ] }
+  mockApi({ 'school-1': detail() }, histories)
+  render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
+
+  const log = await screen.findByRole('log')
+  expect(log.textContent).toContain('請解釋表格 [2026] 的條件。')
+  expect(log.textContent).toContain('英語門檻為 B2。')
+  expect(log.textContent).not.toContain('B2 [1]')
 })
 
 it('shows incomplete Toruń price and explains why it cannot be compared', async () => {
@@ -572,6 +583,12 @@ it('shows structured prices and a relative index without dumping long prose into
   expect(living.textContent).toContain('PLN 1931.52')
   expect(living.textContent).toContain('相對消費指標 42.5')
   expect(living.textContent).not.toContain('Insurance and gym activities')
+  expect(living.querySelector('a')).toBeNull()
+
+  const footer = screen.getByRole('region', { name: '資料來源' })
+  expect(footer.textContent).toContain('fixture 生活成本指標')
+  expect(footer.textContent).toContain('查閱日期：2026-11-17')
+  expect([...footer.querySelectorAll('a')].some((link) => link.href === 'https://licensed.example.org/torun')).toBe(true)
 })
 
 it('keeps cross-currency budget comparison unknown when the exchange rate is missing', async () => {
@@ -600,20 +617,22 @@ it('keeps school conversation history separate when switching schools', async ()
   const question = screen.getByLabelText('訊息')
   await userEvent.type(question, '課程呢？')
   await userEvent.click(screen.getByRole('button', { name: '傳送訊息' }))
-  expect(await screen.findByText('已核對該校資料。[1]')).toBeTruthy()
+  expect(await screen.findByText('已核對該校資料。')).toBeTruthy()
   const sent = calls.find((call) => call.method === 'POST' && call.url.endsWith('/schools/school-2/messages'))
   expect(sent?.body).toEqual({ question: '課程呢？' })
-  expect(within(screen.getByRole('log')).getByRole('link', { name: '來源 [1]' }).getAttribute('href')).toBe('#school-source-school-2-source-overview')
+  expect(within(screen.getByRole('log')).queryByRole('link')).toBeNull()
 })
 
-it('puts a five-school comparison before details with school-scoped source anchors', async () => {
+it('puts a concise seven-column comparison before details without inline source anchors', async () => {
   const onSelect = vi.fn()
   mockApi({ 'school-1': detail(), 'school-2': detail('school-2') })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} onSelectSchool={onSelect} />)
   const table = await screen.findByRole('table')
   expect(within(table).getAllByRole('row')).toHaveLength(3)
   expect(within(table).getByRole('columnheader', { name: '住宿' })).toBeTruthy()
-  expect(within(table).getByRole('columnheader', { name: '研究與資料新舊' })).toBeTruthy()
+  expect(within(table).getAllByRole('columnheader').map((item) => item.textContent)).toEqual([
+    '學校', '資格摘要', '課程', '住宿', '完整月預算', '交通', '學生支援',
+  ])
   expect(screen.getByRole('region', { name: '已選學校比較表，手機可左右捲動' }).getAttribute('tabindex')).toBe('0')
   expect(table.compareDocumentPosition(screen.getByRole('heading', { name: '哥白尼大學', level: 2 })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   const secondRow = within(table).getByRole('row', { name: /第二所大學/ })
@@ -623,10 +642,8 @@ it('puts a five-school comparison before details with school-scoped source ancho
   expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
   await userEvent.keyboard(' ')
   expect(onSelect).toHaveBeenCalledTimes(2)
-  const link = within(secondRow).getByRole('link', { name: '來源 [1]' })
-  expect(link.getAttribute('href')).toBe('#school-source-school-2-source-overview')
-  await userEvent.click(link)
-  expect(onSelect).toHaveBeenCalledWith({ schoolId: 'school-2', schoolName: '第二所大學' })
+  expect(within(secondRow).queryByRole('link')).toBeNull()
+  expect(screen.getByText('依主題整理學校資訊；來源與原文集中在頁尾。')).toBeTruthy()
 })
 
 it('shows each missing topic plainly without exposing internal source errors', async () => {

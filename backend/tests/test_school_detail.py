@@ -753,14 +753,14 @@ def test_school_question_citations_are_limited_to_the_requested_identity(tmp_pat
         detail_service,
         answer_generator=lambda _question, evidence: {
             "claims": [{
-                "text": evidence[0]["excerpt"],
+                "text": "里爾大學有機器人社團。",
                 "evidence_ids": [evidence[0]["evidence_id"]],
             }]
         },
     ).answer(session_id, school_identity_key(candidates[0]), "學生有什麼社團？")
 
     assert answer["insufficient_evidence"] is False
-    assert "robotics club" in answer["answer"]
+    assert "機器人社團" in answer["answer"]
     assert "alpine club" not in str(answer["citations"])
 
 
@@ -1195,9 +1195,47 @@ def test_comparison_uses_only_started_shortlist_and_tracks_evidence_version(tmp_
     after = service.get_comparison(session_id)
     assert after["schools"][0]["topics"]["courses"]["status"] == "available"
     assert after["schools"][0]["topics"]["courses"]["source_ids"] == ["new-course"]
-    assert after["schools"][0]["topics"]["courses"]["summary"] == "已找到課程來源，中文說明暫時未完成；請查看來源。"
+    assert after["schools"][0]["topics"]["courses"]["summary"] is None
     assert after["schools"][0]["data_version"] != original_version
     assert after["schools"][1]["data_version"] == before["schools"][1]["data_version"]
+
+
+def test_comparison_keeps_long_fact_backed_topic_summary(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    school_store.create_detail_research_job(session_id, school_id, "version-v1", {"status": "queued"})
+    identity = make_school_identity("France", candidates[0].name)
+    summary_text = "該校提供工程、設計、商業與資訊科技課程，並提供跨領域課程供交換學生依學習計畫選修。" * 5
+    assert 180 < len(summary_text) <= 240
+    source = SchoolSource(
+        source_id="long-course-summary", source_type="general_web", school_id=identity.identity_key,
+        school_name=candidates[0].name, country="France", title="Course guide",
+        url="https://lille.example.edu/courses", content_hash="e" * 64,
+        observed_at=date(2026, 11, 17), document_year="2026",
+    )
+    course_fact = SchoolFact(
+        id="long-course-fact", school_id=identity.identity_key, field="courses",
+        value=summary_text, excerpt=summary_text, source_id=source.source_id,
+        source_type="general_web", source_title=source.title, source_url=source.url,
+        content_hash=source.content_hash or "", observed_at=date(2026, 11, 17), document_year="2026",
+    )
+    school_store.save_school_information(source, [course_fact])
+
+    class Generator:
+        def summarize_detail(self, _school_name, facts):
+            return {"sections": [{"field": "courses", "text": summary_text,
+                                  "fact_ids": [next(item.id for item in facts if item.field == "courses")]}]}
+
+    summary_service = SchoolSummaryService(school_store, generator=Generator())
+    summary_service.summarize_detail(school_id, candidates[0].name, [course_fact])
+    comparison = SchoolDetailService(
+        store, school_store, researcher=EmptyResearcher(), summary_service=summary_service,
+    ).get_comparison(session_id)
+
+    assert comparison["schools"][0]["topics"]["courses"]["summary"] == summary_text
 
 
 def test_detail_research_version_changes_with_search_or_summary_pipeline(tmp_path, monkeypatch):

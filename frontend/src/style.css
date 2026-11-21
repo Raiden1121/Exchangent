@@ -564,7 +564,7 @@ a:hover { color: #0c405f; }
 .school-research-event-running .school-research-event-status { background: #fff0e5; color: #a2491b; }
 .school-research-event-failed .school-research-event-status, .school-research-event-missing .school-research-event-status { background: #fff3e1; color: #865509; }
 .school-research-event-complete .school-research-event-status { background: #dff4eb; color: #14634e; }
-.school-comparison-pending { color: #5d7081; background: #f7f9fb; }
+.school-comparison-pending { color: #5d7081; background: #f7f9fb; vertical-align: middle !important; }
 .school-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 14px; min-width: 0; }
 .school-detail-section, .school-questions { display: grid; gap: 10px; min-width: 0; padding: 15px; border: 1px solid #d7deea; border-radius: 13px; background: white; overflow-wrap: anywhere; }
 .school-detail-section h3, .school-questions h3 { margin: 0; }
@@ -647,9 +647,9 @@ a:hover { color: #0c405f; }
 .school-comparison-scroll-hint { margin: 0; color: #446276; font-size: .88rem; }
 .school-comparison-scroll { max-width: 100%; overflow-x: auto; border: 1px solid #cbdce5; border-radius: 10px; background: #fff; }
 .school-comparison-scroll:focus-visible { outline: 3px solid #de793d; outline-offset: 3px; }
-.school-comparison table { width: 100%; min-width: 1480px; border-collapse: collapse; table-layout: fixed; font-size: .85rem; }
-.school-comparison th, .school-comparison td { width: 135px; padding: 11px; border-bottom: 1px solid #e2e9ee; border-right: 1px solid #e8eef1; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-.school-comparison th:first-child { width: 170px; }
+.school-comparison table { width: 100%; min-width: 1080px; border-collapse: collapse; table-layout: fixed; font-size: .85rem; }
+.school-comparison th, .school-comparison td { width: 145px; padding: 11px; border-bottom: 1px solid #e2e9ee; border-right: 1px solid #e8eef1; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.school-comparison th:first-child { width: 155px; }
 .school-comparison thead th { position: sticky; top: 0; background: #eaf3f6; color: #183f58; }
 .school-comparison tbody tr:last-child > * { border-bottom: 0; }
 .workflow-main .school-comparison tbody th button:not(.step-link) { min-height: 0; padding: 0; border: 0; background: none; color: #155a7d; font-weight: 800; text-align: left; text-decoration: underline; cursor: pointer; }
@@ -658,7 +658,6 @@ a:hover { color: #0c405f; }
 .school-comparison tbody th small, .school-comparison td span, .school-comparison td small { display: block; margin-top: 6px; }
 .school-comparison td span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.45; }
 .school-comparison td small { color: #5b6b7b; }
-.school-comparison td a { display: inline-block; margin: 6px 6px 0 0; }
 .school-detail-topic { line-height: 1.7; }
 .school-detail-topic a, .school-detail-section a { font-weight: 750; }
 .school-source-list { display: grid; gap: 12px; padding: 20px; border: 1px solid #ccdbe4; border-radius: 13px; background: #fff; }

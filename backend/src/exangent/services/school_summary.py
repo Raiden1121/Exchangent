@@ -10,6 +10,7 @@ from exangent.adapters.school_store import SchoolStore
 from exangent.domain.school_information import SchoolFact
 from exangent.domain.school_summary import (
     DetailSummarySection,
+    DetailSummarySentence,
     SchoolDetailSummaryDraft,
     SchoolSummaryDraft,
     SchoolSummaryGenerationError,
@@ -18,7 +19,7 @@ from exangent.domain.school_summary import (
 )
 
 SUMMARY_VERSION = 3
-DETAIL_SUMMARY_VERSION = 8
+DETAIL_SUMMARY_VERSION = 9
 _FIELDS = {
     "overview": "學校介紹", "programs": "交換方案", "courses": "課程", "housing": "住宿",
     "living_cost": "生活費", "transport": "交通", "student_life": "學生生活",
@@ -171,18 +172,19 @@ class SchoolSummaryService:
                 (self.generator or self._default_generator()).summarize_detail(school_name, selected)
             )
             by_id = {fact.id: fact for fact in selected}
-            sections: dict[str, SummarySentence] = {}
+            sections: dict[str, DetailSummarySentence] = {}
             rejected_fields: set[str] = set()
             for section in draft.sections:
                 if section.field not in _FIELDS or section.field in sections:
                     continue
-                if any(by_id.get(fact_id) is None or by_id[fact_id].field != section.field
-                       for fact_id in section.fact_ids):
-                    rejected_fields.add(section.field)
-                    continue
-                if self._detail_sentence_supported(section, by_id):
-                    sections[section.field] = SummarySentence(
-                        text=section.text, fact_ids=section.fact_ids
+                field_facts = [fact for fact in selected if fact.field == section.field]
+                if field_facts and self._detail_sentence_supported(section):
+                    supported_ids = [
+                        fact_id for fact_id in section.fact_ids
+                        if fact_id in by_id and by_id[fact_id].field == section.field
+                    ]
+                    sections[section.field] = DetailSummarySentence(
+                        text=section.text, fact_ids=supported_ids
                     )
                 else:
                     rejected_fields.add(section.field)
@@ -245,18 +247,10 @@ class SchoolSummaryService:
     @staticmethod
     def _detail_sentence_supported(
         section: DetailSummarySection,
-        by_id: dict[str, SchoolFact],
     ) -> bool:
         text = section.text.strip()
         chinese_count = len(re.findall(r"[\u4e00-\u9fff]", text))
-        if chinese_count < 4 or _FORBIDDEN_CLAIMS.search(text):
-            return False
-        if not section.fact_ids or any(
-            fact_id not in by_id or by_id[fact_id].field != section.field
-            for fact_id in section.fact_ids
-        ):
-            return False
-        return True
+        return chinese_count >= 4 and not _FORBIDDEN_CLAIMS.search(text)
 
     @staticmethod
     def _default_generator():

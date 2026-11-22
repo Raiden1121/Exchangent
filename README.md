@@ -28,6 +28,8 @@ Step 4 會顯示研究進度，但等整批已選學校都完成後才呈現學�
 
 前端負責五步驟的操作、進度與結果呈現；FastAPI 協調文件處理、搜尋、摘要和排序。工作階段與研究結果保存在本機 SQLite，上傳 PDF 原檔另存於本機。啟用 Azure 整合後，文件分析、偏好處理、公開網頁搜尋、向量與 LLM 摘要會依各服務分工處理。
 
+[查看 Step 1–5 技術架構與資料流互動圖](docs/diagrams/exangent-ai-technology-guide.html)
+
 [開啟互動式系統架構圖](docs/diagrams/exangent-system-architecture.html)
 
 ## 本機需求與啟動

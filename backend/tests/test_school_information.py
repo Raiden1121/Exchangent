@@ -59,6 +59,57 @@ class FakePageReader:
         return self.result
 
 
+def test_acronym_school_official_domain_accepts_cited_campus_city(tmp_path):
+    """ECE's official exchange page uses its brand rather than the PDF's full name."""
+    domain, services, store_module = _components()
+    url = "https://www.ece.fr/en/study-in-france-at-ece-exchange-programme/"
+    excerpt = "All incoming exchange students are welcomed exclusively at our Paris campus."
+    reader = FakePageReader({
+        "final_url": url,
+        "title": "ECE Exchange Program: Study in France",
+        "text": f"ECE welcomes exchange students in France. {excerpt}",
+    })
+    extractor = FakeExtractor([{"field": "campus_city", "value": "Paris", "excerpt": excerpt}])
+    store = store_module.SchoolStore(tmp_path / "school.sqlite")
+    service = services.SchoolInformationService(store, page_reader=reader,
+                                                extractor=extractor, today=date(2026, 11, 30))
+    source = domain.SchoolSource(
+        source_type="general_web", school_id="FRA:ece巴黎工程學院",
+        school_name="ECE巴黎工程學院", country="法國 France",
+        aliases=["ECE巴黎工程學院", "ECE Ecole d'Ingenieurs"], url=url,
+    )
+
+    facts = service.extract_school_facts(source.school_id, source)
+
+    assert [(fact.field, fact.value, fact.excerpt, fact.source_url) for fact in facts] == [
+        ("campus_city", "Paris", excerpt, url),
+    ]
+
+
+def test_acronym_school_rejects_same_brand_text_on_unrelated_domain(tmp_path):
+    domain, services, store_module = _components()
+    url = "https://www.other-school.fr/ece-exchange/"
+    reader = FakePageReader({
+        "final_url": url,
+        "title": "ECE Exchange Program: Study in France",
+        "text": "ECE welcomes exchange students in France. Our Paris campus is open.",
+    })
+    extractor = FakeExtractor([{"field": "campus_city", "value": "Paris",
+                                "excerpt": "Our Paris campus is open."}])
+    service = services.SchoolInformationService(
+        store_module.SchoolStore(tmp_path / "school.sqlite"), page_reader=reader,
+        extractor=extractor, today=date(2026, 11, 30),
+    )
+    source = domain.SchoolSource(
+        source_type="general_web", school_id="FRA:ece巴黎工程學院",
+        school_name="ECE巴黎工程學院", country="法國 France",
+        aliases=["ECE巴黎工程學院", "ECE Ecole d'Ingenieurs"], url=url,
+    )
+
+    assert service.extract_school_facts(source.school_id, source) == []
+    assert extractor.calls == []
+
+
 @pytest.mark.parametrize(("city", "country", "amount", "currency"), [
     ("Munich", "Germany", "1100", "EUR"),
     ("Prague", "Czech Republic", "22000", "CZK"),

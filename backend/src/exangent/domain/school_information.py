@@ -104,6 +104,7 @@ class SchoolFact(BaseModel):
     field: str
     value: str
     excerpt: str
+    excerpt_zh_hant: str | None = None
     source_id: str
     source_type: SchoolSourceType
     source_title: str

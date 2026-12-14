@@ -34,7 +34,12 @@ from exangent.domain.ranking import (
     normalize_preference_value,
     parse_budget_preference,
 )
-from exangent.domain.school_cost import SchoolCostSummary, summarize_school_costs
+from exangent.domain.school_cost import (
+    CityMonthlyTotal,
+    SchoolCostSummary,
+    city_monthly_total,
+    summarize_school_costs,
+)
 from exangent.domain.school_identity import country_code_for_label, make_school_identity
 from exangent.domain.school_information import (
     SchoolFact,
@@ -84,6 +89,7 @@ class RankingCitation(BaseModel):
     ]
     title: str
     excerpt: str
+    excerpt_zh_hant: str | None = None
     url: str | None = None
     page: int | None = None
     observed_at: date | None = None
@@ -231,6 +237,7 @@ class RankedSchool(BaseModel):
     school_name: str
     country: str
     city: str | None = None
+    monthly_living_total: CityMonthlyTotal | None = None
     monthly_cost: MonthlyCostCard | None = None
     school_cost: SchoolCostSummary = Field(default_factory=lambda: SchoolCostSummary(comparison_reason="尚未找到可核對的生活費數字。"))
     cost_evidence: CostEvidence = Field(default_factory=lambda: CostEvidence(status="missing", reason="尚未找到可核對的生活費數字。"))
@@ -415,6 +422,9 @@ def _apply_model_estimates(
                          for topic in facts.preference_topics for item in topic.evidence}
         for preference in preferences:
             estimate = estimates.get(preference.id)
+            intent = next((topic.intent for topic in facts.preference_topics
+                           if topic.intent.preference_id == preference.id), None)
+            metric = intent.metric if intent else None
             if estimate is None:
                 estimate = PreferenceEstimate(
                     school_id=program.school_key, preference_id=preference.id,
@@ -427,6 +437,7 @@ def _apply_model_estimates(
                     citations.append(RankingCitation(
                         source_id=fact.source_id, source_type=fact.source_type,
                         title=fact.source_title, excerpt=quote.excerpt,
+                        excerpt_zh_hant=fact.excerpt_zh_hant if fact.excerpt == quote.excerpt else None,
                         url=fact.source_url, page=fact.source_page,
                         observed_at=fact.observed_at, document_year=fact.document_year,
                         content_hash=fact.content_hash,
@@ -437,6 +448,8 @@ def _apply_model_estimates(
                         source_id=topic_source.source_id,
                         source_type="city_web" if topic_metric == "city_price_index" else "general_web",
                         title=topic_source.source_title, excerpt=quote.excerpt,
+                        excerpt_zh_hant=(topic_source.excerpt_zh_hant
+                                         if topic_source.excerpt == quote.excerpt else None),
                         url=topic_source.source_url, page=topic_source.source_page,
                         observed_at=topic_source.observed_at,
                         document_year=topic_source.document_year,
@@ -449,6 +462,7 @@ def _apply_model_estimates(
                         "matched" if estimate.score >= 0.5 else "not_matched"),
                 explanation=detail or "此偏好暫無可用估計。",
                 citations=citations, contribution=estimate.score,
+                metric=metric,
                 estimate_basis=estimate.basis, estimate_value=estimate.value,
                 estimate_uncertainty=estimate.uncertainty,
                 estimate_range=estimate.estimate_range,
@@ -867,12 +881,22 @@ def _rank_school(
         list(facts.values()), None, date.today(), source_program.city_index,
     )
     monthly_cost = _card_monthly_cost(list(facts.values()), school_cost)
+    budget_estimate = next((match for match in winner.preference_matches
+                            if (match.metric in {"monthly_student_budget", "city_price_index"}
+                                or match.key == "budget")
+                            and match.estimate_range is not None), None)
+    display_cost = city_monthly_total(
+        winner.candidate.country, source_program.city, list(facts.values()), as_of=date.today(),
+        estimate_range=budget_estimate.estimate_range if budget_estimate else None,
+        estimate_basis=budget_estimate.estimate_basis if budget_estimate else None,
+    )
     return RankedSchool(
         school_id=school_key,
         school_key=school_key,
         school_name=winner.candidate.name or winner.candidate.id,
         country=winner.candidate.country,
         city=source_program.city,
+        monthly_living_total=display_cost,
         monthly_cost=monthly_cost,
         school_cost=school_cost,
         cost_evidence=describe_cost_evidence(list(facts.values()), school_cost),
@@ -1237,6 +1261,7 @@ def _fact_citation(fact: SchoolFact, sources: list[SchoolSource]) -> RankingCita
         source_type=fact.source_type,
         title=source.title if source and source.title else fact.source_title,
         excerpt=fact.excerpt,
+        excerpt_zh_hant=fact.excerpt_zh_hant,
         url=fact.source_url or (source.url if source else None),
         page=fact.source_page or (source.page_number if source else None),
         observed_at=fact.observed_at or (source.observed_at if source else None),

@@ -11,6 +11,7 @@ import {
   loadAdvisorState,
   patchAdvisorFacts,
   previewLanguageTest,
+  changeAdvisorPreferenceItem,
   removeAdvisorPreference,
   submitAdvisorTurn,
   type AdvisorResponse,
@@ -307,6 +308,26 @@ export default function App() {
     return true
   }
 
+  async function changePreferenceItem(
+    itemId: string, action: 'remove_factor' | 'remove_pending' | 'accept_pending' | 'focus_pending',
+  ): Promise<boolean> {
+    if (!sessionId || !advisorState) return false
+    const requestEpoch = sessionEpoch.current
+    setBusyAction('preference')
+    setTurnError(null)
+    const result = await changeAdvisorPreferenceItem(sessionId, itemId, action, {
+      expected_revision: advisorState.summary_revision, expected_turn_count: advisorState.turn_count,
+    })
+    if (sessionEpoch.current !== requestEpoch) return false
+    setBusyAction(null)
+    if (!result.ok) {
+      setTurnError(readableError(result.error))
+      return false
+    }
+    setAdvisorState(result.data)
+    return true
+  }
+
   async function abandonPendingTurn(): Promise<boolean> {
     if (!sessionId || !advisorState) return false
     const requestEpoch = sessionEpoch.current
@@ -560,7 +581,7 @@ export default function App() {
                 <AdvisorFactsForm state={advisorState} busy={busy} onSave={saveFacts} onPreview={previewTest} onDirtyChange={setFactsDirty} />
                 {factsError && <p role="alert">{factsError}</p>}
               </>}
-              <AdvisorInterview state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} onRemovePreference={removePreference} onAbandon={abandonPendingTurn} factsDirty={factsDirty} />
+              <AdvisorInterview sessionId={sessionId} state={advisorState} loading={loading} busy={busy} processing={busyAction === 'turn'} error={turnError || summaryError} onTurn={sendTurn} onConfirm={confirmSummary} onContinue={continueInterview} onRemovePreference={removePreference} onPreferenceItem={(id) => changePreferenceItem(id, 'remove_factor')} onPendingAction={(id, action) => changePreferenceItem(id, action === 'accept' ? 'accept_pending' : action === 'remove' ? 'remove_pending' : 'focus_pending')} onAbandon={abandonPendingTurn} factsDirty={factsDirty} />
             </div>
             {activeStep === 'research' && activeStepStatus.state !== 'locked' && <div className="research-step">
               <ExplorationRanking

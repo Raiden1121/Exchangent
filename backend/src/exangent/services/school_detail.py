@@ -20,7 +20,12 @@ from exangent.domain import eligibility
 from exangent.domain.exploration_ranking import SchoolRankingFacts, school_identity_key
 from exangent.domain.living_cost import ExchangeRateSnapshot, LivingCost, estimate_twd
 from exangent.domain.models import AdvisorState, Candidate, Requirement
-from exangent.domain.school_cost import summarize_school_costs
+from exangent.domain.preference_estimate import (
+    EstimateEvidence,
+    EstimateRange,
+    SchoolEstimateInput,
+)
+from exangent.domain.school_cost import city_monthly_total, summarize_school_costs
 from exangent.domain.school_identity import make_school_identity
 from exangent.domain.school_information import (
     SchoolFact,
@@ -37,6 +42,7 @@ from exangent.services.deep_school_research import (
 )
 from exangent.services.exploration import RESEARCH_PIPELINE_VERSION
 from exangent.services.home_document_rules import pdf_page_sections
+from exangent.services.preference_estimate import PreferenceEstimateService
 from exangent.services.school_information import SchoolInformationService
 from exangent.services.school_summary import (
     DETAIL_SUMMARY_VERSION,
@@ -66,12 +72,14 @@ class SchoolDetailService:
         researcher: Callable[[Candidate, str], SchoolRankingFacts] | None = None,
         information_service: SchoolInformationService | None = None,
         summary_service: SchoolSummaryService | None = None,
+        estimate_service: PreferenceEstimateService | None = None,
     ):
         self.store = store
         self.school_store = school_store
         self.researcher = researcher or DeepSchoolResearcher(school_store)
         self.information_service = information_service or SchoolInformationService(school_store)
         self.summary_service = summary_service or SchoolSummaryService(school_store)
+        self.estimate_service = estimate_service or PreferenceEstimateService()
 
     def _information_for_school(self, candidate: Candidate, candidates: list[Candidate]):
         identity = make_school_identity(candidate.country, candidate.name)
@@ -105,6 +113,15 @@ class SchoolDetailService:
         candidate = candidates[0]
         identity, intro, city_intro, all_facts = self._information_for_school(candidate, candidates)
         city = verified_city(candidate, intro.facts) if intro else None
+        research_job = self.school_store.get_detail_research_job_by_version(
+            session_id, school_id, self._version_key(session_id, school_id, candidates),
+        )
+        estimate = (research_job or {}).get("monthly_living_estimate") or {}
+        monthly_total = city_monthly_total(
+            candidate.country, city, all_facts, as_of=date.today(),
+            estimate_range=EstimateRange.model_validate(estimate["range"]) if estimate.get("range") else None,
+            estimate_basis=estimate.get("basis"),
+        )
         facts = [fact.model_dump(mode="json") for fact in all_facts]
         detail_summary = self.summary_service.detail_lookup(school_id, all_facts)
         if identity.identity_key and (detail_summary is None or "overview" not in detail_summary.sections):
@@ -205,6 +222,7 @@ class SchoolDetailService:
                 all_facts, None, date.today(),
                 self.school_store.get_city_index(candidate.country, city) if city else None,
             ).model_dump(mode="json"),
+            "monthly_living_total": monthly_total.model_dump(mode="json"),
             "transport": sections.get("transport", []),
             "student_life": sections.get("student_life", []),
             "other_facts": {
@@ -272,6 +290,9 @@ class SchoolDetailService:
                 selected = usable or stale
                 summary = (detail["detail_summary"] or {}).get("sections", {}).get(field, {})
                 summary_text = str(summary.get("text") or "")
+                linked = next((fact for fact in facts if fact["id"] in summary.get("fact_ids", [])
+                               and fact["status"] == "usable"), None)
+                quote_fact = linked or selected
                 topic_rows[field] = {
                     "status": "available" if usable else "reference" if stale else "missing",
                     "summary": summary_text if selected and summary_text else None,
@@ -279,6 +300,13 @@ class SchoolDetailService:
                     "source_ids": [selected["source_id"]] if selected else [],
                     "document_year": selected["document_year"] if selected else None,
                     "observed_at": selected["observed_at"] if selected else None,
+                    "source_quotes": [{
+                        "excerpt": quote_fact["excerpt"],
+                        "excerpt_zh_hant": quote_fact.get("excerpt_zh_hant"),
+                        "title": quote_fact["source_title"],
+                        "url": quote_fact["source_url"],
+                        "relation": "exact" if linked else "same_topic",
+                    }] if quote_fact and quote_fact.get("excerpt") else [],
                 }
             programs = detail["programs"]
             home_statuses = {item["home_status"] for item in programs}
@@ -293,29 +321,25 @@ class SchoolDetailService:
                 "document_year": None,
                 "observed_at": None,
             }
-            cost = detail["school_cost"]
-            budget = cost.get("monthly_budget")
-            partial = cost.get("partial_prices") or []
-            index = cost.get("city_index")
+            monthly_total = detail["monthly_living_total"]
+            has_total = monthly_total["origin"] != "unavailable"
+            amount = (monthly_total["lower"] if monthly_total["lower"] == monthly_total["upper"]
+                      else f"{monthly_total['lower']}–{monthly_total['upper']}") if has_total else None
             topic_rows["living_cost"] = {
-                "status": "available" if budget and budget["status"] == "comparable" else "reference" if budget or partial or index else "missing",
-                "summary": (f"{budget['currency']} {budget['lower']}–{budget['upper']}／月" if budget else
-                            f"{partial[0]['currency']} {partial[0]['amount']}（部分價格）" if partial else
-                            f"相對指標 {index['value']}" if index else None),
-                "reason": cost["comparison_reason"],
-                "source_ids": [budget["source_id"]] if budget else [partial[0]["source_id"]] if partial else [],
-                "document_year": budget.get("document_year") if budget else None,
-                "observed_at": index.get("observed_at") if index else None,
-                "monthly_budget": budget,
-                "partial_prices": partial,
-                "city_index": index,
+                "status": "available" if monthly_total["origin"] == "source" else "reference" if has_total else "missing",
+                "summary": f"{monthly_total['currency']} {amount}／月" if has_total else None,
+                "reason": monthly_total["note"],
+                "source_ids": [monthly_total["source_id"]] if monthly_total["source_id"] else [],
+                "document_year": monthly_total["document_year"],
+                "observed_at": None,
+                "monthly_living_total": monthly_total,
             }
             data_fingerprint = [
                 (fact["id"], fact["status"], fact["content_hash"]) for fact in detail["facts"]
             ]
             data_version = hashlib.sha256(json.dumps({"facts": data_fingerprint,
                 "programs": [(item["candidate_id"], item["home_status"]) for item in programs],
-                "cost": cost, "research": detail["research_progress"]},
+                "cost": monthly_total, "research": detail["research_progress"]},
                 sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
             rows.append({
                 "school_id": school_id, "school_name": detail["school_name"],
@@ -465,6 +489,19 @@ class SchoolDetailService:
             current_candidates()
             self._persist_research_result(researched)
             _, _, _, summary_facts = self._information_for_school(representative, candidates)
+            city = verified_city(representative, [fact for fact in summary_facts if fact.field == "campus_city"])
+            monthly_total = city_monthly_total(representative.country, city, summary_facts, as_of=date.today())
+            if city and monthly_total.origin == "unavailable":
+                try:
+                    estimate = self._estimate_city_monthly_total(
+                        school_id, representative, city, summary_facts,
+                    )
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    estimate = None
+                if estimate:
+                    self.school_store.update_detail_research_job(
+                        session_id, school_id, job_id, {"monthly_living_estimate": estimate},
+                    )
             record_activity("summary", "running", "正在依已核對資料整理中文摘要。")
             summary = self.summary_service.summarize_detail(
                 school_id, representative.name, summary_facts
@@ -721,6 +758,39 @@ class SchoolDetailService:
                 by_source[fact.source_id].append(fact)
         for source_id, source in source_map.items():
             self.school_store.save_school_information(source, by_source.get(source_id, []))
+
+    def _estimate_city_monthly_total(
+        self, school_id: str, candidate: Candidate, city: str, facts: list[SchoolFact],
+    ) -> dict | None:
+        from exangent.domain.exploration_ranking import ExplorationPreference
+
+        preference = ExplorationPreference(
+            id="detail-city-monthly-total", key="budget",
+            value="student total monthly living costs including rent and housing",
+        )
+        city_key = city_identity_key(candidate.country, city)
+        evidence = [EstimateEvidence(
+            source_id=fact.source_id, excerpt=fact.excerpt, title=fact.source_title,
+            url=fact.source_url, document_year=fact.document_year,
+            status="usable" if fact.status == "usable" else "partial", city=city,
+        ) for fact in facts if fact.school_id == city_key and fact.source_type == "city_web"
+                    and fact.field == "living_cost"][:5]
+        school = SchoolEstimateInput(
+            school_id=school_id, school_name=candidate.name, country=candidate.country,
+            city=city, evidence=evidence,
+        )
+        estimates = self.estimate_service.estimate([preference], [school])
+        estimate = next((item for item in estimates if item.school_id == school_id
+                         and item.preference_id == preference.id), None)
+        if not estimate or not estimate.estimate_range:
+            return None
+        validated = city_monthly_total(
+            candidate.country, city, facts, as_of=date.today(),
+            estimate_range=estimate.estimate_range, estimate_basis=estimate.basis,
+        )
+        if validated.origin != "ai_estimate":
+            return None
+        return {"range": estimate.estimate_range.model_dump(mode="json"), "basis": estimate.basis}
 
     def _living_costs(self, costs: list[dict]) -> list[dict]:
         rates = self.school_store.latest_exchange_rate_snapshot() or ExchangeRateSnapshot(

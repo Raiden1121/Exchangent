@@ -10,3 +10,5 @@ frontend/dist/
 frontend/coverage/
 .local/
 .venv/
+vid/
+s

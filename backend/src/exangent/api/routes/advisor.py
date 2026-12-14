@@ -146,6 +146,50 @@ def remove_preference_key(
         raise HTTPException(status_code=404, detail=exc.args[0]) from exc
 
 
+@router.post("/preferences/pending/{item_id}/accept")
+def accept_pending_preference(
+    session_id: str, item_id: str, body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.change_preference_item(session_id, item_id, "accept_pending", body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+
+
+@router.post("/preferences/pending/{item_id}/clarify")
+def focus_pending_preference(
+    session_id: str, item_id: str, body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.change_preference_item(session_id, item_id, "focus_pending", body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+
+
+@router.delete("/preferences/pending/{item_id}")
+def remove_pending_preference(
+    session_id: str, item_id: str, body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.change_preference_item(session_id, item_id, "remove_pending", body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+
+
+@router.delete("/preferences/items/{item_id}")
+def remove_preference_item(
+    session_id: str, item_id: str, body: AdvisorVersionRequest,
+    service: Annotated[AdvisorService, Depends(get_advisor_service)],
+) -> dict:
+    try:
+        return service.change_preference_item(session_id, item_id, "remove_factor", body)
+    except AdvisorRequestError as exc:
+        _raise_http(exc)
+
+
 @router.post("/turns/abandon")
 def abandon_pending_turn(
     session_id: str,

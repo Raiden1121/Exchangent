@@ -95,6 +95,7 @@ class SchoolStore:
                     field TEXT NOT NULL,
                     value TEXT NOT NULL,
                     excerpt TEXT NOT NULL,
+                    excerpt_zh_hant TEXT,
                     source_id TEXT NOT NULL,
                     source_type TEXT NOT NULL,
                     source_title TEXT NOT NULL,
@@ -112,6 +113,9 @@ class SchoolStore:
                 "CREATE INDEX IF NOT EXISTS idx_school_information_school "
                 "ON school_information_facts(school_id, field, status)"
             )
+            fact_columns = {row["name"] for row in db.execute("PRAGMA table_info(school_information_facts)")}
+            if "excerpt_zh_hant" not in fact_columns:
+                db.execute("ALTER TABLE school_information_facts ADD COLUMN excerpt_zh_hant TEXT")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS school_public_search_attempts (
                     school_id TEXT PRIMARY KEY,
@@ -385,9 +389,9 @@ class SchoolStore:
             )
             db.executemany(
                 """INSERT OR IGNORE INTO school_information_facts(
-                    id,school_id,field,value,excerpt,source_id,source_type,source_title,
+                    id,school_id,field,value,excerpt,excerpt_zh_hant,source_id,source_type,source_title,
                     source_url,source_page,content_hash,observed_at,document_year,valid_period,status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 [
                     (
                         fact.id,
@@ -395,6 +399,7 @@ class SchoolStore:
                         fact.field,
                         fact.value,
                         fact.excerpt,
+                        fact.excerpt_zh_hant,
                         fact.source_id,
                         fact.source_type,
                         fact.source_title,
@@ -423,6 +428,7 @@ class SchoolStore:
                 field=row["field"],
                 value=row["value"],
                 excerpt=row["excerpt"],
+                excerpt_zh_hant=row["excerpt_zh_hant"],
                 source_id=row["source_id"],
                 source_type=row["source_type"],
                 source_title=row["source_title"],
@@ -436,6 +442,14 @@ class SchoolStore:
             )
             for row in rows
         ]
+
+    def update_fact_translation(self, fact_id: str, original_excerpt: str, translated: str) -> None:
+        with self._db() as db:
+            db.execute(
+                "UPDATE school_information_facts SET excerpt_zh_hant=? "
+                "WHERE id=? AND excerpt=? AND excerpt_zh_hant IS NULL",
+                (translated, fact_id, original_excerpt),
+            )
 
     def list_school_information_sources(self, school_id: str) -> list[SchoolSource]:
         with self._db() as db:

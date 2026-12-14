@@ -91,6 +91,16 @@ it('shows preference exploration rank while keeping home eligibility unknown', a
   expect(screen.getByRole('button', { name: /補充本校資格公告/ })).toBeTruthy()
 })
 
+it('shows a climate preference under 天氣 in Step 4 weights', async () => {
+  mockApi(ranking({
+    preferences: [{ id: 'climate-1', key: 'climate', value: '天氣約20-30度 不要長年下雨', default_weight: 3 }],
+    weights: { 'climate-1': 3 }, all: [school(1)], top10: [school(1)],
+  }), job({ processed_schools: 1, total_schools: 1 }))
+  render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
+
+  expect(await screen.findByRole('slider', { name: '天氣 天氣約20-30度 不要長年下雨 權重' })).toBeTruthy()
+})
+
 it('shows a sourced descriptive fact when the model summary is unavailable', async () => {
   const descriptive = school(1, {
     summary_status: 'failed', summary: null,
@@ -125,6 +135,8 @@ it('shows PDF preliminary checks and preference estimates without promoting a pa
     school_cost: { monthly_budget: null, partial_prices: [{ fact_id: 'f1', amount: '800',
       currency: 'CZK', item: '未明確分類的價格', period: null, source_id: 'src' }],
       city_index: null, comparison_reason: '不足以確認整月預算' },
+    monthly_living_total: { city: 'Paris', origin: 'ai_estimate', lower: '500', upper: '750',
+      currency: 'EUR', note: 'AI 推估，缺少可核對的城市每月總額來源。' },
   })
   mockApi(ranking({ ranking_mode: 'home_screened', home_rules_missing: false, estimated: true,
     all: [estimated], top10: [estimated], preferences: [{ id: 'cost', key: 'other', value: '生活費低一點', default_weight: 3 }],
@@ -136,8 +148,8 @@ it('shows PDF preliminary checks and preference estimates without promoting a pa
   expect(card.textContent).toContain('語言：符合')
   expect(card.textContent).toContain('科系不限')
   expect(card.textContent).not.toContain('TOEIC 855 參照約 B2')
-  expect(card.textContent).toContain('含住宿')
-  expect(card.textContent).toContain('依一般知識推估')
+  expect(card.textContent).toContain('Paris · EUR 500–750／月 · AI 推估')
+  expect(card.textContent).not.toContain('CZK 800')
   expect(card.querySelector('.exploration-partial-cost')).toBeNull()
   expect(card.textContent).not.toContain('PDF 初判不代表姊妹校已接受此檢定')
 })
@@ -187,31 +199,33 @@ it('shows the PDF reason and page for an initially ineligible school', async () 
 })
 
 it('shows the planned topic, relative cohort and cited personal explanation', async () => {
-  const citation = { source_id: 'city-index:lyon', source_type: 'city_web', title: 'City price index',
-    excerpt: 'Lyon 45', url: 'https://licensed.example.org/lyon' }
-  const intent = { preference_id: 'cost', text: '生活費用不要太高', topic: '已選學校相對物價',
-    scope: 'city', metric: 'city_price_index', direction: 'lower', query_templates: ['{city} price index'] }
+  const citation = { source_id: 'official:courses', source_type: 'general_web', title: 'Course catalogue',
+    excerpt: 'Exchange students can take courses in English.', url: 'https://lille.example.edu/courses' }
+  const intent = { preference_id: 'courses', text: '英文課程多一點', topic: '英文交換課程',
+    scope: 'school', metric: 'course_count', direction: 'higher', query_templates: ['{school} English courses'] }
   const compared = school(1, {
-    preference_matches: [{ preference_id: 'cost', key: 'lifestyle', value: '生活費用不要太高',
-      status: 'matched', explanation: '本次 2 所同口徑已選學校中，物價數值 45 指標點。',
-      contribution: 1, metric: 'city_price_index', raw_value: 45, unit: '指標點',
-      comparison_group_size: 2, comparison_basis: '2026-11，New York City = 100', citations: [citation] }],
+    preference_matches: [{ preference_id: 'courses', key: 'course_interest', value: '英文課程多一點',
+      status: 'matched', explanation: '本次 2 所同口徑已選學校中，英文課程數 45 門。',
+      contribution: 1, metric: 'course_count', raw_value: 45, unit: '門',
+      comparison_group_size: 2, comparison_basis: '2026-11 課程目錄', citations: [citation] }],
     preference_topics: [{ intent, status: 'usable', reason: '已取得可核對來源。', evidence: [] }],
     personalized_explanation: { status: 'ready', sentences: [
-      { text: '相對物價較符合你的生活費偏好。', citation_ids: ['city-index:lyon'] },
+      { text: '英文交換課程符合你的偏好。', citation_ids: ['official:courses'] },
     ] },
   })
   mockApi(ranking({ all: [compared], top10: [compared], preferences: [
-    { id: 'cost', key: 'lifestyle', value: '生活費用不要太高', default_weight: 3 },
-  ], weights: { cost: 3 } }), job({ processed_schools: 1, total_schools: 1,
+    { id: 'courses', key: 'course_interest', value: '英文課程多一點', default_weight: 3 },
+  ], weights: { courses: 3 } }), job({ processed_schools: 1, total_schools: 1,
     plan_status: 'complete', research_intents: [intent] }))
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
   const card = await screen.findByRole('article', { name: /University 1，/ })
-  expect(card.textContent).toContain('相對物價較符合你的生活費偏好')
+  expect(card.textContent).toContain('英文交換課程符合你的偏好')
   expect(card.textContent).toContain('本次 2 所')
+  expect(within(card).getByText('同主題來源英文原句')).toBeTruthy()
   await userEvent.click(within(card).getByText('查看資料與探索紀錄'))
-  expect(card.textContent).toContain('已選學校相對物價')
-  expect(within(card).getByRole('link', { name: /City price index/ }).getAttribute('href')).toBe('https://licensed.example.org/lyon')
+  expect(card.textContent).toContain('英文交換課程')
+  expect(within(card).getAllByRole('link', { name: /Course catalogue/ })[0].getAttribute('href'))
+    .toBe('https://lille.example.edu/courses')
 })
 
 it('offers explicit retry for an incomplete job', async () => {
@@ -234,33 +248,48 @@ it('identifies previously saved public sources while no schools have finished', 
   expect(panel.textContent).not.toContain('已讀取 67 個公開學校頁面')
 })
 
-it('shows partial Toruń costs without treating them as a full monthly budget', async () => {
+it('hides partial Toruń costs and leaves the city total unavailable', async () => {
   const torun = school(1, { city: 'Toruń', country: 'Poland', cost_evidence: {
     status: 'partial', reason: '已找到部分價格，但不含房租，不能作為完整月生活費或參與預算排名。',
     partial_facts: [{ id: 'price-1', value: 'zł1,931.52 without rent' }],
-  } })
-  mockApi(ranking({ all: [torun], top10: [torun] }), job({ processed_schools: 1, total_schools: 1 }))
+  }, monthly_living_total: { city: 'Toruń', origin: 'unavailable', note: '尚無可核對的城市每月總額。' },
+    preference_matches: [{ preference_id: 'budget', key: 'budget', value: '生活費低一點', status: 'unknown',
+      explanation: '已找到部分價格，但不含房租。', citations: [] }] })
+  mockApi(ranking({ all: [torun], top10: [torun], preferences: [
+    { id: 'budget', key: 'budget', value: '生活費低一點', default_weight: 3 },
+  ] }), job({ processed_schools: 1, total_schools: 1 }))
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
   const card = await screen.findByRole('article', { name: /University 1，/ })
-  expect(card.textContent).toContain('不含房租')
-  expect(card.textContent).toContain('zł1,931.52 without rent')
-  expect(card.textContent).not.toContain('可比較月費')
+  expect(card.textContent).toContain('尚無可核對的城市每月總額')
+  expect(card.textContent).not.toContain('不含房租')
+  expect(card.textContent).not.toContain('zł1,931.52')
 })
 
-it('separates an undated student total from a relative city index', async () => {
-  const indexed = school(1, { monthly_cost: null, school_cost: {
+it('shows only a sourced city total with its original sentence and link', async () => {
+  const indexed = school(1, { city: 'Stockholm', country: 'Sweden', monthly_cost: null, school_cost: {
     monthly_budget: { status: 'reference', lower: '12150', upper: '16150', currency: 'SEK', source_id: 'budget', document_year: null, reason: '找到完整總額，但年份未明，僅供參考。' },
     partial_prices: [], comparison_reason: '找到完整總額，但年份未明，僅供參考。',
     city_index: { city: 'Stockholm', country: 'Sweden', metric: 'cost_of_living_index', value: 62.1,
       baseline: 'New York City = 100', includes_rent: false, period: '2026-11',
       source_url: 'https://licensed.example.org/stockholm', observed_at: '2026-11-17', provider: 'fixture', licence_status: 'authorized_api' },
-  } })
-  mockApi(ranking({ all: [indexed], top10: [indexed] }), job({ processed_schools: 1, total_schools: 1 }))
+  }, monthly_living_total: { city: 'Stockholm', origin: 'source', lower: '12150', upper: '16150',
+    currency: 'SEK', source_id: 'budget', source_title: 'Student budget',
+    source_url: 'https://licensed.example.org/stockholm-budget',
+    source_excerpt: 'Students need SEK 12,150 to 16,150 per month including rent.',
+    note: '找到完整總額，但年份未明，僅供參考。' },
+    preference_matches: [{ preference_id: 'budget', key: 'budget', value: '生活費低一點', status: 'unknown',
+      explanation: '相對指標 62.1', citations: [] }] })
+  const withBudget = ranking({ all: [indexed], top10: [indexed], preferences: [
+    { id: 'budget', key: 'budget', value: '生活費低一點', default_weight: 3 },
+  ] })
+  mockApi(withBudget, job({ processed_schools: 1, total_schools: 1 }))
   render(<ExplorationRanking sessionId="session-1" onSelectSchool={vi.fn()} onSupplementHomeFacts={vi.fn()} />)
   const card = await screen.findByRole('article', { name: /University 1，/ })
-  expect(card.textContent).toContain('SEK 12150–16150／月（年份未明，僅供參考）')
-  expect(card.textContent).toContain('相對消費指標 62.1')
-  expect(card.textContent).toContain('New York City = 100')
+  expect(card.textContent).toContain('Stockholm · SEK 12150–16150／月 · 來源資料')
+  expect(card.textContent).not.toContain('相對消費指標 62.1')
+  expect(card.textContent).not.toContain('New York City = 100')
+  expect(within(card).getByRole('link', { name: 'Student budget' }).getAttribute('href'))
+    .toBe('https://licensed.example.org/stockholm-budget')
 })
 
 it('shows the active school, stage, checked sources and expandable activity', async () => {

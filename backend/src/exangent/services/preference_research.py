@@ -9,10 +9,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from exangent import config
 from exangent.adapters.azure.foundry_web import (
     FoundryWebSearcher,
     FoundryWebSearchUnavailable,
 )
+from exangent.adapters.azure.translator import AzureTranslator, TranslationUnavailable
 from exangent.adapters.official_pdf_reader import OfficialPdfReader
 from exangent.adapters.page_reader import PageReadError
 from exangent.adapters.school_store import SchoolStore
@@ -38,7 +40,7 @@ from exangent.domain.school_information import (
 from exangent.domain.source_trust import is_usable_host_url
 from exangent.services.school_information import SchoolInformationService
 
-PLANNER_VERSION = 2
+PLANNER_VERSION = 5
 _PUBLIC_FIELDS = ("name", "country", "city", "campus")
 _ALLOWED_PLACEHOLDERS = set(_PUBLIC_FIELDS) | {"school"}
 _EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
@@ -47,6 +49,15 @@ _PRIVATE_FACT = re.compile(
     r"(?i)\b(?:GPA|TOEFL|TOEIC|IELTS)\s*[:：]?\s*\d+(?:\.\d+)?\b"
     r"|(?:學號|學籍號|身分證字號|護照號碼)\s*[:：]?\s*[A-Za-z0-9-]{4,}"
 )
+_RANKING_WORD = re.compile(r"排名|名次|\brank(?:ing)?\b", re.IGNORECASE)
+_RANKING_LIMIT = re.compile(r"前\s*\d+\s*名|\d+\s*名內|\btop\s*\d+\b", re.IGNORECASE)
+
+
+def _is_school_rank_preference(item: PreferenceFactor) -> bool:
+    return item.key in {"other", "lifestyle"} and bool(
+        _RANKING_WORD.search(f"{item.value} {item.original_text}")
+        or _RANKING_LIMIT.search(item.value)
+    )
 
 
 def _redact(value: str) -> str:
@@ -74,9 +85,52 @@ class PreferenceResearchPlanner:
         self.adapter = adapter
 
     def plan(self, factors: list[PreferenceFactor], selected_public_schools: list[dict]) -> list[ResearchIntent]:
-        selected = confirmed_preference_factors(factors)[:12]
+        selected = confirmed_preference_factors(factors)
         if not selected:
             return []
+        intents: list[ResearchIntent] = []
+        for start in range(0, len(selected), 12):
+            batch = selected[start:start + 12]
+            for item in batch:
+                if item.key == "climate":
+                    intents.append(ResearchIntent(
+                        preference_id=preference_id(item.key, item.value),
+                        text=_redact(item.value.strip())[:300],
+                        topic="城市長期氣候：每月氣溫與降雨",
+                        scope="city", metric="climate_normals", direction="match",
+                        query_templates=[
+                            "{city} {country} WMO climate normals monthly temperature precipitation rainy days",
+                            "{city} {country} national meteorological service climate normals monthly temperature rainfall",
+                        ],
+                    ))
+                elif _is_school_rank_preference(item):
+                    # An unspecified ranking provider changes how a result is
+                    # interpreted, but should not prevent source discovery.
+                    intents.append(ResearchIntent(
+                        preference_id=preference_id(item.key, item.value),
+                        text=_redact(item.value.strip())[:300],
+                        topic="學校排名（榜單未指定）", scope="school",
+                        metric="qualitative", direction="match",
+                        query_templates=[
+                            "{school} {country} QS World University Rankings latest ranking",
+                            "{school} {country} Times Higher Education World University Rankings latest ranking",
+                        ],
+                    ))
+            remaining = [item for item in batch if item.key != "climate" and not _is_school_rank_preference(item)]
+            if not remaining:
+                continue
+            try:
+                intents.extend(self._plan_batch(remaining, selected_public_schools))
+            except (OSError, RuntimeError, ValueError, TypeError):
+                intents.extend(ResearchIntent(
+                    preference_id=preference_id(item.key, item.value),
+                    text=_redact(item.value.strip())[:300], topic=_redact(item.value.strip())[:120],
+                    scope="school", metric="unknown", direction="match",
+                    unresolved_reason="研究規劃暫時失敗，尚無可核對的研究題目。",
+                ) for item in remaining)
+        return intents
+
+    def _plan_batch(self, selected: list[PreferenceFactor], selected_public_schools: list[dict]) -> list[ResearchIntent]:
         payload = {
             "preferences": [
                 {"id": preference_id(factor.key, factor.value), "key": factor.key,
@@ -97,16 +151,13 @@ class PreferenceResearchPlanner:
             if intent.preference_id not in originals or intent.preference_id in seen:
                 continue
             seen.add(intent.preference_id)
-            if intent.metric == "city_price_index" or (
-                intent.metric == "monthly_student_budget" and intent.scope == "city"
-            ):
-                # There is no licensed common city-price index in this pipeline.
-                # School-level monthly budget pages remain useful without a
-                # verified campus city and are searched only for a cost intent.
+            if intent.metric in {"city_price_index", "monthly_student_budget"}:
+                # Monthly student totals are tied to the verified campus city.
+                # The separate city price index is not a monthly budget.
                 intent = intent.model_copy(update={
-                    "topic": "學生每月生活費（含住宿）", "scope": "school",
+                    "topic": "學生每月生活費（含住宿）", "scope": "city",
                     "metric": "monthly_student_budget",
-                    "query_templates": ["{school} {country} student monthly living cost rent housing"],
+                    "query_templates": ["{city} {country} student monthly living cost rent housing"],
                     "unresolved_reason": None,
                 })
             valid = [query for query in intent.query_templates if _safe_template(query, intent.scope)]
@@ -148,12 +199,32 @@ class PreferenceResearchService:
     """Read selected-school sources and retain only source-supported observations."""
 
     def __init__(self, school_store: SchoolStore, *, information_service=None, searcher=None,
-                 extractor=None, pdf_reader=None):
+                 extractor=None, pdf_reader=None, translator=None):
         self.school_store = school_store
-        self.information_service = information_service or SchoolInformationService(school_store)
+        self.information_service = information_service or SchoolInformationService(school_store, translator=translator)
         self.searcher = searcher or FoundryWebSearcher()
         self.extractor = extractor
         self.pdf_reader = pdf_reader
+        self.translator = translator
+
+    def _english_preference(self, text: str) -> str:
+        safe = _redact(text)
+        if "[private]" in safe:
+            return ""
+        if not re.search(r"[\u3400-\u9fff]", safe):
+            return safe[:180] if re.search(r"[A-Za-z]", safe) else ""
+        translator = self.translator
+        if translator is None:
+            settings = config.get_settings()
+            if not (settings.azure_enabled and settings.azure_translator_endpoint
+                    and settings.azure_translator_key):
+                return ""
+            translator = AzureTranslator(settings=settings)
+        try:
+            translated = translator.translate(safe, source="zh-Hant", target="en")
+        except (TranslationUnavailable, OSError, ValueError):
+            return ""
+        return translated[:180] if re.search(r"[A-Za-z]", translated) and _redact(translated) == translated else ""
 
     def research(self, candidate: Candidate, school_id: str, city: str | None,
                  intent: ResearchIntent) -> PreferenceTopicResult:
@@ -179,6 +250,7 @@ class PreferenceResearchService:
         campus = self._campus(candidate)
         aliases = candidate_school_aliases(candidate)
         search_name = aliases[1] if len(aliases) > 1 else candidate.name
+        english_preference = self._english_preference(intent.text)
         for template in intent.query_templates[:3]:
             if not _safe_template(template, intent.scope):
                 continue
@@ -189,6 +261,8 @@ class PreferenceResearchService:
                     school=search_name, name=search_name, country=candidate.country,
                     city=city or "", campus=campus or "",
                 )
+            if english_preference:
+                query = f"{query} {english_preference}"
             try:
                 results = self.searcher.search(query)
             except (FoundryWebSearchUnavailable, OSError, RuntimeError):
@@ -315,7 +389,9 @@ class PreferenceResearchService:
                         or campus.casefold() not in proposal.excerpt.casefold()
                     ):
                         continue
-                if intent.scope == "city" and city and city.casefold() not in proposal.excerpt.casefold():
+                if (intent.scope == "city" and city
+                        and intent.metric != "climate_normals"
+                        and city.casefold() not in proposal.excerpt.casefold()):
                     continue
                 status = "usable" if (not is_numeric or proposal.period or verified.document_year) else "partial"
                 if intent.scope == "campus" and not self._campus(candidate):
@@ -328,6 +404,7 @@ class PreferenceResearchService:
                     campus=proposal.campus, airport=proposal.airport,
                     transport_mode=proposal.transport_mode,
                     excerpt=normalize_excerpt(proposal.excerpt), source_id=verified.source_id,
+                    excerpt_zh_hant=self.information_service._translate_excerpt(proposal.excerpt),
                     source_title=verified.title, source_url=verified.url,
                     source_page=verified.page_number, content_hash=verified.content_hash or "",
                     observed_at=verified.observed_at, document_year=verified.document_year,

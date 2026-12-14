@@ -12,6 +12,7 @@ import {
   type ExplorationSchoolFact,
   type RankedExplorationSchool,
 } from '../api/client'
+import { CityMonthlyCost, SourceQuote } from './SourceQuote'
 
 interface ExplorationRankingProps {
   sessionId: string | null
@@ -28,6 +29,7 @@ const preferenceLabels: Record<string, string> = {
   course_interest: '課程興趣',
   lifestyle: '生活方式',
   transport: '交通偏好',
+  climate: '天氣',
   other: '其他需求',
 }
 
@@ -115,6 +117,11 @@ function displayPreferenceKey(key: string): string {
   return preferenceLabels[key] ?? key
 }
 
+function isCostPreference(match: RankedExplorationSchool['preference_matches'][number]): boolean {
+  return match.key === 'budget' || match.metric === 'monthly_student_budget' || match.metric === 'city_price_index'
+    || /生活費|物價|房租|租金|living cost|cost of living|rent/i.test(match.value)
+}
+
 function ProgressSummary({ job, homeRulesMissing = false }: { job: ExplorationJobResponse | null; homeRulesMissing?: boolean }) {
   if (!job) return <p role="status">正在啟動自動探索，候選學校取自 Step 2 已保存清單。</p>
   const total = job.total_schools
@@ -187,8 +194,8 @@ function SchoolFactView({ fact }: { fact: ExplorationSchoolFact }) {
     <li className={`exploration-fact exploration-fact-${fact.status}`}>
       <strong>{factLabels[fact.field] ?? fact.field}</strong>
       {fact.status === 'conflict' && <span className="fact-warning">資料互相衝突</span>}
-      <p>{fact.value}</p>
-      <blockquote>{fact.excerpt}</blockquote>
+      <p>{fact.excerpt_zh_hant || fact.value}</p>
+      <SourceQuote excerpt={fact.excerpt} title={fact.source_title} url={fact.source_url} />
       <small>
         {fact.source_url
           ? <a href={fact.source_url} target="_blank" rel="noreferrer">{factSource(fact)}</a>
@@ -216,12 +223,29 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
     || (hasGeneralKnowledgeWithoutFacts
       ? '目前尚無可核對的學校簡介；下方偏好比較包含依一般知識推估的內容，實際校區資訊仍待核對。'
       : '目前尚無可核對的中文學校簡介。')
-  const reasons = school.preference_matches.filter((match) => match.estimate_basis && match.status !== 'unknown' || match.status === 'matched').slice(0, 2)
+  const introSentence = school.summary?.sentences[0]
+  const exactIntroFact = school.facts.find((fact) => introSentence?.fact_ids.includes(fact.id)
+    && fact.field !== 'living_cost' && fact.status === 'usable')
+  const introFact = exactIntroFact ?? school.facts.find((fact) => fact.field === 'overview' && fact.status === 'usable')
+    ?? school.facts.find((fact) => fact.field !== 'living_cost' && fact.status === 'usable')
+  const reasons = school.preference_matches.filter((match) => !isCostPreference(match) &&
+    (match.estimate_basis && match.status !== 'unknown' || match.status === 'matched')).slice(0, 2)
   const hasEstimates = school.preference_matches.some((match) => match.estimate_basis)
-  const compared = school.preference_matches.filter((match) => match.comparison_group_size && match.raw_value !== null)
+  const compared = school.preference_matches.filter((match) => !isCostPreference(match) && match.comparison_group_size && match.raw_value !== null)
   const personalized = school.personalized_explanation
+  const costSourceIds = new Set([
+    ...school.facts.filter((fact) => fact.field === 'living_cost').map((fact) => fact.source_id),
+    ...school.preference_matches.filter(isCostPreference).flatMap((match) => match.citations.map((citation) => citation.source_id)),
+  ])
+  const personalizedSentences = personalized?.sentences.filter((sentence) =>
+    !sentence.citation_ids.some((id) => costSourceIds.has(id))
+    && !/生活費|物價|房租|租金|living cost|cost of living|rent/i.test(sentence.text)) ?? []
   const citations = new Map(school.preference_matches.flatMap((match) => match.citations
     .filter((citation) => citation.source_id).map((citation) => [citation.source_id!, citation])))
+  const explanationQuotes = (personalizedSentences.length
+    ? personalizedSentences.flatMap((sentence) => sentence.citation_ids.map((id) => citations.get(id)).filter(Boolean))
+    : reasons.flatMap((reason) => reason.citations)).filter((citation, index, all) =>
+    citation && all.findIndex((item) => item?.source_id === citation.source_id) === index).slice(0, 2)
   const schoolListChecks = school.school_list_fit?.checks.map((check) => {
     let text = check.reason
     if (check.field === 'language' && check.status === 'met') {
@@ -237,15 +261,9 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
     !warning.startsWith('語言級別來自檢定參照表估計')
     && !warning.startsWith('PDF 初判不代表姊妹校已接受此檢定')
     && !warning.startsWith('未提供檢定日期'))
-  const cost = school.cost_evidence
-  const monthlyBudget = school.school_cost?.monthly_budget
-  const firstPrice = school.school_cost?.partial_prices[0]
-  const cityIndex = school.school_cost?.city_index
   const hasCostPreference = school.preference_topics?.some((topic) =>
     topic.intent.metric === 'city_price_index' || topic.intent.metric === 'monthly_student_budget')
-    || school.preference_matches.some((match) => match.metric === 'city_price_index' || match.metric === 'monthly_student_budget')
-  const showCost = hasCostPreference || Boolean(school.monthly_cost || monthlyBudget || firstPrice || cityIndex
-    || (cost?.partial_facts.length))
+    || school.preference_matches.some(isCostPreference)
   return <article className="exploration-card exploration-compare-card" aria-label={`${school.school_name}，${school.country}${school.rank ? `，第 ${school.rank} 名` : ''}`}>
     <div className="exploration-card-heading">
       <div><p className="exploration-area">{school.city ? `${school.city} · ` : ''}{school.country}</p><h3>{school.school_name}</h3></div>
@@ -260,9 +278,14 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
     </div>
     {school.rank_note && <p className="exploration-rank-note">{school.rank_note}</p>}
     <p className="exploration-card-intro">{intro.slice(0, 210)}{intro.length > 210 ? '…' : ''}</p>
-    <p><strong>主要適配原因：</strong>{personalized?.status === 'ready' && personalized.sentences.length
-      ? personalized.sentences.map((sentence) => sentence.text).join(' ')
+    {introFact && <SourceQuote excerpt={introFact.excerpt} translation={introFact.excerpt_zh_hant}
+      title={introFact.source_title} url={introFact.source_url} relation={exactIntroFact ? 'exact' : 'same_topic'} />}
+    <p><strong>主要適配原因：</strong>{personalized?.status === 'ready' && personalizedSentences.length
+      ? personalizedSentences.map((sentence) => sentence.text).join(' ')
       : reasons.length ? reasons.map((reason) => reason.explanation).join('；') : '目前沒有可核對的適配原因。'}</p>
+    {explanationQuotes.map((citation, index) => citation && <SourceQuote key={`${citation.source_id}-${index}`}
+      excerpt={citation.excerpt} translation={citation.excerpt_zh_hant} title={citation.title}
+      url={citation.url} relation="same_topic" />)}
     {compared.length > 0 && <p className="exploration-relative-comparison"><strong>相對比較：</strong>{compared.map((match) =>
       `本次 ${match.comparison_group_size} 所 · ${match.raw_value} ${match.unit ?? ''} · ${match.comparison_basis ?? ''}`).join('；')}</p>}
     {school.school_list_fit && <div className="exploration-list-fit">
@@ -271,41 +294,31 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
       {schoolListWarnings?.map((warning, index) => <p key={index}>{warning}</p>)}
     </div>}
     {hasEstimates && <div className="exploration-preference-estimates"><strong>偏好預估</strong>
-      <ul>{school.preference_matches.map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`}>
+      <ul>{school.preference_matches.filter((match) => !isCostPreference(match)).map((match) => <li key={match.preference_id ?? `${match.key}-${match.value}`}>
         <strong>{match.value}</strong>：{match.estimate_value || match.explanation}
         {match.contribution !== null && match.contribution !== undefined && ` · 符合程度約 ${Math.round(match.contribution * 100)} / 100`}
-        {match.estimate_range && ` · 約 ${match.estimate_range.unit} ${match.estimate_range.lower}–${match.estimate_range.upper}${match.estimate_range.period ? `／${match.estimate_range.period}` : ''}`}
-        {match.estimate_range?.approx_twd_lower !== null && match.estimate_range?.approx_twd_lower !== undefined &&
-          `（約 NT$ ${match.estimate_range.approx_twd_lower}–${match.estimate_range.approx_twd_upper}）`}
-        {match.estimate_range?.includes_housing === true && ' · 含住宿'}
-        {match.estimate_range?.conversion_note && ` · ${match.estimate_range.conversion_note}`}
+        {match.metric !== 'monthly_student_budget' && match.metric !== 'city_price_index' && match.estimate_range &&
+          ` · 約 ${match.estimate_range.unit} ${match.estimate_range.lower}–${match.estimate_range.upper}${match.estimate_range.period ? `／${match.estimate_range.period}` : ''}`}
         <p>{match.explanation}</p>
         <small>{match.estimate_basis === 'source_grounded' ? '依公開來源' : match.estimate_basis === 'mixed' ? '來源與一般知識推估' : match.estimate_basis === 'general_knowledge' ? '依一般知識推估' : '暫無合理估計'}{match.estimate_uncertainty ? ` · ${match.estimate_uncertainty}` : ''}</small>
-        {match.citations.map((citation, index) => <p key={`${citation.source_id}-${index}`}>{citation.url
-          ? <a href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : citation.title}：{citation.excerpt}</p>)}
+        {match.metric !== 'monthly_student_budget' && match.metric !== 'city_price_index' && match.citations.map((citation, index) =>
+          <SourceQuote key={`${citation.source_id}-${index}`} excerpt={citation.excerpt} translation={citation.excerpt_zh_hant}
+            title={citation.title} url={citation.url} />)}
       </li>)}</ul>
     </div>}
-    {!hasEstimates && showCost && <p className="exploration-card-cost"><strong>生活費資料：</strong>{school.monthly_cost
-      ? `${school.monthly_cost.currency} ${school.monthly_cost.lower}–${school.monthly_cost.upper}／月（${school.monthly_cost.source_scope === 'city_reference' ? '城市參考' : '學校資料'}）`
-      : monthlyBudget ? `${monthlyBudget.currency} ${monthlyBudget.lower}–${monthlyBudget.upper}／月（${monthlyBudget.document_year ? '資料較舊，僅供參考' : '年份未明，僅供參考'}）`
-      : cost?.reason ?? '尚無可比較的完整月生活費。'}</p>}
-    {!hasEstimates && (firstPrice ? <p className="exploration-partial-cost">部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}</p>
-      : cost?.status === 'partial' && cost.partial_facts.length > 0 && <p className="exploration-partial-cost">參考價格：{cost.partial_facts[0].value.slice(0, 100)}{cost.partial_facts[0].value.length > 100 ? '…' : ''}</p>)}
-    {cityIndex && <p className="exploration-city-index">相對消費指標 {cityIndex.value}（{cityIndex.baseline}，{cityIndex.includes_rent ? '含房租' : '不含房租'}；{cityIndex.period}）。此指標不是月花費。</p>}
+    {hasCostPreference && <div className="exploration-card-cost"><strong>城市每月生活費總額</strong><CityMonthlyCost total={school.monthly_living_total} /></div>}
     <details className="exploration-activity" tabIndex={0}><summary>查看資料與探索紀錄</summary>
-      {hasEstimates && firstPrice && <p>來源中的部分價格：{firstPrice.item} {firstPrice.currency} {firstPrice.amount}{firstPrice.period ? `／${firstPrice.period}` : ''}。此價格不是整月費用。</p>}
       {intro.length > 210 && <p>{intro}</p>}
-      {school.facts.length > 0 && <ul>{school.facts.filter((fact) => fact.status !== 'stale').map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>}
+      {school.facts.length > 0 && <ul>{school.facts.filter((fact) => fact.status !== 'stale' && fact.field !== 'living_cost').map((fact) => <SchoolFactView key={fact.id} fact={fact} />)}</ul>}
       {(school.preference_topics ?? []).length > 0 && <div className="exploration-preference-topics">
         <h4>依你的偏好研究</h4>
-        <ul>{school.preference_topics!.map((topic) => <li key={topic.intent.preference_id}>
+        <ul>{school.preference_topics!.filter((topic) => topic.intent.metric !== 'monthly_student_budget'
+          && topic.intent.metric !== 'city_price_index').map((topic) => <li key={topic.intent.preference_id}>
           <strong>{topic.intent.topic}</strong> · {topic.status === 'usable' ? '已核對' : topic.status === 'partial' ? '部分資料' : topic.status === 'missing' ? '無法比較' : topic.status === 'unavailable' ? '暫時失敗' : '資料衝突'}
           <p>{topic.reason}</p>
-          {topic.evidence.map((item) => <blockquote key={`${item.source_id}-${item.excerpt}`}>
-            {item.excerpt} <small>{item.source_url
-              ? <a href={item.source_url} target="_blank" rel="noreferrer">{item.source_title}</a>
-              : item.source_title}</small>
-          </blockquote>)}
+          {topic.intent.metric !== 'monthly_student_budget' && topic.intent.metric !== 'city_price_index' && topic.evidence.map((item) =>
+            <SourceQuote key={`${item.source_id}-${item.excerpt}`} excerpt={item.excerpt} translation={item.excerpt_zh_hant}
+              title={item.source_title} url={item.source_url} />)}
         </li>)}</ul>
       </div>}
       {compared.length > 0 && personalized?.status !== 'ready' && <ul>{compared.flatMap((match) => match.citations).map((citation, index) =>
@@ -313,7 +326,7 @@ function RankedSchoolCard({ school, researchOutcome, selected, disabled, onToggl
           {citation.url ? <a href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : citation.title}
           {citation.observed_at && ` · 查閱 ${citation.observed_at}`}
         </li>)}</ul>}
-      {personalized?.status === 'ready' && personalized.sentences.map((sentence, index) => <p key={index}>
+      {personalized?.status === 'ready' && personalizedSentences.map((sentence, index) => <p key={index}>
         {sentence.text} {sentence.citation_ids.map((id) => citations.get(id)).filter(Boolean).map((citation) =>
           citation?.url ? <a key={citation.source_id} href={citation.url} target="_blank" rel="noreferrer">{citation.title}</a> : null)}
       </p>)}

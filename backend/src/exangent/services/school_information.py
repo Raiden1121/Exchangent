@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from exangent import config
+from exangent.adapters.azure.translator import AzureTranslator, TranslationUnavailable
 from exangent.adapters.page_reader import OfficialPageReader, PageReadError
 from exangent.adapters.school_store import SchoolStore
 from exangent.domain.ranking import parse_budget_preference
@@ -46,6 +48,7 @@ class SchoolInformationService:
         material_root: Path | None = None,
         extractor=None,
         page_reader=None,
+        translator=None,
         today: date | None = None,
         max_material_bytes: int = MAX_MATERIAL_BYTES,
     ):
@@ -53,8 +56,25 @@ class SchoolInformationService:
         self.material_root = Path(material_root).resolve() if material_root is not None else None
         self.extractor = extractor
         self.page_reader = page_reader
+        self.translator = translator
         self.today = today or date.today()
         self.max_material_bytes = max_material_bytes
+
+    def _translate_excerpt(self, excerpt: str) -> str | None:
+        if not re.search(r"[A-Za-z]", excerpt) or re.search(r"[\u3400-\u9fff]", excerpt):
+            return None
+        translator = self.translator
+        if translator is None:
+            settings = config.get_settings()
+            if not (settings.azure_enabled and settings.azure_translator_endpoint
+                    and settings.azure_translator_key):
+                return None
+            translator = AzureTranslator(settings=settings)
+        try:
+            translated = translator.translate(excerpt, source="en", target="zh-Hant")
+        except (TranslationUnavailable, OSError, ValueError):
+            return None
+        return translated if re.search(r"[\u3400-\u9fff]", translated) else None
 
     def extract_school_facts(self, school_id: str, source: SchoolSource, *,
                              expected_field: str | None = None,
@@ -150,6 +170,7 @@ class SchoolInformationService:
                     field=fact_proposal.field,
                     value=fact_proposal.value,
                     excerpt=fact_proposal.excerpt,
+                    excerpt_zh_hant=self._translate_excerpt(fact_proposal.excerpt),
                     source_id=verified_source.source_id,
                     source_type=verified_source.source_type,
                     source_title=verified_source.title,
@@ -188,6 +209,11 @@ class SchoolInformationService:
         facts: list[SchoolFact] = []
         warnings: list[str] = []
         for fact in stored:
+            if fact.excerpt_zh_hant is None:
+                translated = self._translate_excerpt(fact.excerpt)
+                if translated:
+                    self.school_store.update_fact_translation(fact.id, fact.excerpt, translated)
+                    fact = fact.model_copy(update={"excerpt_zh_hant": translated})
             status = self._fact_status(fact.field, fact.document_year, fact.valid_period)
             if status == "stale":
                 warnings.append(f"{fact.field} 資料年份不明或已過期，請先查看來源。")
@@ -374,9 +400,31 @@ class SchoolInformationService:
         normalized_text = normalize_identity_name(text)
         names = [source.school_name, *source.aliases]
         normalized_names = [normalize_identity_name(name) for name in names if name.strip()]
-        return any(
+        if any(
             normalized_name and f" {normalized_name} " in f" {normalized_text} "
             for normalized_name in normalized_names
+        ):
+            return True
+        # Some partner lists pair a Chinese name with a longer Latin name, while
+        # the school's own site uses only its acronym (for example, ECE). Trust
+        # the short form only when the fetched page, domain and country agree.
+        if source.source_type != "general_web" or not source.url:
+            return False
+        match = re.match(r"^([A-Z]{3,8})(?=[\u3400-\u9fff])", source.school_name)
+        if not match:
+            return False
+        acronym = match.group(1)
+        if not any(re.match(rf"^{re.escape(acronym)}\b", alias) for alias in source.aliases):
+            return False
+        host = (urlsplit(source.url).hostname or "").casefold().removeprefix("www.")
+        if not re.fullmatch(rf"{acronym.casefold()}\.[a-z]{{2,}}", host):
+            return False
+        country = " ".join(re.findall(r"[A-Za-z]+", source.country))
+        normalized_country = normalize_identity_name(country)
+        return bool(
+            normalized_country
+            and f" {acronym.casefold()} " in f" {normalized_text} "
+            and f" {normalized_country} " in f" {normalized_text} "
         )
 
     @staticmethod

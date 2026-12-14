@@ -17,7 +17,7 @@ class ResearchIntent(BaseModel):
     scope: Literal["school", "city", "campus"]
     metric: Literal[
         "city_price_index", "monthly_student_budget", "transit_minutes",
-        "distance_km", "qualitative", "unknown",
+        "distance_km", "climate_normals", "qualitative", "unknown",
     ]
     direction: Literal["lower", "higher", "match"]
     query_templates: list[str] = Field(default_factory=list, max_length=3)
@@ -71,6 +71,7 @@ class PreferenceEvidence(BaseModel):
     airport: str | None = None
     transport_mode: str | None = None
     excerpt: str
+    excerpt_zh_hant: str | None = None
     source_id: str
     source_title: str
     source_url: str | None = None

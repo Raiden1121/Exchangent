@@ -1281,9 +1281,37 @@ def test_empty_public_search_reports_that_search_was_attempted(services):
     started = service.start(session_id)
     service.run_job(session_id, started["job_id"])
     school = service.get_ranking(session_id)["all"][0]
+    activity = service.get_job(session_id, started["job_id"])["outcomes"][0]["activity"]
 
     assert school["facts"] == []
     assert any("已搜尋公開網頁" in gap for gap in school["source_gaps"])
+    assert next(item for item in activity if item["stage"] == "school_search")["status"] == "missing"
+
+
+def test_rejected_school_pages_are_reported_as_rejected_not_as_empty_search(services):
+    store, school_store = services
+    session_id, _ = seed_ready_session(store, 1)
+    candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
+
+    class Search:
+        def search(self, _query):
+            return [{"url": "https://other.example.edu/about", "title": "Other university"}]
+
+    class Reader:
+        def read(self, url):
+            return {"final_url": url, "title": "Other university",
+                    "text": "Other university welcomes incoming students."}
+
+    information = SchoolInformationService(school_store, page_reader=Reader())
+    researcher = SelectedSchoolResearcher(school_store, information_service=information,
+                                          web_searcher=Search())
+    activity = []
+
+    researcher(candidate, "school", progress=lambda stage, status, detail: activity.append((stage, status, detail)))
+
+    assert any(stage == "school_search" and "1 個" in detail for stage, _, detail in activity)
+    assert any(stage == "source_review" and status == "missing" and "1 個" in detail
+               for stage, status, detail in activity)
 
 
 def test_public_search_uses_later_relevant_page_after_pdf_and_wrong_school(services):
@@ -1363,6 +1391,39 @@ def test_zero_source_estimate_input_retains_school_english_alias():
     assert estimate_input.evidence == []
 
 
+def test_estimate_input_distinguishes_empty_search_from_unavailable_research():
+    from exangent.domain.preference_research import (
+        PreferenceTopicResult,
+        ResearchIntent,
+    )
+
+    def topic(preference_id, status, unresolved_reason=None):
+        intent = ResearchIntent(
+            preference_id=preference_id, text=preference_id, topic=preference_id,
+            scope="school", metric="qualitative", direction="match",
+            query_templates=["{school} campus life"], unresolved_reason=unresolved_reason,
+        )
+        return PreferenceTopicResult(intent=intent, status=status, reason="搜尋狀態")
+
+    facts = SchoolRankingFacts(preference_research_active=True, preference_topics=[
+        topic("unavailable", "unavailable"),
+        topic("no_result", "missing"),
+        topic("no_query", "missing", "無法規劃安全查詢"),
+    ])
+    group = {"school_id": "s1", "school_name": "Example", "country": "France"}
+
+    estimate_input = ExplorationService._estimate_input(group, facts)
+
+    assert set(estimate_input.research_unavailable_preference_ids) == {"unavailable", "no_query"}
+    failed_input = ExplorationService._estimate_input(
+        group, facts, research_status="research_failed",
+        preference_ids=["unavailable", "no_result", "no_query"],
+    )
+    assert set(failed_input.research_unavailable_preference_ids) == {
+        "unavailable", "no_result", "no_query",
+    }
+
+
 def test_same_day_empty_public_search_reuses_attempt_instead_of_searching_again(services):
     store, school_store = services
     session_id, _ = seed_ready_session(store, 1)
@@ -1382,20 +1443,24 @@ def test_same_day_empty_public_search_reuses_attempt_instead_of_searching_again(
     )
 
     first = researcher(candidate, "ignored-group-key")
-    second = researcher(candidate, "ignored-group-key")
+    reused_activity = []
+    second = researcher(candidate, "ignored-group-key",
+                        progress=lambda stage, status, detail: reused_activity.append((stage, status, detail)))
 
     assert search.calls == 1
     assert first.gaps == second.gaps
     assert any("已搜尋公開網頁" in gap for gap in second.gaps)
+    assert any(stage == "source_review" and status == "missing"
+               for stage, status, _ in reused_activity)
 
 
-def test_new_research_pipeline_retries_an_old_same_day_search_attempt(services):
+def test_new_research_pipeline_retries_previous_same_day_search_attempt(services):
     store, school_store = services
     session_id, _ = seed_ready_session(store, 1)
     candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
     school_id = make_school_identity(candidate.country, candidate.name).identity_key
     assert school_id is not None
-    school_store.record_public_search_attempt(school_id, date(2026, 11, 17), pipeline_version=3)
+    school_store.record_public_search_attempt(school_id, date(2026, 11, 17), pipeline_version=13)
 
     class Search:
         def __init__(self):
@@ -1471,6 +1536,8 @@ def test_cached_overview_and_student_life_do_not_hide_missing_course_and_housing
 
 
 def test_city_cost_failure_keeps_cached_school_facts(services, monkeypatch):
+    from exangent.domain.preference_research import ResearchIntent
+
     store, school_store = services
     session_id, _ = seed_ready_session(store, 1)
     candidate = Candidate.model_validate(store.get_reviewed_candidates(session_id)[0])
@@ -1493,11 +1560,17 @@ def test_city_cost_failure_keeps_cached_school_facts(services, monkeypatch):
     ])
     school_store.record_public_search_attempt(school_id, date(2026, 11, 17), pipeline_version=RESEARCH_PIPELINE_VERSION)
     researcher = SelectedSchoolResearcher(school_store, today=date(2026, 11, 17))
-    def fail_city_search(*_args):
+    def fail_city_search(*_args, **_kwargs):
         raise RuntimeError("temporary city cost provider failure")
     monkeypatch.setattr(researcher, "_search_city_budget", fail_city_search)
     events = []
-    result = researcher(candidate, school_id, progress=lambda stage, status, detail: events.append((stage, status, detail)))
+    intent = ResearchIntent(
+        preference_id="cost", text="生活費低一點", topic="城市每月總額",
+        scope="city", metric="monthly_student_budget", direction="lower",
+        query_templates=["{city} {country} student monthly living cost including rent"],
+    )
+    result = researcher(candidate, school_id, intents=[intent],
+                        progress=lambda stage, status, detail: events.append((stage, status, detail)))
     assert any(fact.field == "overview" for fact in result.facts)
     assert any(stage == "city_budget" and status == "failed" for stage, status, _ in events)
 

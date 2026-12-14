@@ -11,7 +11,7 @@ from exangent.domain.preference_estimate import (
     SchoolEstimateInput,
 )
 
-ESTIMATE_PROMPT_VERSION = 3
+ESTIMATE_PROMPT_VERSION = 6
 
 _COST_WORDS = re.compile(
     r"生活費|物價|花費|費用|預算|住宿|房租|租金|每月支出|"
@@ -41,13 +41,34 @@ class PreferenceEstimateService:
     ) -> list[PreferenceEstimate]:
         if not preferences or not schools:
             return []
+        results: list[PreferenceEstimate] = []
+        for start in range(0, len(preferences), 12):
+            results.extend(self._estimate_batch(preferences[start:start + 12], schools))
+        return results
+
+    def _estimate_batch(
+        self, preferences: list[ExplorationPreference], schools: list[SchoolEstimateInput],
+    ) -> list[PreferenceEstimate]:
+        allowed = {(school.school_id, preference.id) for school in schools for preference in preferences}
+        unavailable_pairs = allowed & {
+            (school.school_id, preference_id)
+            for school in schools for preference_id in school.research_unavailable_preference_ids
+        }
+        if unavailable_pairs == allowed:
+            return [PreferenceEstimate(school_id=school.school_id, preference_id=preference.id,
+                                       basis="unknown", reason="偏好來源搜尋未完成，暫不估計。")
+                    for preference in preferences for school in schools]
         adapter = self.adapter or self._default_adapter()
         payload = {
             "preferences": [{"id": item.id, "text": item.value, "key": item.key} for item in preferences],
             "schools": [school.model_dump(mode="json") for school in schools],
         }
-        allowed = {(school.school_id, preference.id) for school in schools for preference in preferences}
         evidence = {school.school_id: {} for school in schools}
+        direct_evidence_pairs = {
+            (school.school_id, item.preference_id)
+            for school in schools for item in school.evidence
+            if item.preference_id and item.excerpt.strip()
+        }
         preferences_by_id = {item.id: item for item in preferences}
         for school in schools:
             for item in school.evidence:
@@ -67,7 +88,11 @@ class PreferenceEstimateService:
                     pair = (estimate.school_id, estimate.preference_id)
                     if pair not in allowed or (pair in saved and saved[pair].score is not None):
                         continue
+                    if pair in unavailable_pairs and estimate.score is not None:
+                        continue
                     if estimate.basis == "general_knowledge" and estimate.source_quotes:
+                        continue
+                    if estimate.basis == "general_knowledge" and pair in direct_evidence_pairs:
                         continue
                     if estimate.basis in {"source_grounded", "mixed"} and not estimate.source_quotes:
                         continue
@@ -86,18 +111,24 @@ class PreferenceEstimateService:
                         or (interval is not None and interval.includes_housing is not True)
                     ):
                         continue
-                    matched_excerpts = []
+                    matched_sources = []
                     for quote in estimate.source_quotes:
                         candidates = evidence[estimate.school_id].get(quote.source_id, [])
                         match = next((source for source in candidates if quote.excerpt in source.excerpt
                                       and source.preference_id in {None, estimate.preference_id}), None)
                         if match is None:
                             break
-                        matched_excerpts.append(match.excerpt)
-                    if len(matched_excerpts) != len(estimate.source_quotes):
+                        matched_sources.append(match)
+                    if len(matched_sources) != len(estimate.source_quotes):
                         continue
+                    if pair in direct_evidence_pairs and estimate.basis in {"source_grounded", "mixed"} and not any(
+                        source.preference_id == estimate.preference_id for source in matched_sources
+                    ):
+                        continue
+                    matched_excerpts = [source.excerpt for source in matched_sources]
                     if estimate.basis == "source_grounded" and (
-                        not _source_supports_direct_claim(estimate, matched_excerpts)
+                        preference.key == "climate"
+                        or not _source_supports_direct_claim(estimate, matched_excerpts)
                         or any(source.status in {"partial", "conflict"} for quote in estimate.source_quotes
                                for source in evidence[estimate.school_id][quote.source_id]
                                if quote.excerpt in source.excerpt)
@@ -105,7 +136,17 @@ class PreferenceEstimateService:
                         estimate = estimate.model_copy(update={
                             "basis": "mixed",
                             "uncertainty": (estimate.uncertainty + "；" if estimate.uncertainty else "")
-                                           + "來源只支持部分敘述，估計含模型推論。",
+                                           + ("氣候來源提供觀測資料；與個人天氣偏好的符合程度仍由 AI 推論。"
+                                              if preference.key == "climate" else
+                                              "來源只支持部分敘述，估計含模型推論。"),
+                        })
+                    if estimate.basis == "general_knowledge" and not estimate.uncertainty.strip():
+                        estimate = estimate.model_copy(update={
+                            "uncertainty": "AI 主觀推估；缺少可核對的逐校來源。",
+                        })
+                    elif estimate.basis == "mixed" and not estimate.uncertainty.strip():
+                        estimate = estimate.model_copy(update={
+                            "uncertainty": "AI 推論只獲得部分來源支持，實際符合程度未核對。",
                         })
                     saved[pair] = estimate.model_copy(update={
                         "generated_at": estimate.generated_at or datetime.now(UTC)
@@ -127,7 +168,8 @@ class PreferenceEstimateService:
                 "reference_estimates": [],
             }
             collect(adapter.estimate(compact_payload))
-        unresolved = [pair for pair in allowed if pair not in saved or saved[pair].score is None]
+        unresolved = [pair for pair in allowed if pair not in unavailable_pairs
+                      and (pair not in saved or saved[pair].score is None)]
         if unresolved:
             focus = set(unresolved)
             retry_schools = []
@@ -156,6 +198,12 @@ class PreferenceEstimateService:
         for preference in preferences:
             for school in schools:
                 pair = (school.school_id, preference.id)
+                if pair in unavailable_pairs:
+                    results.append(PreferenceEstimate(
+                        school_id=school.school_id, preference_id=preference.id,
+                        basis="unknown", reason="偏好來源搜尋未完成，暫不估計。",
+                    ))
+                    continue
                 estimate = saved.get(pair)
                 if estimate is not None:
                     if estimate.score is None and not estimate.reason.strip():

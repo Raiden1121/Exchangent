@@ -3,6 +3,13 @@ from datetime import date
 from exangent.adapters.azure.foundry_web import FoundryWebSearchUnavailable
 from exangent.adapters.school_store import SchoolStore
 from exangent.domain.models import Candidate
+from exangent.domain.preference_research import ResearchIntent
+from exangent.domain.school_cost import city_monthly_total
+from exangent.domain.school_information import (
+    SchoolFact,
+    SchoolSource,
+    city_identity_key,
+)
 from exangent.services.exploration import SelectedSchoolResearcher
 from exangent.services.school_information import SchoolInformationService
 
@@ -69,6 +76,12 @@ def candidate(name):
                      program="Exchange", home_reviewed=True, raw_cells={"City": "Munich"})
 
 
+def cost_intents():
+    return [ResearchIntent(preference_id="cost", text="生活費低一點", topic="城市學生月生活費",
+                           scope="city", metric="monthly_student_budget", direction="lower",
+                           query_templates=["{city} {country} student monthly living cost including rent"])]
+
+
 def test_selected_schools_share_verified_city_budget_without_repeating_city_search(tmp_path):
     store = SchoolStore(tmp_path / "app.sqlite")
     searcher = Searcher()
@@ -77,8 +90,8 @@ def test_selected_schools_share_verified_city_budget_without_repeating_city_sear
     researcher = SelectedSchoolResearcher(store, information_service=information,
                                           web_searcher=searcher, today=date(2026, 11, 17))
 
-    first = researcher(candidate("University One"), "school-one")
-    second = researcher(candidate("University Two"), "school-two")
+    first = researcher(candidate("University One"), "school-one", intents=cost_intents())
+    second = researcher(candidate("University Two"), "school-two", intents=cost_intents())
 
     assert any(fact.field == "campus_city" for fact in first.facts)
     assert any(fact.source_type == "city_web" and fact.status == "usable" for fact in first.facts)
@@ -100,6 +113,59 @@ def test_explicit_non_cost_intents_do_not_search_city_budget(tmp_path):
     assert result.city == "Munich"
     assert not any('"Munich"' in query for query in searcher.queries)
     assert not any(fact.source_type == "city_web" for fact in result.facts)
+
+
+def test_partial_saved_city_price_does_not_block_a_housing_inclusive_total(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    city_key = city_identity_key("Germany", "Munich")
+    assert city_key
+    prior_source = SchoolSource(
+        source_id="partial-city", source_type="city_web", school_id=city_key,
+        school_name="Munich", city_name="Munich", country="Germany",
+        url="https://students.example.de/partial", title="Partial budget", content_hash="a" * 64,
+    )
+    prior_fact = SchoolFact(
+        id="partial-fact", school_id=city_key, field="living_cost", value="EUR 850 per month",
+        excerpt="Munich student living costs without rent are EUR 850 per month (2026).",
+        source_id="partial-city", source_type="city_web", source_title="Partial budget",
+        source_url=prior_source.url, content_hash="a" * 64, document_year="2026", status="usable",
+    )
+    store.save_school_information(prior_source, [prior_fact])
+
+    class Search:
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query):
+            self.queries.append(query)
+            return ([{"url": "https://students.example.de/partial", "title": "Partial budget"},
+                     {"url": "https://students.example.de/full", "title": "Full budget"}]
+                    if '"Munich"' in query else [])
+
+    class BudgetReader:
+        def read(self, url):
+            suffix = "including rent" if url.endswith("/full") else "without rent"
+            amount = "1100" if url.endswith("/full") else "850"
+            return {"final_url": url, "title": "Student budget",
+                    "text": f"Munich, Germany. Munich student living costs {suffix} are EUR {amount} per month (2026).",
+                    "document_year": "2026"}
+
+    class BudgetExtractor:
+        def extract(self, text, _school_name, _source):
+            excerpt = text.split(". ", 1)[1]
+            return [{"field": "living_cost", "value": "EUR 1100 per month" if "including" in excerpt
+                     else "EUR 850 per month", "excerpt": excerpt}]
+
+    searcher = Search()
+    information = SchoolInformationService(store, extractor=BudgetExtractor(),
+                                           page_reader=BudgetReader(), today=date(2026, 11, 17))
+    researcher = SelectedSchoolResearcher(store, information_service=information,
+                                          web_searcher=searcher, today=date(2026, 11, 17))
+
+    result = researcher(candidate("University One"), "school-one", intents=cost_intents())
+
+    assert any('"Munich"' in query for query in searcher.queries)
+    assert city_monthly_total("Germany", "Munich", result.facts, as_of=date(2026, 11, 17)).origin == "source"
 
 
 def test_retry_reuses_usable_preference_topic_and_researches_missing_topic(tmp_path):
@@ -134,7 +200,7 @@ def test_retry_reuses_usable_preference_topic_and_researches_missing_topic(tmp_p
     assert calls == ["quiet", "support", "support"]
 
 
-def test_school_scoped_monthly_budget_uses_planned_school_query(tmp_path):
+def test_monthly_budget_pref_searches_verified_city_even_when_planner_used_school_scope(tmp_path):
     from exangent.domain.preference_research import ResearchIntent
 
     class CostSearcher:
@@ -143,13 +209,13 @@ def test_school_scoped_monthly_budget_uses_planned_school_query(tmp_path):
 
         def search(self, query):
             self.queries.append(query)
-            return ([{"url": "https://universityone.example.de/costs", "title": "Student costs"}]
-                    if "student monthly budget" in query else [])
+            return ([{"url": "https://students.example.de/munich-budget", "title": "Munich student costs"}]
+                    if '"Munich"' in query else [])
 
     class CostReader:
         def read(self, url):
-            return {"final_url": url, "title": "University One student costs",
-                    "text": "University One in Munich. Total student living expenses including rent: EUR 1100 per month (2026).",
+            return {"final_url": url, "title": "Munich student costs",
+                    "text": "Munich, Germany. Total student living expenses including rent: EUR 1100 per month (2026).",
                     "document_year": "2026"}
 
     class CostExtractor:
@@ -169,9 +235,10 @@ def test_school_scoped_monthly_budget_uses_planned_school_query(tmp_path):
 
     result = researcher(candidate("University One"), "school-one", intents=[intent])
 
-    assert "University One student monthly budget" in searcher.queries
+    assert any('"Munich"' in query for query in searcher.queries)
+    assert "University One student monthly budget" not in searcher.queries
     assert result.preference_topics[0].status == "usable"
-    assert any(fact.field == "living_cost" for fact in result.facts)
+    assert any(fact.field == "living_cost" and fact.source_type == "city_web" for fact in result.facts)
 
 
 def test_school_cost_search_reads_pdf_on_verified_school_host(tmp_path):
@@ -224,8 +291,10 @@ def test_research_reports_real_search_and_cached_city_steps(tmp_path):
     first_events = []
     second_events = []
 
-    researcher(candidate("University One"), "school-one", progress=lambda *event: first_events.append(event))
-    researcher(candidate("University Two"), "school-two", progress=lambda *event: second_events.append(event))
+    researcher(candidate("University One"), "school-one", intents=cost_intents(),
+               progress=lambda *event: first_events.append(event))
+    researcher(candidate("University Two"), "school-two", intents=cost_intents(),
+               progress=lambda *event: second_events.append(event))
 
     assert ("school_search", "running", "正在搜尋學校公開頁面。") in first_events
     assert any(stage == "source_review" and status == "complete" for stage, status, _ in first_events)
@@ -250,9 +319,38 @@ def test_unverified_city_does_not_trigger_city_budget_search(tmp_path):
     chosen = candidate("University One")
     chosen.raw_cells = {}
 
-    result = researcher(chosen, "school-one")
+    result = researcher(chosen, "school-one", intents=cost_intents())
 
     assert not any(fact.source_type == "city_web" for fact in result.facts)
+    assert not any('"Munich"' in query for query in searcher.queries)
+
+
+def test_climate_preference_without_verified_city_reports_city_gap(tmp_path):
+    store = SchoolStore(tmp_path / "app.sqlite")
+    searcher = Searcher()
+
+    class NoCityExtractor:
+        def extract(self, text, school_name, source):
+            return [{"field": "overview", "value": "welcomes exchange students",
+                     "excerpt": f"{school_name} welcomes exchange students."}]
+
+    information = SchoolInformationService(store, extractor=NoCityExtractor(), page_reader=Reader(),
+                                           today=date(2026, 11, 17))
+    researcher = SelectedSchoolResearcher(store, information_service=information,
+                                          web_searcher=searcher, today=date(2026, 11, 17))
+    chosen = candidate("University One")
+    chosen.raw_cells = {}
+    events = []
+    intent = ResearchIntent(preference_id="climate", text="天氣不要長年下雨",
+                            topic="城市長期氣候：每月氣溫與降雨", scope="city",
+                            metric="climate_normals", direction="match",
+                            query_templates=["{city} {country} climate normals temperature rainfall"])
+
+    result = researcher(chosen, "school-one", progress=lambda *event: events.append(event),
+                        intents=[intent])
+
+    assert result.preference_topics[0].status == "missing"
+    assert any(stage == "city" and "城市資料" in detail for stage, _status, detail in events)
     assert not any('"Munich"' in query for query in searcher.queries)
 
 
@@ -274,7 +372,7 @@ def test_city_budget_retries_one_transient_search_failure(tmp_path, monkeypatch)
                                           web_searcher=searcher, today=date(2026, 11, 17))
     monkeypatch.setattr("exangent.services.exploration.sleep", lambda _: None)
 
-    result = researcher(candidate("University One"), "school-one")
+    result = researcher(candidate("University One"), "school-one", intents=cost_intents())
 
     assert sum('"Munich"' in query for query in searcher.queries) == 2
     assert any(fact.source_type == "city_web" and fact.status == "usable" for fact in result.facts)

@@ -1,3 +1,5 @@
+import hashlib
+import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -185,8 +187,16 @@ PreferenceKey = Literal[
     "course_interest",
     "lifestyle",
     "transport",
+    "climate",
     "other",
 ]
+
+_CLIMATE_WORD = re.compile(
+    r"天氣|氣候|氣溫|溫度|降雨|下雨|雨季|多雨|少雨|乾燥|濕度|"
+    r"\b(?:weather|climate|temperature|rainfall|rainy|precipitation|humidity)\b",
+    re.IGNORECASE,
+)
+_COURSE_WORD = re.compile(r"課程|學科|系所|\b(?:course|class|major|program)\b", re.IGNORECASE)
 AdvisorSlot = Literal[
     "home_institution",
     "degree",
@@ -311,6 +321,39 @@ class PreferenceFactor(BaseModel):
     negated: bool = False
     confidence: float | None = Field(default=None, ge=0, le=1)
     confirmed: bool = False
+    item_id: str = ""
+    original_text: str = ""
+    subjective: bool = False
+
+    @model_validator(mode="after")
+    def stable_item_identity(self) -> "PreferenceFactor":
+        # Older sessions stored weather wishes under the generic category.
+        # Reclassify only clear climate phrases; preserve each item's existing ID.
+        if self.key in {"other", "lifestyle"}:
+            phrase = f"{self.value} {self.evidence}"
+            if _CLIMATE_WORD.search(phrase) and not _COURSE_WORD.search(phrase):
+                self.key = "climate"
+        if not self.item_id:
+            identity = f"{self.key}\0{self.value}\0{self.evidence}"
+            self.item_id = hashlib.sha256(identity.encode()).hexdigest()[:20]
+        if not self.original_text:
+            self.original_text = self.evidence
+        return self
+
+
+class PendingPreference(BaseModel):
+    """One PII-redacted preference awaiting the applicant's decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    original_text: str
+    latest_text: str
+    follow_up_count: int = Field(default=0, ge=0)
+
+
+def pending_preference_id(text: str, ordinal: int) -> str:
+    return hashlib.sha256(f"{ordinal}:{text}".encode()).hexdigest()[:20]
 
 
 class PreferenceDraft(BaseModel):
@@ -321,6 +364,22 @@ class PreferenceDraft(BaseModel):
     factors: list[PreferenceFactor] = Field(default_factory=list)
     entities: list[NamedEntity] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
+    pending_items: list[PendingPreference] = Field(default_factory=list)
+    active_pending_id: str | None = None
+
+    @model_validator(mode="after")
+    def migrate_legacy_unresolved(self) -> "PreferenceDraft":
+        if not self.pending_items and self.unresolved:
+            self.pending_items = [
+                PendingPreference(
+                    id=pending_preference_id(text, index),
+                    original_text=text, latest_text=text,
+                )
+                for index, text in enumerate(self.unresolved) if text.strip()
+            ]
+        if self.pending_items and self.active_pending_id is None:
+            self.active_pending_id = self.pending_items[0].id
+        return self
 
 
 class ConfirmedPreference(BaseModel):
@@ -383,6 +442,7 @@ class AdvisorState(BaseModel):
     retry_available: bool = False
     revision_mode: bool = False
     revision_preference_key: PreferenceKey | None = None
+    revision_preference_id: str | None = None
     resume_question: str | None = None
     resume_field: AdvisorQuestionSlot | None = None
     resume_phase: Literal["intake", "follow_up"] | None = None
@@ -402,6 +462,7 @@ class AdvisorTurnRequest(BaseModel):
     skip: bool = False
     revise_field: AdvisorSlot | None = None
     revise_preference_key: PreferenceKey | None = None
+    revise_preference_id: str | None = None
     retry: bool = False
 
     @model_validator(mode="after")
@@ -512,6 +573,9 @@ class AdvisorAgentProposal(BaseModel):
     fact_updates: AdvisorFactUpdates = Field(default_factory=AdvisorFactUpdates)
     fact_evidence: dict[AdvisorSlot, str] = Field(default_factory=dict)
     preference_factors: list[PreferenceFactor] = Field(default_factory=list)
+    pending_preference_quotes: list[str] = Field(default_factory=list)
+    non_preference_quotes: list[str] = Field(default_factory=list)
+    clarified_preference_id: str | None = None
     clear_fields: list[AdvisorSlot] = Field(default_factory=list)
     remove_preference_keys: list[PreferenceKey] = Field(default_factory=list)
     unresolved: list[AdvisorSlot] = Field(default_factory=list)

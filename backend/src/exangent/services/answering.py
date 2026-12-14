@@ -123,6 +123,7 @@ class AnsweringService:
             "kind": evidence["kind"],
             "title": evidence["title"],
             "excerpt": evidence["excerpt"],
+            "excerpt_zh_hant": evidence.get("excerpt_zh_hant"),
             "page": evidence.get("page"),
             "url": evidence.get("url"),
             "document_id": evidence.get("document_id"),

@@ -617,6 +617,23 @@ a:hover { color: #0c405f; }
 .school-questions textarea { min-height: 92px; }
 .school-questions form button { min-height: 44px; }
 
+.voice-input { display: grid; gap: 8px; min-width: 0; }
+.voice-input textarea { display: block; width: 100%; position: relative; z-index: 1; background: #fffdfdf0; }
+.voice-input-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.voice-input-controls label { font-size: .85rem; font-weight: 650; }
+.voice-input-controls select { width: auto; min-width: 130px; }
+.voice-input-controls button { width: auto; display: inline-flex; align-items: center; gap: 6px; }
+.voice-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 18px; background: #10192ecb; }
+.voice-dialog { width: min(100%, 420px); display: grid; justify-items: center; gap: 16px; padding: 28px 24px; border-radius: 22px; color: #172235; background: #fff; box-shadow: 0 24px 80px #0005; text-align: center; }
+.voice-dialog h3, .voice-dialog p { margin: 0; }
+.voice-dialog p { min-height: 42px; }
+.voice-dialog button { width: auto; display: inline-flex; align-items: center; gap: 7px; }
+.source-quote { margin-top: 7px; font-size: .92rem; }
+.source-quote p { margin: 0 0 5px; }
+.source-quote summary { cursor: pointer; color: #2d558c; font-weight: 650; }
+.source-quote blockquote { margin: 8px 0; padding: 8px 12px; border-left: 3px solid #7c9dd8; color: #43506a; }
+.city-monthly-cost p { margin: 0; font-weight: 650; }
+
 /* Step 4 comparison and Step 5 research workspace */
 .exploration-live-panel { border: 2px solid #225d80; background: linear-gradient(135deg, #edf8fb, #f8fbff); box-shadow: 0 8px 24px #173c5b15; }
 .exploration-live-current { padding: 10px 12px; border-radius: 9px; background: #fff; color: #183f5d; }

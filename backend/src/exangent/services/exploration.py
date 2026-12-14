@@ -49,7 +49,7 @@ from exangent.domain.ranking import (
     confirmed_preference_factors,
     parse_budget_preference,
 )
-from exangent.domain.school_cost import summarize_school_costs
+from exangent.domain.school_cost import city_monthly_total, summarize_school_costs
 from exangent.domain.school_identity import (
     candidate_school_aliases,
     make_school_identity,
@@ -81,7 +81,7 @@ from exangent.services.school_summary import SUMMARY_VERSION, SchoolSummaryServi
 
 BATCH_SIZE = 20
 RESEARCH_WORKERS = 2
-RESEARCH_PIPELINE_VERSION = 12
+RESEARCH_PIPELINE_VERSION = 14
 SCHOOL_LIST_FILENAME = "116exchangeschoollist-1022.pdf"
 logger = logging.getLogger(__name__)
 
@@ -176,61 +176,46 @@ class SelectedSchoolResearcher:
             self._search_public_pages(candidate, identity.identity_key, report, minimal=intents is not None)
             cached = self.information_service.get_intro_facts(identity.identity_key)
         else:
-            report("school_search", "complete", "重用已保存來源，今天不重複搜尋。" if cached.sources
-                   else "今天已查找過公開頁面，暫不重複搜尋。")
-            report("source_review", "complete", "重用先前已核對的來源。" if cached.sources
+            report("school_search", "complete" if cached.sources else "missing",
+                   "重用已保存來源，今天不重複搜尋。" if cached.sources
+                   else "今天已查找過公開頁面，但尚無可核對來源。")
+            report("source_review", "complete" if cached.sources else "missing",
+                   "重用先前已核對的來源。" if cached.sources
                    else "目前沒有已核對的公開來源。")
 
         city = verified_city(candidate, cached.facts)
         report("city", "complete" if city else "skipped",
-               f"已核對校區城市：{city}。" if city else "尚無可核對的校區城市，不能查找城市生活費。")
+               f"已核對校區城市：{city}。" if city else "尚無可核對的校區城市，不能查找城市資料。")
         city_intro = None
-        cost_needed = intents is None or any(
-            intent.metric in {"city_price_index", "monthly_student_budget"} and intent.scope == "city"
-            for intent in intents
+        cost_needed = any(
+            intent.metric in {"city_price_index", "monthly_student_budget"}
+            for intent in intents or []
         )
-        school_cost_intents = [intent for intent in intents or []
-                               if intent.metric == "monthly_student_budget" and intent.scope == "school"]
         aliases = self._candidate_aliases(candidate)
         search_name = aliases[1] if len(aliases) > 1 else candidate.name
-        cost_queries = None if intents is None else [
-            template.format(
+        translation_service = self.preference_service or PreferenceResearchService(
+            self.school_store, information_service=self.information_service, searcher=self.web_searcher,
+        )
+        cost_queries = [
+            (template.format(
                 school=search_name, name=search_name, country=candidate.country,
-                city=city or "", campus=self._candidate_campus(candidate) or "",
-            )
-            for intent in intents if intent.metric in {"city_price_index", "monthly_student_budget"}
+                city=f'"{city}"' if city else "", campus=self._candidate_campus(candidate) or "",
+            ) + " " + translation_service._english_preference(intent.text)).strip()[:350]
+            for intent in intents or [] if intent.metric in {"city_price_index", "monthly_student_budget"}
             and intent.scope == "city"
             for template in intent.query_templates if _safe_template(template, "city")
         ][:3]
-        if school_cost_intents and not any(
-            fact.field == "living_cost" and fact.status == "usable"
-            and parse_monthly_total(fact.value, fact.excerpt)
-            for fact in cached.facts
-        ):
-            school_queries = [
-                template.format(school=search_name, name=search_name,
-                                country=candidate.country, city=city or "",
-                                campus=self._candidate_campus(candidate) or "")
-                for intent in school_cost_intents for template in intent.query_templates
-                if _safe_template(template, "school")
-            ][:3]
-            if school_queries:
-                report("school_search", "running", "正在查找已選學校的學生完整月費。")
-                self._search_school_cost(candidate, identity.identity_key, school_queries)
-                cached = self.information_service.get_intro_facts(identity.identity_key)
-        if cost_needed and city and not any(
-            fact.field == "living_cost" and fact.status == "usable"
-            and parse_monthly_total(fact.value, fact.excerpt)
-            for fact in cached.facts
-        ):
+        if not cost_queries:
+            cost_queries = None
+        if cost_needed and city:
             city_key = city_identity_key(candidate.country, city)
             if city_key:
                 with self._city_locks_guard:
                     lock = self._city_locks.setdefault(city_key, Lock())
                 with lock:
                     city_intro = self.information_service.get_intro_facts(city_key)
-                    if (not any(fact.field == "living_cost" and fact.status == "usable"
-                                for fact in city_intro.facts)
+                    if (city_monthly_total(candidate.country, city, city_intro.facts,
+                                           as_of=self.today).origin != "source"
                             and self.school_store.last_public_search_attempt(
                                 city_key, pipeline_version=RESEARCH_PIPELINE_VERSION
                             ) != self.today):
@@ -271,7 +256,7 @@ class SelectedSchoolResearcher:
             if reused is not None and reused.intent == intent:
                 topic = reused
             elif intent.metric in {"city_price_index", "monthly_student_budget"}:
-                related = [fact for fact in [*cached.facts, *(city_intro.facts if city_intro else [])]
+                related = [fact for fact in (city_intro.facts if city_intro else [])
                            if fact.field == "living_cost"]
                 summary = summarize_school_costs(related, None, self.today)
                 index = self.school_store.get_city_index(candidate.country, city) if city else None
@@ -388,10 +373,13 @@ class SelectedSchoolResearcher:
                 "public_search_no_pages",
                 "已搜尋公開網頁，但沒有找到可安全讀取的相關學校頁面。",
             )
-        report("school_search", "complete", "公開學校頁面搜尋已結束。")
-        report("source_review", "complete" if accepted_total else "skipped",
+        report("school_search", "complete" if attempted_pages else "missing",
+               f"搜尋取得 {attempted_pages} 個候選頁面。" if attempted_pages
+               else "搜尋未取得可讀取的學校頁面。")
+        report("source_review", "complete" if accepted_total else "missing" if attempted_pages else "skipped",
                f"已核對 {accepted_total} 個相關公開頁面。" if accepted_total
-               else "找到的頁面尚無可引用的學校介紹資料。")
+               else f"已讀取 {attempted_pages} 個候選頁面，但都未通過學校身分或原句核對。" if attempted_pages
+               else "沒有候選頁面可供核對。")
         if not self.school_store.has_retryable_school_information_gap(school_id):
             self.school_store.record_public_search_attempt(
                 school_id, self.today, pipeline_version=RESEARCH_PIPELINE_VERSION
@@ -491,9 +479,9 @@ class SelectedSchoolResearcher:
                     title=str(result.get("title") or "城市學生生活費")[:300],
                     observed_at=self.today,
                 )
-                if any(fact.status == "usable" and fact.field == "living_cost"
-                       and parse_monthly_total(fact.value, fact.excerpt)
-                       for fact in self.information_service.extract_school_facts(city_key, source)):
+                self.information_service.extract_school_facts(city_key, source)
+                if city_monthly_total(country, city, self.information_service.get_intro_facts(city_key).facts,
+                                      as_of=self.today).origin == "source":
                     self.school_store.record_public_search_attempt(
                         city_key, self.today, pipeline_version=RESEARCH_PIPELINE_VERSION
                     )
@@ -923,8 +911,16 @@ class ExplorationService:
                 job.get("source_versions", {}), job["selection_version"],
             ).preferences
             if preferences:
-                schools = [self._estimate_input(group, facts_by_school.get(group["school_id"], SchoolRankingFacts()))
-                           for group in groups]
+                preference_ids = [item.id for item in preferences]
+                schools = [self._estimate_input(
+                    group, facts_by_school.get(group["school_id"], SchoolRankingFacts()),
+                    research_status=outcomes_by_school[group["school_id"]].get("research_status"),
+                    preference_ids=preference_ids,
+                ) for group in groups]
+                unavailable_by_school = {
+                    school.school_id: set(school.research_unavailable_preference_ids)
+                    for school in schools
+                }
                 saved_rates = self.school_store.latest_exchange_rate_snapshot()
                 if saved_rates is not None:
                     schools = [school if school.exchange_rates is not None else school.model_copy(
@@ -939,7 +935,9 @@ class ExplorationService:
                         school_id = group["school_id"]
                         previous = facts_by_school.get(school_id, SchoolRankingFacts())
                         current = [item for item in estimates if item.school_id == school_id]
-                        valid = {item.preference_id: item for item in previous.preference_estimates if item.score is not None}
+                        valid = {item.preference_id: item for item in previous.preference_estimates
+                                 if item.score is not None
+                                 and item.preference_id not in unavailable_by_school[school_id]}
                         valid.update({item.preference_id: item for item in current if item.score is not None})
                         merged = [valid.get(preference.id) or next(
                             (item for item in current if item.preference_id == preference.id), None
@@ -1483,7 +1481,10 @@ class ExplorationService:
         return f"id:{source_id or 'unknown'}"
 
     @staticmethod
-    def _estimate_input(group: dict, facts: SchoolRankingFacts) -> SchoolEstimateInput:
+    def _estimate_input(
+        group: dict, facts: SchoolRankingFacts, *, research_status: str | None = None,
+        preference_ids: list[str] | None = None,
+    ) -> SchoolEstimateInput:
         evidence = []
         seen = set()
         for topic in facts.preference_topics:
@@ -1513,10 +1514,18 @@ class ExplorationService:
                 observed_at=fact.observed_at, document_year=fact.document_year,
                 scope=getattr(fact, "scope", None), status=fact.status,
             ))
+        unavailable_ids = {
+            topic.intent.preference_id for topic in facts.preference_topics
+            if topic.status == "unavailable" or topic.intent.unresolved_reason
+            or (topic.intent.scope == "city" and not facts.city)
+        }
+        if research_status in {"research_failed", "skipped"}:
+            unavailable_ids.update(preference_ids or [])
         return SchoolEstimateInput(
             school_id=group["school_id"], school_name=group["school_name"],
             country=group["country"], aliases=group.get("school_aliases", []), city=facts.city,
             evidence=evidence[:25], exchange_rates=facts.exchange_rates,
+            research_unavailable_preference_ids=sorted(unavailable_ids),
         )
 
     @staticmethod

@@ -37,6 +37,150 @@ def test_general_knowledge_estimate_can_score_a_free_text_preference():
     assert adapter.calls[0]["preferences"][0]["text"] == "想要安靜的校園"
 
 
+def test_general_knowledge_score_without_uncertainty_gets_subjective_label():
+    preferences, schools = _inputs()
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.6,
+        "value": "可能符合", "reason": "依一般情況粗估", "basis": "general_knowledge",
+    }]})
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+    assert result.score == 0.6
+    assert result.basis == "general_knowledge"
+    assert "AI" in result.uncertainty
+    assert "主觀" in result.uncertainty
+
+
+def test_relevant_researched_source_must_be_used_before_accepting_ai_only_score():
+    preferences = [ExplorationPreference(id="p1", key="climate", value="全年約20-30度")]
+    schools = [SchoolEstimateInput(
+        school_id="s1", school_name="Example", country="France", city="Lyon",
+        evidence=[{"source_id": "climate-1", "preference_id": "p1", "status": "usable",
+                   "excerpt": "July mean daily maximum temperature is 26 C.",
+                   "title": "Lyon climate normals", "url": "https://weather.example.org/lyon"}],
+    )]
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.8,
+        "value": "氣候適合", "basis": "general_knowledge", "uncertainty": "粗估",
+    }]})
+
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+
+    assert result.basis == "unknown"
+    assert result.score is None
+    assert len(adapter.calls) == 2
+    assert adapter.calls[1]["focus_pairs"] == [{"school_id": "s1", "preference_id": "p1"}]
+
+
+def test_unrelated_quote_cannot_stand_in_for_found_preference_evidence():
+    preferences = [ExplorationPreference(id="p1", key="climate", value="不要長年下雨")]
+    schools = [SchoolEstimateInput(
+        school_id="s1", school_name="Example", country="France", city="Lyon",
+        evidence=[
+            {"source_id": "climate-1", "preference_id": "p1", "status": "usable",
+             "excerpt": "Annual precipitation is 800 mm.", "title": "Climate normals"},
+            {"source_id": "campus-1", "status": "usable",
+             "excerpt": "The university has a library.", "title": "Campus overview"},
+        ],
+    )]
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.7,
+        "value": "氣候可能適合", "basis": "mixed", "uncertainty": "資料不完整",
+        "source_quotes": [{"source_id": "campus-1", "excerpt": "The university has a library."}],
+    }]})
+
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+
+    assert result.basis == "unknown"
+    assert result.score is None
+
+
+def test_search_unavailable_does_not_count_as_no_sources_found():
+    preferences = [ExplorationPreference(id="p1", key="climate", value="不要長年下雨")]
+    schools = [SchoolEstimateInput(
+        school_id="s1", school_name="Example", country="France", city="Lyon",
+        research_unavailable_preference_ids=["p1"],
+    )]
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.7,
+        "value": "可能適合", "basis": "general_knowledge", "uncertainty": "未查到來源",
+    }]})
+
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+
+    assert result.basis == "unknown"
+    assert result.score is None
+    assert "搜尋" in result.reason
+    assert adapter.calls == []
+
+
+def test_unavailable_research_blocks_only_its_own_preference():
+    preferences = [
+        ExplorationPreference(id="climate", key="climate", value="不要長年下雨"),
+        ExplorationPreference(id="campus", key="other", value="安靜的校園"),
+    ]
+    schools = [SchoolEstimateInput(
+        school_id="s1", school_name="Example", country="France", city="Lyon",
+        research_unavailable_preference_ids=["climate"],
+    )]
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": item.id, "score": 0.6,
+        "value": "可能符合", "basis": "general_knowledge", "uncertainty": "無來源",
+    } for item in preferences]})
+
+    results = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)
+
+    assert [item.basis for item in results] == ["unknown", "general_knowledge"]
+    assert len(adapter.calls) == 1
+
+
+def test_climate_match_from_one_month_is_labelled_as_inference():
+    preferences = [ExplorationPreference(id="p1", key="climate", value="全年約20-30度且不要長年下雨")]
+    schools = [SchoolEstimateInput(
+        school_id="s1", school_name="Example", country="France", city="Lyon",
+        evidence=[{"source_id": "climate-1", "preference_id": "p1",
+                   "excerpt": "July mean daily maximum temperature is 26 C.",
+                   "title": "Lyon climate normals", "url": "https://weather.example.org/lyon"}],
+    )]
+    adapter = Adapter({"estimates": [{
+        "school_id": "s1", "preference_id": "p1", "score": 0.8,
+        "value": "July mean daily maximum temperature is 26 C.",
+        "reason": "The cited month suggests a warm summer.",
+        "basis": "source_grounded", "uncertainty": "",
+        "source_quotes": [{"source_id": "climate-1",
+                           "excerpt": "July mean daily maximum temperature is 26 C."}],
+    }]})
+
+    result = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)[0]
+
+    assert result.basis == "mixed"
+    assert result.uncertainty
+
+
+def test_estimator_batches_thirteen_preferences_for_same_school_cohort():
+    preferences = [ExplorationPreference(id=f"p{i}", key="other", value=f"偏好 {i}")
+                   for i in range(13)]
+    schools = [SchoolEstimateInput(school_id=f"s{i}", school_name=f"School {i}",
+                                   country="France") for i in range(2)]
+
+    class BatchAdapter:
+        def __init__(self):
+            self.calls = []
+
+        def estimate(self, payload):
+            self.calls.append(payload)
+            return {"estimates": [{
+                "school_id": school["school_id"], "preference_id": pref["id"],
+                "score": 0.5, "value": "粗估", "basis": "general_knowledge",
+            } for pref in payload["preferences"] for school in payload["schools"]]}
+
+    adapter = BatchAdapter()
+    results = PreferenceEstimateService(adapter=adapter).estimate(preferences, schools)
+    assert len(results) == 26
+    assert [len(call["preferences"]) for call in adapter.calls] == [12, 1]
+    assert all([school["school_id"] for school in call["schools"]] == ["s0", "s1"]
+               for call in adapter.calls)
+
+
 def test_unverified_source_quote_is_rejected_per_item():
     preferences, schools = _inputs()
     adapter = Adapter({"estimates": [{

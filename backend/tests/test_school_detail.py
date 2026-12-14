@@ -3,6 +3,10 @@ from hashlib import sha256
 from io import BytesIO
 
 import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
 from exangent.adapters.official_pdf_reader import OfficialPdfDocument, OfficialPdfPage
 from exangent.adapters.page_reader import PageReadError
 from exangent.adapters.school_store import SchoolSelectionError, SchoolStore
@@ -16,6 +20,7 @@ from exangent.domain.models import (
     ProfileFacts,
     Requirement,
 )
+from exangent.domain.preference_estimate import EstimateRange, PreferenceEstimate
 from exangent.domain.school_identity import make_school_identity
 from exangent.domain.school_information import (
     SchoolFact,
@@ -31,9 +36,6 @@ from exangent.services.school_answering import SchoolAnsweringService
 from exangent.services.school_detail import SchoolDetailError, SchoolDetailService
 from exangent.services.school_information import SchoolInformationService
 from exangent.services.school_summary import SchoolSummaryService
-from fastapi.testclient import TestClient
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 
 def _home_rule() -> Requirement:
@@ -142,6 +144,89 @@ def save_fact(school_store: SchoolStore, country: str, name: str, value: str) ->
         observed_at=date(2026, 11, 17),
     )
     school_store.save_school_information(source, [fact])
+
+
+def test_detail_and_comparison_expose_only_verified_city_monthly_total(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    school_store.create_detail_research_job(session_id, school_id, "version-v1", {"status": "queued"})
+    canonical = make_school_identity("France", candidates[0].name).identity_key
+    school_source = SchoolSource(source_id="campus", source_type="general_web", school_id=canonical,
+                                 school_name=candidates[0].name, country="France",
+                                 url="https://lille.example.edu/campus", content_hash="a" * 64)
+    school_store.save_school_information(school_source, [SchoolFact(
+        id="city-fact", school_id=canonical, field="campus_city", value="Lille",
+        excerpt="University of Lille has a campus in Lille.", source_id="campus",
+        source_type="general_web", source_title="Campus", source_url=school_source.url,
+        content_hash="a" * 64,
+    ), SchoolFact(
+        id="partial-cost", school_id=canonical, field="living_cost", value="EUR 400 per month",
+        excerpt="Dormitory rent is EUR 400 per month.", source_id="campus",
+        source_type="general_web", source_title="Campus", source_url=school_source.url,
+        content_hash="a" * 64, document_year="2026",
+    )])
+    key = city_identity_key("France", "Lille")
+    city_source = SchoolSource(source_id="city-budget", source_type="city_web", school_id=key,
+                               school_name="Lille", city_name="Lille", country="France",
+                               url="https://students.example.fr/lille-budget", content_hash="b" * 64)
+    school_store.save_school_information(city_source, [SchoolFact(
+        id="budget-fact", school_id=key, field="living_cost", value="EUR 950 per month",
+        excerpt="Lille student living costs including rent are EUR 950 per month (2026).",
+        source_id="city-budget", source_type="city_web", source_title="Student budget",
+        source_url=city_source.url, content_hash="b" * 64, document_year="2026",
+    )])
+
+    service = SchoolDetailService(store, school_store)
+    detail = service.get_detail(session_id, school_id)
+    comparison = service.get_comparison(session_id)
+
+    assert detail["monthly_living_total"]["origin"] == "source"
+    assert detail["monthly_living_total"]["city"] == "Lille"
+    assert detail["monthly_living_total"]["lower"] == "950"
+    assert detail["monthly_living_total"]["source_url"] == city_source.url
+    assert comparison["schools"][0]["topics"]["living_cost"]["monthly_living_total"] == detail["monthly_living_total"]
+    monkeypatch.setattr(service, "linked_material_pages", lambda *_args: pytest.fail("cost lookup read private pages"))
+    evidence = SchoolAnsweringService(store, service).retrieval_service.retrieve(
+        session_id, "每月生活費是多少？", school_id,
+    )
+    assert [item["source_id"] for item in evidence] == ["city-budget"]
+
+
+def test_detail_ai_city_total_is_display_only_when_verified_city_has_no_source_total(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille"])
+    school_id = school_identity_key(candidates[0])
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [school_id])
+    canonical = make_school_identity("France", candidates[0].name).identity_key
+    source = SchoolSource(source_id="campus", source_type="general_web", school_id=canonical,
+        school_name=candidates[0].name, country="France", url="https://lille.example.edu/campus",
+        content_hash="a" * 64)
+    school_store.save_school_information(source, [SchoolFact(
+        id="city-fact", school_id=canonical, field="campus_city", value="Lille",
+        excerpt="University of Lille has a campus in Lille.", source_id=source.source_id,
+        source_type="general_web", source_title="Campus", source_url=source.url, content_hash="a" * 64,
+    )])
+
+    class Estimator:
+        def estimate(self, preferences, schools):
+            assert schools[0].city == "Lille"
+            return [PreferenceEstimate(school_id=school_id, preference_id=preferences[0].id,
+                score=.5, basis="general_knowledge", value="estimate", estimate_range=EstimateRange(
+                    lower=800, upper=1100, unit="EUR", period="month", includes_housing=True))]
+
+    service = SchoolDetailService(store, school_store, researcher=EmptyResearcher(),
+                                  estimate_service=Estimator())
+    job = service.start_research(session_id, school_id)
+    service.run_research(session_id, school_id, job["job_id"])
+    total = service.get_detail(session_id, school_id)["monthly_living_total"]
+    assert total["origin"] == "ai_estimate"
+    assert total["city"] == "Lille"
+    assert total["lower"] == "800"
+    assert total["source_url"] is None
 
 
 def test_detail_uses_still_cited_step4_introduction_when_detail_summary_is_missing(tmp_path):
@@ -313,7 +398,7 @@ def test_deep_research_uses_separate_topic_queries_and_retries_missing_topics(tm
     assert school_id
     researcher(candidates[0], school_id)
     researcher(candidates[0], school_id)
-    assert len(search.calls) == 16
+    assert len(search.calls) == 14
     assert any("exchange university overview" in query for query in search.calls)
     assert any("student life clubs campus" in query for query in search.calls)
     assert any("course catalogue" in query for query in search.calls)
@@ -418,7 +503,7 @@ def test_deep_research_reports_actual_topic_search_review_and_reuse(tmp_path):
                for stage, _status, detail in events)
 
     school_store.record_public_search_attempt(
-        f"detail:3:{school_id}:courses", date(2026, 11, 18), pipeline_version=3,
+        f"detail:4:{school_id}:courses", date(2026, 11, 18), pipeline_version=4,
     )
     events.clear()
     researcher(candidates[0], school_id, activity=lambda *event: events.append(event))
@@ -778,6 +863,57 @@ def test_school_answer_without_relevant_data_returns_evidence_insufficient(tmp_p
 
     assert answer["insufficient_evidence"] is True
     assert answer["answer"].startswith("證據不足")
+
+
+def test_school_answer_searches_only_selected_school_after_saved_evidence_is_insufficient(tmp_path):
+    store = Store(tmp_path / "app.sqlite", tmp_path / "uploads")
+    school_store = SchoolStore(store.db_path)
+    session_id, candidates = seed_session(store, ["University of Lille", "University of Lyon"])
+    lille = school_identity_key(candidates[0])
+    lyon = school_identity_key(candidates[1])
+    canonical_lille = make_school_identity("France", candidates[0].name).identity_key
+    school_store.save_detail_selection(session_id, "selection-v1", 0, [lille, lyon])
+    searches = []
+
+    class Search:
+        def search(self, query):
+            searches.append(query)
+            return [{"url": "https://lille.example.edu/housing", "title": "Lille housing"}]
+
+    class Translator:
+        def translate(self, text, *, source, target):
+            assert (source, target) == ("zh-Hant", "en")
+            assert "住宿" in text
+            return "exchange student housing"
+
+    class Information:
+        def extract_school_facts(self, school_id, source, *, expected_field):
+            assert school_id == canonical_lille and source.school_id == canonical_lille
+            assert expected_field == "housing"
+            fact = SchoolFact(id="new-housing", school_id=canonical_lille, field="housing",
+                value="Student housing is available.", excerpt="Student housing is available.",
+                source_id=source.source_id, source_type="general_web", source_title=source.title,
+                source_url=source.url, content_hash="c" * 64)
+            school_store.save_school_information(source.model_copy(update={"content_hash": "c" * 64}), [fact])
+            return [fact]
+
+    service = SchoolAnsweringService(store, SchoolDetailService(store, school_store),
+        web_searcher=Search(), information_service=Information(), translator=Translator(),
+        answer_generator=lambda _question, evidence: {"claims": [{
+            "text": "這所學校提供學生住宿。", "evidence_ids": [evidence[0]["evidence_id"]],
+        }]})
+    result = service.message(session_id, lille, "住宿有哪些？")
+
+    assert len(searches) == 1
+    assert service.retrieval_service.retrieve(session_id, "住宿有哪些？", lille)
+    assert result["messages"][-1]["insufficient_evidence"] is False
+    assert result["messages"][-1]["citations"][0]["url"] == "https://lille.example.edu/housing"
+    assert len(searches) == 1
+    assert '"University of Lille" France' in searches[0]
+    assert "exchange student housing" in searches[0]
+    assert "Lyon" not in searches[0]
+    assert service._english_question("exchange student housing") == "exchange student housing"
+    assert school_store.list_school_information_facts(make_school_identity("France", candidates[1].name).identity_key) == []
 
 
 def test_school_answer_rejects_a_claim_not_supported_by_its_citation(tmp_path):

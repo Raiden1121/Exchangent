@@ -4,6 +4,7 @@ import { Check, RotateCcw, Send, SkipForward } from 'lucide-react'
 import type { AdvisorHistoryEntry, AdvisorPhase, AdvisorResponse, AdvisorSlot, AdvisorSummaryRequest, AdvisorTurnRequest, PreferenceKey } from '../api/client'
 import { AdvisorSummaryMessage } from './AdvisorSummaryMessage'
 import { AdvisorAgentMessage } from './AdvisorAgentMessage'
+import { VoiceInput } from './VoiceInput'
 
 const phaseLabels: Record<AdvisorPhase, string> = {
   intake: '訪談中', review: '等待你確認', research: '研究中',
@@ -19,10 +20,12 @@ const fieldLabels: Record<AdvisorSlot, string> = {
 const preferenceLabels: Record<PreferenceKey, string> = {
   destination: '目的地', regional_travel: '鄰近國家', budget: '預算',
   course_interest: '課程興趣', lifestyle: '生活方式', transport: '交通方式',
+  climate: '天氣',
   other: '其他需求',
 }
 
 interface AdvisorInterviewProps {
+  sessionId?: string | null
   state: AdvisorResponse | null
   loading: boolean
   busy: boolean
@@ -32,16 +35,19 @@ interface AdvisorInterviewProps {
   onConfirm?: (request: AdvisorSummaryRequest) => Promise<boolean>
   onContinue?: () => Promise<boolean>
   onRemovePreference?: (key: PreferenceKey) => Promise<boolean>
+  onPreferenceItem?: (id: string) => Promise<boolean>
+  onPendingAction?: (id: string, action: 'accept' | 'remove' | 'clarify') => Promise<boolean>
   onAbandon?: () => Promise<boolean>
   factsDirty?: boolean
   title?: string
 }
 
-export function AdvisorInterview({ state, loading, busy, processing = false, error, onTurn, onConfirm, onContinue, onRemovePreference, onAbandon, factsDirty = false, title = '選校排名考量' }: AdvisorInterviewProps) {
+export function AdvisorInterview({ sessionId, state, loading, busy, processing = false, error, onTurn, onConfirm, onContinue, onRemovePreference, onPreferenceItem, onPendingAction, onAbandon, factsDirty = false, title = '選校排名考量' }: AdvisorInterviewProps) {
   const [answer, setAnswer] = useState('')
   const [confirmNotice, setConfirmNotice] = useState<string | null>(null)
   const [revisionField, setRevisionField] = useState<AdvisorSlot | null>(null)
   const [revisionPreferenceKey, setRevisionPreferenceKey] = useState<PreferenceKey | null>(null)
+  const [revisionPreferenceId, setRevisionPreferenceId] = useState<string | null>(null)
   const [showRevisions, setShowRevisions] = useState(false)
   const structured = state?.intake_mode === 'structured_preferences' && title !== '補充資格資料'
   const isQuestionPhase = state?.phase === 'intake' || state?.phase === 'follow_up'
@@ -50,7 +56,10 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
     : null
   const history = state?.history ?? []
   const visibleHistory = failedLegacyQuestion ? history.slice(0, -1) : history
-  const activeQuestion = revisionPreferenceKey
+  const revisionFactor = state?.draft.preference_draft.factors.find((factor) => factor.item_id === revisionPreferenceId)
+  const activeQuestion = revisionPreferenceId && revisionFactor
+    ? `請說明新的${preferenceLabels[revisionFactor.key]}偏好；這只會取代這一項。`
+    : revisionPreferenceKey
     ? `請說明新的${preferenceLabels[revisionPreferenceKey]}偏好；這會取代這一類目前全部的項目。`
     : revisionField ? `請告訴我${fieldLabels[revisionField]}需要如何修正。`
     : isQuestionPhase ? state?.question : failedLegacyQuestion
@@ -78,22 +87,31 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
       request.revise_field = 'preferences'
       request.revise_preference_key = revisionPreferenceKey
     }
+    if (revisionPreferenceId) {
+      request.revise_field = 'preferences'
+      request.revise_preference_id = revisionPreferenceId
+    }
     if (await onTurn(request)) {
       setAnswer('')
       setRevisionField(null)
       setRevisionPreferenceKey(null)
+      setRevisionPreferenceId(null)
       setShowRevisions(false)
     }
   }
 
   async function confirm() {
     if (!state || !onConfirm) return
-    if (revisionField || revisionPreferenceKey) {
+    if (revisionField || revisionPreferenceKey || revisionPreferenceId) {
       setConfirmNotice('請先完成或取消修正，再確認目前資料。')
       return
     }
     if (factsDirty) {
       setConfirmNotice('申請事實尚未儲存，請先儲存或還原。')
+      return
+    }
+    if ((state.draft.preference_draft.pending_items?.length ?? state.draft.preference_draft.unresolved.length) > 0) {
+      setConfirmNotice('請先逐項釐清、保留目前描述供 Step 4 研究，或移除待釐清的偏好。')
       return
     }
     if (structured && state.draft.facts.language_tests.length === 0) {
@@ -121,6 +139,15 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
 
   function startPreferenceRevision(key: PreferenceKey) {
     setRevisionPreferenceKey(key)
+    setRevisionField(null)
+    setRevisionPreferenceId(null)
+    setAnswer('')
+    setShowRevisions(false)
+  }
+
+  function startPreferenceItemRevision(id: string) {
+    setRevisionPreferenceId(id)
+    setRevisionPreferenceKey(null)
     setRevisionField(null)
     setAnswer('')
     setShowRevisions(false)
@@ -168,18 +195,33 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
 
         {structured && state.draft.preference_draft.factors.length > 0 && <div className="advisor-preference-summary" role="group" aria-label="已整理的排名偏好">
           <h3>已整理的排名偏好</h3>
-          {([...new Set(state.draft.preference_draft.factors.map((factor) => factor.key))] as PreferenceKey[]).map((key) => <div className="advisor-preference-category" key={key}>
-            <div><strong>{preferenceLabels[key]}</strong><p>{state.draft.preference_draft.factors.filter((factor) => factor.key === key).map((factor) => factor.value).join('、')}</p>
-              {(key === 'lifestyle' || key === 'transport') && <small>具體設施或服務有有效官方證據時才計分；模糊需求會標示不計分。</small>}
+          <p>這裡只整理偏好；逐校資料將在 Step 4 查證。</p>
+          {state.draft.preference_draft.factors.map((factor, index) => {
+            const duplicateCategory = state.draft.preference_draft.factors.filter((item) => item.key === factor.key).length > 1
+            const label = preferenceLabels[factor.key]
+            const actionLabel = duplicateCategory ? `${label}：${factor.value}` : label
+            return <div className="advisor-preference-category" key={factor.item_id ?? `${factor.key}-${index}`}>
+            <div><strong>{label}</strong><p>{factor.value}</p>
+              {factor.original_text && factor.original_text !== factor.value && <small>原句：{factor.original_text}</small>}
             </div>
-            <div className="advisor-preference-actions"><button type="button" className="secondary-button" disabled={busy} onClick={() => startPreferenceRevision(key)}>修改{preferenceLabels[key]}</button>
-              {onRemovePreference && <button type="button" className="text-button" disabled={busy} onClick={() => void onRemovePreference(key)}>移除{preferenceLabels[key]}</button>}</div>
-          </div>)}
+            <div className="advisor-preference-actions"><button type="button" className="secondary-button" disabled={busy} onClick={() => factor.item_id ? startPreferenceItemRevision(factor.item_id) : startPreferenceRevision(factor.key)}>修改{actionLabel}</button>
+              {(onPreferenceItem || onRemovePreference) && <button type="button" className="text-button" disabled={busy} onClick={() => factor.item_id && onPreferenceItem ? void onPreferenceItem(factor.item_id) : void onRemovePreference?.(factor.key)}>移除{actionLabel}</button>}</div>
+          </div>})}
         </div>}
-        {structured && state.draft.preference_draft.unresolved.length > 0 && (
+        {structured && (state.draft.preference_draft.pending_items?.length ?? state.draft.preference_draft.unresolved.length) > 0 && (
           <div className="advisor-preference-summary" role="status">
-            {state.draft.preference_draft.unresolved.map((item, index) => (
-              <p key={`${item}-${index}`}>待釐清的偏好：{item}。Agent 會接著詢問衡量方式；目前未納入 Step 4 計分。</p>
+            <h3>待釐清的偏好</h3>
+            {(state.draft.preference_draft.pending_items ?? state.draft.preference_draft.unresolved.map((text, index) => ({ id: `${index}`, original_text: text, latest_text: text, follow_up_count: 0 }))).map((item) => (
+              <div className="advisor-preference-category" key={item.id}>
+                <div><p><strong>原句：</strong><span>{item.original_text}</span></p>
+                  {item.latest_text !== item.original_text && <p><strong>目前補充：</strong><span>{item.latest_text}</span></p>}
+                  <small>尚未納入 Step 4；保留後會先查證相關來源。</small></div>
+                {onPendingAction && <div className="advisor-preference-actions">
+                  <button type="button" className="secondary-button" disabled={busy || state.can_continue_interview === false} onClick={() => void onPendingAction(item.id, 'clarify')}>繼續釐清</button>
+                  <button type="button" className="secondary-button" disabled={busy} onClick={() => void onPendingAction(item.id, 'accept')}>{item.latest_text === item.original_text ? '以原句納入 Step 4' : '以目前描述納入 Step 4'}</button>
+                  <button type="button" className="text-button" disabled={busy} onClick={() => void onPendingAction(item.id, 'remove')}>移除待釐清偏好</button>
+                </div>}
+              </div>
             ))}
           </div>
         )}
@@ -205,12 +247,14 @@ export function AdvisorInterview({ state, loading, busy, processing = false, err
         </div>}
 
         {activeQuestion && <form className="advisor-composer" onSubmit={submitAnswer}>
-          {(revisionField || revisionPreferenceKey) && <p className="advisor-revision-prompt">{activeQuestion}</p>}
-          <label htmlFor="advisor-answer">{revisionPreferenceKey ? `修正${preferenceLabels[revisionPreferenceKey]}` : revisionField ? `修正${fieldLabels[revisionField]}` : '你的回答'}</label>
-          <textarea id="advisor-answer" name="answer" maxLength={4000} value={answer} onChange={(event) => { setAnswer(event.target.value); setConfirmNotice(null) }} onKeyDown={handleKeyDown} placeholder="在這裡回答；可用 ⌘/Ctrl + Enter 送出" required />
+          {(revisionField || revisionPreferenceKey || revisionPreferenceId) && <p className="advisor-revision-prompt">{activeQuestion}</p>}
+          <label htmlFor="advisor-answer">{revisionPreferenceId && revisionFactor ? `修正${preferenceLabels[revisionFactor.key]}` : revisionPreferenceKey ? `修正${preferenceLabels[revisionPreferenceKey]}` : revisionField ? `修正${fieldLabels[revisionField]}` : '你的回答'}</label>
+          <VoiceInput id="advisor-answer" name="answer" sessionId={sessionId ?? null} maxLength={4000} value={answer}
+            onChange={(text) => { setAnswer(text); setConfirmNotice(null) }} onKeyDown={handleKeyDown}
+            placeholder="在這裡回答；可用 ⌘/Ctrl + Enter 送出" required disabled={busy} />
           <div className="advisor-composer-actions">
-            <button type="submit" disabled={busy || !answer.trim()}><Send size={16} aria-hidden="true" /> {revisionField || revisionPreferenceKey ? '送出修正' : '送出回答'}</button>
-            {revisionField || revisionPreferenceKey ? <button type="button" className="secondary-button" disabled={busy} onClick={() => { setRevisionField(null); setRevisionPreferenceKey(null); setAnswer('') }}>取消修正</button>
+            <button type="submit" disabled={busy || !answer.trim()}><Send size={16} aria-hidden="true" /> {revisionField || revisionPreferenceKey || revisionPreferenceId ? '送出修正' : '送出回答'}</button>
+            {revisionField || revisionPreferenceKey || revisionPreferenceId ? <button type="button" className="secondary-button" disabled={busy} onClick={() => { setRevisionField(null); setRevisionPreferenceKey(null); setRevisionPreferenceId(null); setAnswer('') }}>取消修正</button>
               : state.question_field !== 'additional_info' && <button type="button" className="secondary-button" disabled={busy} onClick={async () => { if (await onTurn({ skip: true })) setAnswer('') }}><SkipForward size={16} aria-hidden="true" /> 略過此題</button>}
           </div>
           {processing && <p role="status">正在整理你的回答，請稍候…</p>}

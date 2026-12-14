@@ -26,6 +26,7 @@ from exangent.domain.models import (
     ConfirmedPreference,
     MissingFieldPrompt,
     NamedEntity,
+    PreferenceFactor,
     PreferenceKey,
     ProfileFacts,
 )
@@ -34,6 +35,11 @@ from exangent.services.advisor_form import merge_form_changes
 from exangent.services.explicit_facts import (
     explicit_core_evidence,
     extract_explicit_core_facts,
+)
+from exangent.services.preference_clarification import (
+    original_clause_for_quote,
+    redundant_preference_confirmation,
+    update_pending_preferences,
 )
 
 _INTRO_CORE_FIELDS = ("major", "degree", "departure_year")
@@ -99,6 +105,9 @@ class AdvisorService:
             )
 
         if request.answer is None and not request.skip and request.revise_field is None and not request.retry:
+            state, state_data = self._recover_legacy_preference_history(
+                session_id, state, state_data
+            )
             recovered = self._recover_completed_core_from_history(session_id, state, state_data)
             if recovered is not state:
                 state = recovered
@@ -107,6 +116,9 @@ class AdvisorService:
                 session_id, state, state_data
             )
             state, state_data = self._normalize_legacy_intake_question(
+                session_id, state, state_data
+            )
+            state, state_data = self._normalize_saved_preference_question(
                 session_id, state, state_data
             )
             return self._response(state)
@@ -127,16 +139,24 @@ class AdvisorService:
                 skip=bool(pending["skipped"]),
                 revise_field=pending["revise_field"],
                 revise_preference_key=state.revision_preference_key,
+                revise_preference_id=state.revision_preference_id,
             )
         if state.intake_mode == "structured_preferences" and state.phase != "follow_up":
             if request.revise_field not in (None, "preferences"):
                 raise AdvisorRequestError(
                     "form_field_required", "申請事實請使用上方表格修改。", 422
                 )
-            if request.revise_field == "preferences" and request.revise_preference_key is None:
+            if (request.revise_field == "preferences"
+                    and request.revise_preference_key is None
+                    and request.revise_preference_id is None):
                 raise AdvisorRequestError(
-                    "preference_key_required", "請先選擇要修改的偏好類別。", 422
+                    "preference_key_required", "請先選擇要修改的偏好項目。", 422
                 )
+            if request.revise_preference_id and not any(
+                factor.item_id == request.revise_preference_id
+                for factor in state.draft.preference_draft.factors
+            ):
+                raise AdvisorRequestError("preference_item_missing", "找不到這項偏好。", 404)
         if request.skip and state.pending_field == "additional_info":
             raise AdvisorRequestError(
                 "invalid_advisor_transition", "開放式補充沒有需要略過的題目。", 409
@@ -154,6 +174,7 @@ class AdvisorService:
                     "pending_field": request.revise_field,
                     "revision_mode": True,
                     "revision_preference_key": request.revise_preference_key,
+                    "revision_preference_id": request.revise_preference_id,
                     "resume_question": state.pending_question if resume_phase else None,
                     "resume_field": state.pending_field if resume_phase else None,
                     "resume_phase": resume_phase,
@@ -312,7 +333,8 @@ class AdvisorService:
                             break
                 validation_stage = "evidence"
                 factors = self._validated_factors(proposal, redacted_text, request.skip)
-                if state.intake_mode == "structured_preferences" and not is_follow_up and state.revision_mode:
+                if (state.intake_mode == "structured_preferences" and not is_follow_up
+                        and state.revision_mode and state.revision_preference_key is not None):
                     factors = [
                         factor for factor in factors
                         if factor.key == state.revision_preference_key
@@ -370,6 +392,38 @@ class AdvisorService:
                     message="Agent 回應無法整理成可靠的申請資料，請重試這一題。",
                     stage=validation_stage, reason=reason,
                 )
+        if (state.intake_mode == "structured_preferences" and not is_follow_up
+                and state.pending_field == "preferences" and not state.revision_mode
+                and redacted_text and factors):
+            trial = state.draft.preference_draft.model_copy(deep=True)
+            uncovered_count = update_pending_preferences(trial, proposal, redacted_text, factors)
+            if uncovered_count:
+                repair_context = self._question_context(state, request.skip)
+                repair_context["proposal_repair"] = {
+                    "reason": "uncovered_preference_clause",
+                    "regenerate_full_proposal": True,
+                }
+                try:
+                    repaired = AdvisorAgentProposal.model_validate(
+                        self.foundry_agent.next_turn(history, repair_context)
+                    )
+                    if repaired.tool_call_count <= self.max_tool_calls:
+                        repaired_factors = self._validated_factors(
+                            repaired, redacted_text, request.skip
+                        )
+                        seen_factor_ids = {item.item_id for item in factors}
+                        for item in repaired_factors:
+                            if item.item_id not in seen_factor_ids:
+                                factors.append(item)
+                                seen_factor_ids.add(item.item_id)
+                        proposal.pending_preference_quotes.extend(repaired.pending_preference_quotes)
+                        proposal.non_preference_quotes.extend(repaired.non_preference_quotes)
+                        if repaired.clarified_preference_id:
+                            proposal.clarified_preference_id = repaired.clarified_preference_id
+                except (FoundryAgentUnavailable, FoundryToolCallLimitExceeded,
+                        ValidationError, ValueError, TypeError):
+                    logger.warning("Advisor preference repair unavailable; uncovered clauses stay pending")
+
         if state.intake_mode == "structured_preferences" and not is_follow_up:
             replaced_keys = (
                 {state.revision_preference_key}
@@ -385,27 +439,33 @@ class AdvisorService:
                 factor for factor in draft.preference_draft.factors
                 if factor.key not in replaced_keys
             ]
+        if state.revision_mode and state.revision_preference_id:
+            draft.preference_draft.factors = [
+                factor for factor in draft.preference_draft.factors
+                if factor.item_id != state.revision_preference_id
+            ]
         draft.preference_draft.factors.extend(factors)
         if raw_text and factors:
             draft.preference_draft.source_texts.append(raw_text)
         if redacted_text:
             draft.preference_draft.redacted_texts.append(redacted_text)
         draft.preference_draft.entities.extend(entities)
-        needs_preference_clarification = (
-            state.intake_mode == "structured_preferences"
-            and not is_follow_up
-            and state.pending_field == "preferences"
-            and not request.skip
-            and not state.revision_mode
-            and not factors
-            and not state.draft.preference_draft.unresolved
-            and bool(redacted_text and len(redacted_text.strip()) > 4)
-            and not any(phrase in redacted_text for phrase in (
-                "沒有其他", "沒其他", "沒有了", "先這樣", "確認目前", "前往下一步"
-            ))
+        if (state.intake_mode == "structured_preferences" and not is_follow_up
+                and state.pending_field == "preferences" and not request.skip
+                and not state.revision_mode):
+            update_pending_preferences(draft.preference_draft, proposal, redacted_text, factors)
+        needs_preference_clarification = bool(
+            state.intake_mode == "structured_preferences" and not is_follow_up
+            and draft.preference_draft.pending_items and not state.revision_mode
         )
-        if needs_preference_clarification and redacted_text:
-            draft.preference_draft.unresolved.append(redacted_text.strip()[:200])
+        if (state.intake_mode == "structured_preferences" and not is_follow_up
+                and not state.revision_mode and not needs_preference_clarification
+                and draft.preference_draft.factors
+                and proposal.question_field == "preferences"
+                and redundant_preference_confirmation(proposal.question)):
+            proposal.question = None
+            proposal.question_field = None
+            proposal.complete = True
 
         pending_prompts = (
             refresh_missing_requirement_prompts(state.pending_prompts, draft.facts)
@@ -619,9 +679,11 @@ class AdvisorService:
             )
             next_field = "additional_info"
         if needs_preference_clarification:
-            next_question = proposal.question if not proposal.complete and proposal.question else (
-                f"你提到「{redacted_text.strip()[:80]}」，想用什麼標準衡量這項偏好？"
+            pending_text = next(
+                item.latest_text for item in draft.preference_draft.pending_items
+                if item.id == draft.preference_draft.active_pending_id
             )
+            next_question = f"你提到「{pending_text[:80]}」，想用什麼標準衡量這項偏好？"
             next_field = "preferences"
         if ignored_deferred_question:
             phase = "ready"
@@ -682,6 +744,7 @@ class AdvisorService:
         draft_changed = (
             draft.facts != state.draft.facts
             or draft.preference_draft.factors != state.draft.preference_draft.factors
+            or draft.preference_draft.pending_items != state.draft.preference_draft.pending_items
         )
         summary_revision = state.summary_revision + (1 if draft_changed else 0)
         pending_confirmation = (
@@ -734,6 +797,7 @@ class AdvisorService:
                 "retry_available": False,
                 "revision_mode": False,
                 "revision_preference_key": None,
+                "revision_preference_id": None,
                 "resume_question": None,
                 "resume_field": None,
                 "resume_phase": None,
@@ -920,6 +984,10 @@ class AdvisorService:
                 "The summary changed after it was loaded. Reload it before confirming.",
                 409,
             )
+        if state.draft.preference_draft.pending_items:
+            raise AdvisorRequestError(
+                "pending_preferences", "請先逐項釐清、以原句納入或移除待釐清偏好。", 409
+            )
         if state.intake_mode == "structured_preferences" and not request.facts.language_tests:
             raise AdvisorRequestError(
                 "language_test_required", "請先填寫並儲存至少一筆語言檢定，再前往 Step 4。", 422
@@ -1030,6 +1098,85 @@ class AdvisorService:
             self.store.invalidate_research_jobs(session_id, revision)
         return self._response(changed)
 
+    def change_preference_item(
+        self, session_id: str, item_id: str, action: str,
+        request: AdvisorVersionRequest,
+    ) -> dict[str, Any]:
+        """Version-checked operation on one pending or saved preference."""
+        state_data = self.store.get_advisor_state(session_id)
+        if state_data is None:
+            raise AdvisorRequestError("invalid_advisor_transition", "請先開始訪談。", 409)
+        state = AdvisorState.model_validate(state_data)
+        if (request.expected_revision != state.summary_revision
+                or request.expected_turn_count != state.turn_count):
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409)
+        if (state.phase not in {"intake", "review", "ready"}
+                or state.research_status == "running" or state.retry_available
+                or state.revision_mode
+                or self.store.get_pending_advisor_turn(session_id) is not None):
+            raise AdvisorRequestError("invalid_advisor_transition", "目前無法修改偏好。", 409)
+        draft = state.draft.model_copy(deep=True)
+        preferences = draft.preference_draft
+        pending = next((item for item in preferences.pending_items if item.id == item_id), None)
+        factor = next((item for item in preferences.factors if item.item_id == item_id), None)
+        if action in {"accept_pending", "remove_pending", "focus_pending"} and pending is None:
+            raise AdvisorRequestError("preference_item_missing", "找不到這項待釐清偏好。", 404)
+        if action == "remove_factor" and factor is None:
+            raise AdvisorRequestError("preference_item_missing", "找不到這項偏好。", 404)
+        if action == "focus_pending" and state.turn_count >= self.max_turns:
+            raise AdvisorRequestError("advisor_turn_limit_exceeded", "已達訪談回合上限；可保留原句或移除此項。", 409)
+        if action == "accept_pending" and pending is not None:
+            preferences.factors.append(PreferenceFactor(
+                key="other", value=pending.latest_text, evidence=pending.latest_text,
+                original_text=pending.original_text, subjective=True,
+            ))
+        if action in {"accept_pending", "remove_pending"}:
+            preferences.pending_items = [
+                item for item in preferences.pending_items if item.id != item_id
+            ]
+            preferences.active_pending_id = (
+                preferences.pending_items[0].id if preferences.pending_items else None
+            )
+        if action == "focus_pending":
+            preferences.active_pending_id = item_id
+        if action == "remove_factor":
+            preferences.factors = [
+                item for item in preferences.factors if item.item_id != item_id
+            ]
+        preferences.unresolved = [item.latest_text for item in preferences.pending_items]
+        next_question = state.pending_question
+        next_field = state.pending_field
+        if action != "remove_factor" and (state.phase == "intake" or action == "focus_pending"):
+            if preferences.active_pending_id:
+                active = next(item for item in preferences.pending_items
+                              if item.id == preferences.active_pending_id)
+                next_question = f"你提到「{active.latest_text[:80]}」，想用什麼標準衡量這項偏好？"
+                next_field = "preferences"
+            elif state.pending_field == "preferences":
+                next_question = _PREFERENCE_SUPPLEMENT
+                next_field = "additional_info"
+        revision = state.summary_revision + 1
+        research_status = "stale" if state.confirmed_at is not None else state.research_status
+        changed = state.model_copy(update={
+            "draft": draft, "summary_revision": revision,
+            "phase": "intake" if action == "focus_pending" else state.phase,
+            "pending_question": next_question, "pending_field": next_field,
+            "pending_confirmation": state.pending_confirmation or state.confirmed_at is not None,
+            "research_status": research_status,
+            "research_revision": None if research_status == "stale" else state.research_revision,
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, changed.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_turn_count=state.turn_count, expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409) from exc
+        if research_status == "stale":
+            self.store.invalidate_research_jobs(session_id, revision)
+        return self._response(changed)
+
     def abandon_pending_turn(
         self, session_id: str, request: AdvisorVersionRequest
     ) -> dict[str, Any]:
@@ -1053,6 +1200,7 @@ class AdvisorService:
             "agent_status": "available",
             "revision_mode": False,
             "revision_preference_key": None,
+            "revision_preference_id": None,
             "resume_question": None,
             "resume_field": None,
             "resume_phase": None,
@@ -1151,6 +1299,7 @@ class AdvisorService:
         return {
             "intake_mode": state.intake_mode,
             "revision_preference_key": state.revision_preference_key,
+            "revision_preference_id": state.revision_preference_id,
             "known_fact_fields": [
                 name for name, value in facts.items() if value not in (None, "", [])
             ],
@@ -1163,6 +1312,11 @@ class AdvisorService:
             "preference_keys": sorted({
                 factor.key for factor in state.draft.preference_draft.factors
             }),
+            "pending_preferences": [
+                item.model_dump(mode="json")
+                for item in state.draft.preference_draft.pending_items
+            ],
+            "active_pending_id": state.draft.preference_draft.active_pending_id,
             "unresolved": state.unresolved,
             "pending_field": state.pending_field,
             "pending_prompts": [
@@ -1249,6 +1403,113 @@ class AdvisorService:
                 "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
             ) from exc
         return normalized, data
+
+    def _normalize_saved_preference_question(
+        self, session_id: str, state: AdvisorState, expected_state: dict[str, Any]
+    ) -> tuple[AdvisorState, dict[str, Any]]:
+        """Upgrade old weather categories and remove a saved yes/no repeat on reload."""
+        if (state.intake_mode != "structured_preferences"
+                or state.phase not in {"intake", "review", "ready"}
+                or state.revision_mode or state.retry_available
+                or state.research_status == "running"
+                or self.store.get_pending_advisor_turn(session_id) is not None):
+            return state, expected_state
+        old_factors = expected_state.get("draft", {}).get("preference_draft", {}).get("factors", [])
+        old_confirmed = (expected_state.get("confirmed_preferences") or {}).get("factors", [])
+        category_changed = (
+            any(old.get("key") != factor.key for old, factor in zip(
+                old_factors, state.draft.preference_draft.factors, strict=False
+            ))
+            or any(old.get("key") != factor.key for old, factor in zip(
+                old_confirmed,
+                state.confirmed_preferences.factors if state.confirmed_preferences else [],
+                strict=False,
+            ))
+        )
+        repeat_question = (
+            state.phase == "intake" and state.pending_field == "preferences"
+            and bool(state.draft.preference_draft.factors)
+            and not state.draft.preference_draft.pending_items
+            and redundant_preference_confirmation(state.pending_question)
+        )
+        if not category_changed and not repeat_question:
+            return state, expected_state
+        revision = state.summary_revision + 1
+        research_status = "stale" if state.confirmed_at is not None and category_changed else state.research_status
+        normalized = state.model_copy(update={
+            "pending_question": _PREFERENCE_SUPPLEMENT if repeat_question else state.pending_question,
+            "pending_field": "additional_info" if repeat_question else state.pending_field,
+            "summary_revision": revision,
+            "pending_confirmation": True,
+            "research_status": research_status,
+            "research_revision": None if research_status == "stale" else state.research_revision,
+        }, deep=True)
+        data = normalized.model_dump(mode="json")
+        try:
+            self.store.save_advisor_state(
+                session_id, data, expected_turn_count=state.turn_count,
+                expected_summary_revision=state.summary_revision, expected_state=expected_state,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError(
+                "concurrent_advisor_turn", "訪談已在另一個分頁變更，請重新載入。", 409
+            ) from exc
+        if research_status == "stale":
+            self.store.invalidate_research_jobs(session_id, revision)
+        return normalized, data
+
+    def _recover_legacy_preference_history(
+        self, session_id: str, state: AdvisorState, state_data: dict[str, Any],
+    ) -> tuple[AdvisorState, dict[str, Any]]:
+        """Rebuild a missed clarification from already redacted old dialogue."""
+        raw_preferences = state_data.get("draft", {}).get("preference_draft", {})
+        if ("pending_items" in raw_preferences or not state.draft.preference_draft.pending_items
+                or state.confirmed_at is not None or state.phase == "research"):
+            return state, state_data
+        draft = state.draft.model_copy(deep=True)
+        original_texts = {item.original_text for item in draft.preference_draft.pending_items}
+        first_original = min((index for index, turn in enumerate(state.history)
+                             if turn.field == "preferences" and turn.redacted_answer
+                             and any(text in turn.redacted_answer for text in original_texts)),
+                             default=-1)
+        if first_original < 0:
+            return state, state_data
+        for turn in state.history[first_original + 1:]:
+            answer = turn.redacted_answer
+            if turn.field != "preferences" or not answer or turn.skipped:
+                continue
+            for original_text in original_texts:
+                answer = answer.replace(original_text, "")
+            if not answer.strip(" ，,；;。\n"):
+                continue
+            saved_factors = [factor for factor in draft.preference_draft.factors
+                             if factor.evidence and factor.evidence in answer]
+            update_pending_preferences(
+                draft.preference_draft,
+                AdvisorAgentProposal(question=None, question_field=None, complete=True),
+                answer, saved_factors,
+            )
+        if draft.preference_draft.pending_items == state.draft.preference_draft.pending_items:
+            return state, state_data
+        active = draft.preference_draft.pending_items[0] if draft.preference_draft.pending_items else None
+        recovered = state.model_copy(update={
+            "draft": draft,
+            "pending_question": (
+                f"你提到「{active.latest_text[:80]}」，想用什麼標準衡量這項偏好？"
+                if active and state.pending_field == "preferences" else state.pending_question
+            ),
+            "summary_revision": state.summary_revision + 1,
+            "pending_confirmation": True,
+        }, deep=True)
+        try:
+            self.store.save_advisor_state(
+                session_id, recovered.model_dump(mode="json"),
+                expected_summary_revision=state.summary_revision,
+                expected_turn_count=state.turn_count, expected_state=state_data,
+            )
+        except AdvisorConcurrencyError as exc:
+            raise AdvisorRequestError("stale_summary_revision", "資料已變更，請重新核對。", 409) from exc
+        return recovered, recovered.model_dump(mode="json")
 
     def _recover_completed_core_from_history(
         self, session_id: str, state: AdvisorState, expected_state: dict[str, Any]
@@ -1518,10 +1779,16 @@ class AdvisorService:
         factors = []
         discarded_count = 0
         for factor in proposal.preference_factors:
-            if not factor.evidence or not redacted_text or factor.evidence not in redacted_text:
+            if (factor.negated or not factor.evidence or not redacted_text
+                    or factor.evidence not in redacted_text):
                 discarded_count += 1
                 continue
-            factors.append(factor.model_copy(update={"confirmed": False}))
+            factors.append(PreferenceFactor(
+                key=factor.key, value=factor.value, evidence=factor.evidence,
+                original_text=original_clause_for_quote(redacted_text, factor.evidence),
+                confidence=factor.confidence, subjective=factor.subjective,
+                negated=False, confirmed=False,
+            ))
         if discarded_count:
             logger.warning(
                 "Advisor preference factors discarded: count=%d reason=missing_current_answer_evidence",

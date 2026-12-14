@@ -1,5 +1,6 @@
 """Preference-driven research contracts and independent evidence tests."""
 
+import pytest
 from exangent.domain.exploration_ranking import build_ranking_snapshot
 from exangent.domain.models import Candidate, HomeScreeningResult, PreferenceFactor
 from exangent.domain.ranking import confirmed_preference_factors
@@ -18,6 +19,115 @@ def test_open_preference_survives_confirmation_and_ranking_snapshot():
         {}, [factor], {}, "selection-v1",
     )
     assert snapshot.preferences[0].value == "需要安靜的讀書空間"
+
+
+def test_rank_500_and_low_cost_both_enter_confirmed_ranking_snapshot():
+    factors = [
+        PreferenceFactor(key="other", value="世界排名 500 名內", evidence="世界排名 500 名內",
+                         subjective=True, confirmed=True),
+        PreferenceFactor(key="budget", value="生活費不要太高", evidence="生活費不要太高",
+                         confirmed=True),
+    ]
+    candidate = Candidate(id="one", name="Example University", country="France",
+                          program="Exchange", document_id="notice", source_page=1,
+                          source_filename="notice.pdf", home_reviewed=True)
+    snapshot = build_ranking_snapshot(
+        [{"candidate": candidate.model_dump(mode="json"),
+          "result": HomeScreeningResult(status="met").model_dump(mode="json")}],
+        {}, factors, {}, "selection-v1",
+    )
+    assert {item.value for item in snapshot.preferences} == {
+        "世界排名 500 名內", "生活費不要太高",
+    }
+    assert all(item.default_weight == 3 for item in snapshot.preferences)
+
+
+def test_climate_preference_plans_verified_city_climate_normals_without_agent_guess():
+    from exangent.services.preference_research import PreferenceResearchPlanner
+
+    class FailingAdapter:
+        def plan(self, _payload):
+            pytest.fail("Weather has an established city research plan")
+
+    factor = PreferenceFactor(key="climate", value="天氣約20-30度 不要長年下雨",
+                              evidence="天氣約20-30度 不要長年下雨", confirmed=True)
+    intents = PreferenceResearchPlanner(adapter=FailingAdapter()).plan(
+        [factor], [{"name": "Example University", "country": "France", "city": "Lyon"}],
+    )
+
+    assert len(intents) == 1
+    assert intents[0].scope == "city"
+    assert intents[0].metric == "climate_normals"
+    assert all("{city}" in query and "temperature" in query for query in intents[0].query_templates)
+
+
+def test_climate_research_requires_verified_city_before_search(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.services.preference_research import (
+        PreferenceResearchPlanner,
+        PreferenceResearchService,
+    )
+
+    searches = []
+
+    class Searcher:
+        def search(self, query):
+            searches.append(query)
+            return []
+
+    factor = PreferenceFactor(key="climate", value="20-30度且不要長年下雨", confirmed=True)
+    intent = PreferenceResearchPlanner().plan([factor], [])[0]
+    candidate = Candidate(id="one", name="Example University", country="France",
+                          program="Exchange", document_id="notice", source_page=1,
+                          home_reviewed=True)
+    service = PreferenceResearchService(SchoolStore(tmp_path / "school.sqlite"), searcher=Searcher())
+
+    missing = service.research(candidate, "school-one", None, intent)
+
+    assert missing.status == "missing"
+    assert "城市" in missing.reason
+    assert searches == []
+
+
+def test_climate_source_keeps_city_page_identity_and_exact_monthly_quote(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.services.preference_research import (
+        PreferenceResearchPlanner,
+        PreferenceResearchService,
+    )
+    from exangent.services.school_information import SchoolInformationService
+
+    quote = "July mean daily maximum temperature is 26 C and rainy days average 6."
+    class Searcher:
+        def search(self, _query):
+            return [{"url": "https://weather.example.org/lyon", "title": "Lyon France climate normals"}]
+
+    class Reader:
+        def read(self, url):
+            return {"final_url": url, "title": "Lyon France climate normals",
+                    "text": f"Climate normals for Lyon, France. {quote}",
+                    "document_year": "2020"}
+
+    class Extractor:
+        def extract(self, _text, _intent):
+            return {"observations": [{"excerpt": quote, "period": "2020"}]}
+
+    store = SchoolStore(tmp_path / "school.sqlite")
+    service = PreferenceResearchService(
+        store, information_service=SchoolInformationService(store, page_reader=Reader()),
+        searcher=Searcher(), extractor=Extractor(),
+    )
+    candidate = Candidate(id="one", name="Example University", country="France",
+                          program="Exchange", document_id="notice", source_page=1,
+                          home_reviewed=True)
+    factor = PreferenceFactor(key="climate", value="天氣約20-30度 不要長年下雨", confirmed=True)
+    intent = PreferenceResearchPlanner().plan([factor], [])[0]
+
+    result = service.research(candidate, "school-one", "Lyon", intent)
+
+    assert result.status == "usable"
+    assert result.evidence[0].excerpt == quote
+    assert result.evidence[0].source_url == "https://weather.example.org/lyon"
 
 
 def test_planner_uses_confirmed_original_text_and_public_school_fields_only():
@@ -47,7 +157,30 @@ def test_planner_uses_confirmed_original_text_and_public_school_fields_only():
     assert calls[0]["schools"] == [{"name": "Example University", "country": "France", "city": "Lyon", "campus": "Main"}]
 
 
-def test_planner_replaces_unavailable_city_index_with_school_budget_search():
+def test_planner_batches_thirteen_confirmed_preferences_without_dropping_one():
+    from exangent.services.preference_research import PreferenceResearchPlanner
+    calls = []
+
+    class Adapter:
+        def plan(self, payload):
+            calls.append(payload)
+            return {"intents": [{
+                "preference_id": item["id"], "text": item["text"],
+                "topic": item["text"], "scope": "school", "metric": "qualitative",
+                "direction": "match", "query_templates": ["{school} campus student life"],
+            } for item in payload["preferences"]]}
+
+    factors = [PreferenceFactor(key="other", value=f"偏好 {index}", confirmed=True)
+               for index in range(13)]
+    intents = PreferenceResearchPlanner(adapter=Adapter()).plan(
+        factors, [{"name": "Example University", "country": "France"}]
+    )
+    assert len(intents) == 13
+    assert [len(call["preferences"]) for call in calls] == [12, 1]
+    assert all(call["schools"] == calls[0]["schools"] for call in calls)
+
+
+def test_planner_replaces_unavailable_city_index_with_verified_city_budget_search():
     from exangent.services.preference_research import PreferenceResearchPlanner
 
     class Adapter:
@@ -65,9 +198,68 @@ def test_planner_replaces_unavailable_city_index_with_school_budget_search():
     )[0]
 
     assert intent.metric == "monthly_student_budget"
-    assert intent.scope == "school"
+    assert intent.scope == "city"
     assert intent.unresolved_reason is None
-    assert intent.query_templates == ["{school} {country} student monthly living cost rent housing"]
+    assert intent.query_templates == ["{city} {country} student monthly living cost rent housing"]
+
+
+def test_chinese_preference_is_translated_only_in_selected_school_query(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.domain.preference_research import ResearchIntent
+    from exangent.services.preference_research import PreferenceResearchService
+
+    queries = []
+    class Searcher:
+        def search(self, query):
+            queries.append(query)
+            return []
+
+    class Translator:
+        def translate(self, text, *, source, target):
+            assert text == "需要安靜的讀書空間"
+            assert (source, target) == ("zh-Hant", "en")
+            return "quiet study space"
+
+    service = PreferenceResearchService(SchoolStore(tmp_path / "school.sqlite"),
+                                        searcher=Searcher(), translator=Translator())
+    candidate = Candidate(id="one", name="Example University", country="France", program="Exchange",
+                          document_id="notice", source_page=1, home_reviewed=True)
+    intent = ResearchIntent(preference_id="quiet", text="需要安靜的讀書空間", topic="讀書空間",
+                            scope="school", metric="qualitative", direction="match",
+                            query_templates=["{school} {country} student facilities"])
+
+    service.research(candidate, "school-one", None, intent)
+
+    assert queries == ["Example University France student facilities quiet study space"]
+
+
+def test_english_preference_searches_directly_without_translation(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.domain.preference_research import ResearchIntent
+    from exangent.services.preference_research import PreferenceResearchService
+
+    queries = []
+
+    class Searcher:
+        def search(self, query):
+            queries.append(query)
+            return []
+
+    class Translator:
+        def translate(self, *_args, **_kwargs):
+            pytest.fail("English input should not call Translator")
+
+    service = PreferenceResearchService(SchoolStore(tmp_path / "school.sqlite"),
+                                        searcher=Searcher(), translator=Translator())
+    candidate = Candidate(id="one", name="Example University", country="France", program="Exchange",
+                          document_id="notice", source_page=1, home_reviewed=True)
+    intent = ResearchIntent(preference_id="quiet", text="quiet study space", topic="study space",
+                            scope="school", metric="qualitative", direction="match",
+                            query_templates=["{school} {country} student facilities"])
+
+    service.research(candidate, "school-one", None, intent)
+
+    assert queries == ["Example University France student facilities quiet study space"]
 
 
 def test_planner_rejects_queries_outside_selected_scope():
@@ -102,6 +294,48 @@ def test_planner_keeps_unplanned_confirmed_preference_as_unresolved():
     assert len(intents) == 1
     assert intents[0].metric == "unknown"
     assert intents[0].unresolved_reason
+
+
+def test_confirmed_school_rank_preference_is_searched_before_estimation(tmp_path):
+    from exangent.adapters.school_store import SchoolStore
+    from exangent.services.preference_research import (
+        PreferenceResearchPlanner,
+        PreferenceResearchService,
+    )
+
+    class AmbiguousPlanner:
+        def plan(self, payload):
+            return {"intents": [{
+                "preference_id": payload["preferences"][0]["id"],
+                "text": "500名內", "topic": "school ranking", "scope": "school",
+                "metric": "unknown", "direction": "lower", "query_templates": [],
+                "unresolved_reason": "ranking metric and source not specified",
+            }]}
+
+    queries = []
+
+    class EmptySearch:
+        def search(self, query):
+            queries.append(query)
+            return []
+
+    factor = PreferenceFactor(key="other", value="500名內", original_text="學校排名好一點",
+                              evidence="500名內", confirmed=True, subjective=True)
+    intent = PreferenceResearchPlanner(adapter=AmbiguousPlanner()).plan(
+        [factor], [{"name": "ECE巴黎工程學院", "country": "法國 France"}],
+    )[0]
+    candidate = Candidate(id="ece", name="ECE巴黎工程學院", country="法國 France",
+                          document_id="list", source_page=1, home_reviewed=True,
+                          raw_cells={"學校(英文)": "ECE Ecole d'Ingenieurs"})
+    result = PreferenceResearchService(
+        SchoolStore(tmp_path / "school.sqlite"), searcher=EmptySearch(),
+    ).research(candidate, "FRA:ece巴黎工程學院", None, intent)
+
+    assert result.status == "missing"
+    assert intent.unresolved_reason is None
+    assert any("QS World University Rankings" in query for query in queries)
+    assert any("Times Higher Education" in query for query in queries)
+    assert all("ECE Ecole d'Ingenieurs" in query for query in queries)
 
 
 def test_planner_rejects_format_width_private_query_and_unquoted_target():

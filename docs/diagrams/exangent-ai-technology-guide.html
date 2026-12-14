@@ -89,6 +89,23 @@
     }
     .tech strong { display: block; color: #164558; font-size: 14px; line-height: 1.4; }
     .tech span { display: block; color: #597081; font-size: 13px; line-height: 1.65; margin-top: 6px; }
+    .course-table-wrap {
+      margin: 26px 0 18px; overflow-x: auto; border: 1px solid var(--line);
+      border-radius: 14px; background: var(--white);
+    }
+    .course-table { width: 100%; min-width: 780px; border-collapse: collapse; line-height: 1.65; }
+    .course-table th, .course-table td { padding: 15px 18px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+    .course-table tr:last-child td { border-bottom: 0; }
+    .course-table th { background: #eaf4f6; color: #164558; font-size: 13px; }
+    .course-table td { color: #405b6c; font-size: 13px; }
+    .course-table td:first-child { width: 30%; color: var(--ink); font-weight: 750; }
+    .course-table td:nth-child(2) { width: 15%; white-space: nowrap; }
+    .course-table code { color: #164558; overflow-wrap: anywhere; }
+    .usage { display: inline-block; padding: 3px 8px; border-radius: 6px; font-weight: 800; }
+    .usage.yes { background: #e6f5ee; color: #14613e; }
+    .usage.partial { background: #fff2d7; color: #80530d; }
+    .usage.no { background: #eef1f4; color: #4f6270; }
+    .course-scroll-hint { display: none; margin: -8px 0 16px; color: var(--muted); font-size: 12px; }
     .note {
       margin: 0 0 20px; padding: 13px 16px; background: #fff9eb;
       border-left: 4px solid #e5aa49; color: #765728; border-radius: 0 9px 9px 0;
@@ -125,6 +142,7 @@
       .viewer-shell { padding: 4px; }
       iframe { height: 690px; }
       .step + .step { padding-top: 48px; }
+      .course-scroll-hint { display: block; }
     }
   </style>
 </head>
@@ -141,7 +159,7 @@
   </header>
   <div class="nav-shell">
     <nav class="wrap nav" aria-label="章節導覽">
-      <a href="#overview">總覽</a><a href="#step1">Step 1</a><a href="#step2">Step 2</a><a href="#step3">Step 3</a><a href="#step4">Step 4</a><a href="#step5">Step 5</a>
+      <a href="#overview">總覽</a><a href="#course-topics">課程功能對照</a><a href="#step1">Step 1</a><a href="#step2">Step 2</a><a href="#step3">Step 3</a><a href="#step4">Step 4</a><a href="#step5">Step 5</a>
     </nav>
   </div>
   <main class="wrap">
@@ -151,11 +169,38 @@
         <div class="section-copy">
           <p class="section-kicker">全系統</p>
           <h2 id="overview-title">技術總覽</h2>
-          <p class="section-desc">React 前端呼叫 FastAPI；會話、學校和來源保存在本機 SQLite，PDF 原檔留在本機。Azure 服務各自處理文件擷取、文字處理、Agent、搜尋、嵌入與回答。</p>
+          <p class="section-desc">React 前端呼叫 FastAPI；會話、學校和來源保存在本機 SQLite，PDF 原檔留在本機。Azure 服務各自處理文件擷取、文字處理、翻譯、語音、Agent、搜尋、嵌入與回答。下方互動圖呈現主要資料流，完整服務用途見課程功能對照與各步驟說明。</p>
           <span class="status">依程式碼繪製；雲端服務實際驗收狀態需另行確認</span>
         </div>
       </div>
       <div class="viewer-shell"><iframe data-diagram="overview" title="Exangent 技術總覽互動圖" loading="lazy"></iframe></div>
+    </section>
+
+    <section class="intro" id="course-topics" aria-labelledby="course-topics-title">
+      <div class="section-top">
+        <div class="step-num" aria-hidden="true">AI</div>
+        <div class="section-copy">
+          <p class="section-kicker">課程內容與實作核對</p>
+          <h2 id="course-topics-title">哪些 Azure AI 功能有用到？</h2>
+          <p class="section-desc">以下以程式呼叫判定「已接入、部分使用、未使用」。同一項課程可能包含多個獨立功能；已接入只表示有實作路徑，還須依部署環境確認金鑰、權限、網路與實際結果。</p>
+        </div>
+      </div>
+      <div class="course-table-wrap" role="region" aria-label="課程功能對照表" tabindex="0">
+        <table class="course-table">
+          <thead><tr><th scope="col">課程主題</th><th scope="col">程式現況</th><th scope="col">Exangent 實際用途與範圍</th></tr></thead>
+          <tbody>
+            <tr><td>Azure AI 語言服務</td><td><span class="usage yes">已接入</span></td><td><code>language.py</code> 呼叫 PII 偵測、命名實體擷取及擷取式摘要。這是服務總稱，不表示其所有功能都有使用。</td></tr>
+            <tr><td>Language Service 情緒分析服務</td><td><span class="usage no">未使用</span></td><td>沒有呼叫 <code>analyze_sentiment</code>；偏好排序也沒有使用情緒分數。</td></tr>
+            <tr><td>人事時地物擷取 &amp; 超連結資訊</td><td><span class="usage partial">部分使用</span></td><td>Step 3 使用 <code>recognize_entities</code>，僅保留與偏好相關的 Location、Organization、Skill；沒有使用 <code>recognize_linked_entities</code> 產生知識庫實體連結。一般網頁來源 URL 與此功能不同。</td></tr>
+            <tr><td>個人識別資訊 (PII) 偵測 &amp; 綜合分析</td><td><span class="usage partial">部分使用</span></td><td>「綜合分析」指同一批文字在一個非同步工作中執行多種文字分析，並分別取得結果；不是自動整理選校偏好。Step 3 使用 <code>recognize_pii_entities</code> 先遮蔽直接識別資訊，再對遮蔽後文字執行 NER，沒有呼叫 <code>begin_analyze_actions</code>。</td></tr>
+            <tr><td>翻譯服務</td><td><span class="usage yes">已接入</span></td><td><code>AzureTranslator</code> 將遮蔽後的中文偏好或問題翻成英文供搜尋，將已核對的英文來源片段翻成繁中；原文及來源仍保留。需要後端 Translator 設定。</td></tr>
+            <tr><td>語音服務</td><td><span class="usage yes">已接入</span></td><td>Step 3、5 的 <code>VoiceInput</code> 使用 Azure Speech SDK 轉寫；後端用 Speech 金鑰交換短效權杖，語音文字回填後由使用者編輯、手動送出。</td></tr>
+            <tr><td>AI Agent &amp; NLP 功能</td><td><span class="usage yes">已接入</span></td><td>Step 3 的 Foundry Agent 提出結構化訪談結果；Step 4、5 使用 Foundry Web Search、Azure OpenAI 與後端來源核對規則。這不是多 Agent 交接流程。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="course-scroll-hint">表格可左右滑動，查看完整用途。</p>
+      <p class="note">截圖以外，系統另有 Azure Document Intelligence 擷取 PDF，以及 Azure OpenAI Chat／Embeddings。上表描述程式用途，不等於已通過真實 Azure 服務驗收。</p>
     </section>
 
     <section class="step" id="step1" aria-labelledby="step1-title">
@@ -191,45 +236,51 @@
     <section class="step" id="step3" aria-labelledby="step3-title">
       <div class="section-top"><div class="step-num" aria-hidden="true">03</div><div class="section-copy">
         <p class="section-kicker">Step 3 · 申請訪談</p><h2 id="step3-title">AI Agent 整理申請事實與偏好</h2>
-        <p class="section-desc">表單保存申請事實；對話文字先經 Azure Language 進行 PII 遮蔽與實體擷取，再交給 Foundry Agent 產生結構化提案。後端驗證後才採納。</p>
+        <p class="section-desc">表單保存申請事實；可用文字或 Azure Speech 輸入，語音轉寫先回填供編輯。送出後對話文字經 Azure Language 進行 PII 遮蔽與實體擷取，再交給 Foundry Agent 產生結構化提案。後端驗證後才採納。</p>
       </div></div>
       <div class="tech-grid" aria-label="Step 3 使用技術">
         <div class="tech"><strong>Azure Language</strong><span>PII 遮蔽、NER 實體擷取；自動辨識仍可能漏失。</span></div>
         <div class="tech"><strong>Foundry Agent</strong><span>以 FunctionTool 提出下一輪問題或偏好摘要。</span></div>
         <div class="tech"><strong>FastAPI / Python 規則</strong><span>驗證 Agent 提案、欄位、證據和版本。</span></div>
         <div class="tech"><strong>SQLite</strong><span>保存會話、已確認申請事實與偏好。</span></div>
+        <div class="tech"><strong>Azure Speech SDK</strong><span>繁中／英文語音轉文字；後端交換短效權杖，不保存音訊。</span></div>
       </div>
-      <p class="note">Agent 產生結構化提案；資格與欄位判定由後端規則控管。</p>
+      <p class="note">Agent 將每段回答標成偏好、待釐清或明確非偏好；後端只接受有本回合去識別化原句作證據的偏好，漏掉的片段會保留在逐項待釐清清單。天氣、氣溫與降雨條件列為「天氣」，已保存後不再重問是不是偏好；舊的「其他需求」天氣項目在重新載入時會補正。使用者可繼續追問、保留目前描述納入 Step 4，或移除；未處理的項目會阻止摘要確認。Step 3 只整理偏好，尚未逐校上網查證或產生 AI 推估分數。確認後，所有偏好（含「其他需求」）都進入 Step 4，研究與估分按 12 項分批。資格與欄位判定仍由後端規則控管。</p>
       <div class="viewer-shell"><iframe data-diagram="step3" title="Step 3 Agent 訪談互動圖" loading="lazy"></iframe></div>
     </section>
 
     <section class="step" id="step4" aria-labelledby="step4-title">
       <div class="section-top"><div class="step-num" aria-hidden="true">04</div><div class="section-copy">
-        <p class="section-kicker">Step 4 · 學校比較</p><h2 id="step4-title">AI Search 找資料，規則產生可解釋排序</h2>
-        <p class="section-desc">以 Step 2 的選校清單和 Step 3 已確認偏好研究公開網頁；後端檢查學校來源，將可核對事實、估計與缺口分開，再依規則初步評估及排序。</p>
+        <p class="section-kicker">Step 4 · 學校比較</p><h2 id="step4-title">Foundry Web Search 找資料，規則產生可解釋排序</h2>
+        <p class="section-desc">以 Step 2 的選校清單和 Step 3 已確認偏好研究公開網頁；遮蔽後的中文搜尋詞可譯成英文。後端核對校區城市及來源，將可核對事實、估計與缺口分開，再依規則初步評估及排序。</p>
       </div></div>
       <div class="tech-grid" aria-label="Step 4 使用技術">
         <div class="tech"><strong>Foundry Web Search</strong><span>以 WebSearchTool 搜尋公開學校資料。</span></div>
         <div class="tech"><strong>網頁來源核對</strong><span>讀取與檢查來源頁，記錄 URL、日期及可用事實。</span></div>
         <div class="tech"><strong>Azure OpenAI</strong><span>在研究流程中整理描述或標示估計；需區分來源查證。</span></div>
         <div class="tech"><strong>Python 排序規則</strong><span>初步本校條件比對、偏好分數與未知原因。</span></div>
+        <div class="tech"><strong>Azure Translator</strong><span>翻譯已遮蔽的中文偏好及已核對的英文來源句，保留原文與來源。</span></div>
+        <div class="tech"><strong>城市生活費</strong><span>確認生活費偏好時才研究已選學校所在城市；畫面只顯示每月總額、幣別及來源或 AI 推估標示。</span></div>
+        <div class="tech"><strong>城市氣候常態</strong><span>確認天氣偏好時，以已核對的校區城市搜尋長期逐月氣溫與降雨；保留可核對原句與來源。</span></div>
       </div>
-      <p class="note">搜尋不會新增 Step 2 以外的候選學校；學校研究由程式工作者平行處理。</p>
-      <div class="viewer-shell"><iframe data-diagram="step4" title="Step 4 AI Search 互動圖" loading="lazy"></iframe></div>
+      <p class="note">搜尋不會新增 Step 2 以外的候選學校；學校研究由程式工作者平行處理。學校官網只使用縮寫時，需同時核對頁面文字、網域與國家。逐校偏好先查證相關來源；未指定排名榜單時仍查找 QS 與 THE，並保留「榜單未指定」的不確定性。有對應來源時，估分必須引用原句。完成搜尋但找不到可核對來源時，才可標示 AI 推估與不確定性；搜尋服務失敗、查詢無法執行或城市型題目缺少已確認城市時維持未知。這裡使用 Foundry Web Search，不是 Azure AI Search 索引服務。</p>
+      <div class="viewer-shell"><iframe data-diagram="step4" title="Step 4 學校研究互動圖" loading="lazy"></iframe></div>
     </section>
 
     <section class="step" id="step5" aria-labelledby="step5-title">
       <div class="section-top"><div class="step-num" aria-hidden="true">05</div><div class="section-copy">
         <p class="section-kicker">Step 5 · 深入探索</p><h2 id="step5-title">RAG 檢索證據，再回答單校問題</h2>
-        <p class="section-desc">最多選五所學校逐校深入研究。問答先限定學校和會話，再取出已連結 PDF 頁面、學校公開事實與合作清單資料，交給模型整理並檢查引用。</p>
+        <p class="section-desc">最多選五所學校逐校深入研究，核對校區城市與學生每月生活費總額。可用文字或語音提問；問答先查該校已保存證據，不足時才限定該校補搜。回答保留英文原句及來源連結，翻譯後仍可回查。</p>
       </div></div>
       <div class="tech-grid" aria-label="Step 5 使用技術">
         <div class="tech"><strong>RAG 檢索</strong><span>依選校範圍取回 PDF 頁、學校事實與來源片段。</span></div>
         <div class="tech"><strong>Azure OpenAI Embeddings</strong><span>已連結學校 PDF 在可用時使用向量檢索；另有詞彙回退。</span></div>
         <div class="tech"><strong>Azure OpenAI Chat</strong><span>根據取回內容生成中文回答與引用。</span></div>
         <div class="tech"><strong>引用驗證 / SQLite</strong><span>核對回答來源並保存研究資料；不足時標示「證據不足」。</span></div>
+        <div class="tech"><strong>Azure Translator</strong><span>中文問題轉英文搜尋，英文證據譯為繁中；原文及來源識別不變。</span></div>
+        <div class="tech"><strong>Azure Speech SDK</strong><span>語音轉寫只回填問題草稿，由使用者確認後手動送出。</span></div>
       </div>
-      <p class="note">RAG 是「先檢索，再生成」的資料流；引用不夠時不能把模型推測寫成已查證事實。</p>
+      <p class="note">RAG 是「先檢索，再生成」的資料流；引用不夠時不能把模型推測寫成已查證事實。城市未確認時不顯示生活費數字；有數字時只顯示月總額、幣別、城市及「來源資料／AI 推估」，有實際來源才附連結。</p>
       <div class="viewer-shell"><iframe data-diagram="step5" title="Step 5 RAG 資料流互動圖" loading="lazy"></iframe></div>
     </section>
 

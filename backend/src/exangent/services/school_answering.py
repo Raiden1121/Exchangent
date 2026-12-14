@@ -5,13 +5,34 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
+from datetime import date
+from urllib.parse import urlsplit
 
 from exangent import config
+from exangent.adapters.azure.foundry_web import (
+    FoundryWebSearcher,
+    FoundryWebSearchUnavailable,
+)
+from exangent.adapters.azure.translator import AzureTranslator, TranslationUnavailable
 from exangent.adapters.store import Store
+from exangent.domain.school_cost import city_monthly_total
+from exangent.domain.school_identity import (
+    candidate_school_aliases,
+    make_school_identity,
+)
+from exangent.domain.school_information import (
+    SchoolSource,
+    city_identity_key,
+    verified_city,
+)
+from exangent.domain.source_trust import is_usable_host_url
 from exangent.services.answering import AnsweringError, AnsweringService
+from exangent.services.exploration import SelectedSchoolResearcher
 from exangent.services.home_document_rules import PageSection
+from exangent.services.preference_research import _redact
 from exangent.services.retrieval import RetrievalError, RetrievalService
 from exangent.services.school_detail import SchoolDetailError, SchoolDetailService
+from exangent.services.school_information import SchoolInformationService
 
 
 class _SchoolScopedRetriever:
@@ -83,8 +104,13 @@ class _SchoolScopedRetriever:
             raise AnsweringError("school_not_selected", str(exc), exc.status_code) from exc
 
         fields = _question_fields(query)
+        cost_question = fields is not None and "living_cost" in fields
+        city = verified_city(candidates[0], [fact for fact in facts if fact.source_type != "city_web"])
+        total = city_monthly_total(candidates[0].country, city, facts, as_of=date.today())
+        cost_source_id = total.source_id if total.origin == "source" else None
         evidence = []
-        private_pages = self.detail_service.linked_material_pages(session_id, candidate_id, candidates)
+        private_pages = ([] if cost_question else
+                         self.detail_service.linked_material_pages(session_id, candidate_id, candidates))
         for page in self._rank_private_pages(session_id, query, candidates, private_pages):
             evidence.append({
                 "evidence_id": "uploaded-school:" + hashlib.sha256(
@@ -99,7 +125,11 @@ class _SchoolScopedRetriever:
                 "source_id": page["source_id"],
             })
         for fact in facts:
+            if cost_question and fact.field != "living_cost":
+                continue
             if fields is not None and fact.field not in fields:
+                continue
+            if fact.field == "living_cost" and fact.source_id != cost_source_id:
                 continue
             evidence.append(
                 {
@@ -109,6 +139,7 @@ class _SchoolScopedRetriever:
                     "kind": "school_information",
                     "title": fact.source_title,
                     "excerpt": fact.excerpt,
+                    "excerpt_zh_hant": fact.excerpt_zh_hant,
                     "candidate_id": candidates[0].id,
                     "candidate_ids": [candidate.id for candidate in candidates],
                     "document_id": None,
@@ -156,8 +187,15 @@ class SchoolAnsweringService:
         answer_generator: Callable | object | None = None,
         summary_provider=None,
         section_retrieval: RetrievalService | None = None,
+        web_searcher=None,
+        information_service: SchoolInformationService | None = None,
+        translator=None,
     ):
         self.store = store
+        self.detail_service = detail_service
+        self.web_searcher = web_searcher
+        self.information_service = information_service or detail_service.information_service
+        self.translator = translator
         self.retrieval_service = _SchoolScopedRetriever(detail_service, section_retrieval)
         self.answering = AnsweringService(
             store,
@@ -167,7 +205,99 @@ class SchoolAnsweringService:
         )
 
     def answer(self, session_id: str, school_id: str, question: str) -> dict:
-        return self.answering.answer(session_id, question, candidate_id=school_id)
+        return self._answer_with_fallback(session_id, school_id, question)
+
+    def _english_question(self, question: str) -> str:
+        safe = _redact(question).replace("[private]", " ").strip()
+        if not safe:
+            return ""
+        if not re.search(r"[\u3400-\u9fff]", safe):
+            return safe[:180]
+        translator = self.translator
+        if translator is None:
+            settings = config.get_settings()
+            if not (settings.azure_enabled and settings.azure_translator_endpoint
+                    and settings.azure_translator_key):
+                return ""
+            translator = AzureTranslator(settings=settings)
+        try:
+            result = translator.translate(safe[:1200], source="zh-Hant", target="en")
+        except (TranslationUnavailable, OSError, ValueError):
+            return ""
+        return result[:180] if re.search(r"[A-Za-z]", result) and _redact(result) == result else ""
+
+    def _search_missing(self, session_id: str, school_id: str, question: str) -> bool:
+        if self.web_searcher is None and not config.get_settings().azure_enabled:
+            return False
+        candidates = self.detail_service.selected_candidates(session_id, school_id)
+        candidate = candidates[0]
+        research_id = make_school_identity(candidate.country, candidate.name).identity_key
+        if not research_id:
+            return False
+        fields = _question_fields(question)
+        field = ("living_cost" if fields and "living_cost" in fields
+                 else next(iter(fields)) if fields and len(fields) == 1 else None)
+        aliases = candidate_school_aliases(candidate)
+        name = next((alias for alias in aliases if re.search(r"[A-Za-z]", alias)), candidate.name)
+        english = self._english_question(question)
+        topic = english or {
+            "housing": "exchange student housing", "courses": "exchange courses",
+            "programs": "exchange program", "transport": "student transport",
+            "student_life": "student life", "support_services": "international student support",
+            "overview": "campus information", "living_cost": "student monthly living cost including rent",
+        }.get(field, "exchange student information")
+        if field == "living_cost":
+            school_facts = self.detail_service.school_facts(session_id, school_id)
+            city = verified_city(candidate, [fact for fact in school_facts if fact.source_type != "city_web"])
+            city_key = city_identity_key(candidate.country, city) if city else None
+            if not city or not city_key:
+                return False
+            searcher = self.web_searcher or FoundryWebSearcher()
+            researcher = SelectedSchoolResearcher(
+                self.detail_service.school_store, information_service=self.information_service,
+                web_searcher=searcher,
+            )
+            try:
+                researcher._search_city_budget(candidate.country, city, city_key, queries=[
+                    f'"{city}" {candidate.country} {topic} student total monthly living cost including rent',
+                ])
+            except (FoundryWebSearchUnavailable, OSError, RuntimeError, ValueError):
+                return False
+            facts = self.detail_service.school_facts(session_id, school_id)
+            return city_monthly_total(candidate.country, city, facts, as_of=date.today()).origin == "source"
+        query = f'"{name}" {candidate.country} {topic}'[:350]
+        searcher = self.web_searcher or FoundryWebSearcher()
+        try:
+            results = searcher.search(query)
+        except (FoundryWebSearchUnavailable, OSError, RuntimeError, ValueError):
+            return False
+        accepted = False
+        for result in (results or [])[:3]:
+            url = str(result.get("url") or "").strip()
+            if not is_usable_host_url(url) or urlsplit(url).path.casefold().endswith(".pdf"):
+                continue
+            source = SchoolSource(
+                source_id="school-answer:" + hashlib.sha256(f"{research_id}\0{url}".encode()).hexdigest()[:24],
+                source_type="general_web", school_id=research_id, school_name=candidate.name,
+                country=candidate.country, aliases=aliases, url=url,
+                title=str(result.get("title") or candidate.name)[:300], observed_at=date.today(),
+            )
+            try:
+                facts = self.information_service.extract_school_facts(
+                    research_id, source, expected_field=field,
+                )
+            except (OSError, RuntimeError, ValueError):
+                continue
+            accepted = accepted or any(fact.status == "usable" for fact in facts)
+            if accepted:
+                break
+        return accepted
+
+    def _answer_with_fallback(self, session_id: str, school_id: str, question: str) -> dict:
+        result = self.answering.answer(session_id, question, candidate_id=school_id)
+        if result["insufficient_evidence"] and self._search_missing(session_id, school_id, question):
+            result = self.answering.answer(session_id, question, candidate_id=school_id)
+        return result
 
     def history(self, session_id: str, school_id: str) -> dict:
         try:
@@ -191,13 +321,12 @@ class SchoolAnsweringService:
                          if item["role"] == "user"), None)
         contextual_question = (f"上一題：{previous}\n接續追問：{question}"
                                if previous and len(question.strip()) <= 120 else question)
-        result = self.answering.answer(session_id, contextual_question, candidate_id=school_id)
-        if self.retrieval_service.detail_service.conversation_version(session_id, school_id) != scoped["data_version"]:
-            raise AnsweringError("school_data_updated", "學校資料剛更新，請重新送出問題。", 409)
+        result = self._answer_with_fallback(session_id, school_id, contextual_question)
+        version = self.retrieval_service.detail_service.conversation_version(session_id, school_id)
         messages = self.retrieval_service.detail_service.school_store.append_detail_exchange(
-            session_id, school_id, scoped["data_version"], question, result
+            session_id, school_id, version, question, result
         )
-        return {"school_id": school_id, "data_version": scoped["data_version"],
+        return {"school_id": school_id, "data_version": version,
                 "messages": messages}
 
 

@@ -34,7 +34,8 @@ describe('structured Step 3', () => {
       unresolved: ['排名可以好一點'],
     } } })
     render(<AdvisorInterview state={current} loading={false} busy={false} error={null} onTurn={vi.fn(async () => true)} />)
-    expect(screen.getByText(/待釐清的偏好：排名可以好一點/)).toBeTruthy()
+    expect(screen.getByRole('heading', { name: '待釐清的偏好' })).toBeTruthy()
+    expect(screen.getByText('排名可以好一點')).toBeTruthy()
   })
   it('saves multiple tests without a GPA fact field', async () => {
     const onSave = vi.fn(async (_request: AdvisorFactsPatchRequest) => true)

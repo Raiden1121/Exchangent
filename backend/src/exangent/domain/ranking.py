@@ -22,7 +22,7 @@ from exangent.domain.models import (
 from exangent.domain.preference_signals import PreferenceSignal, requested_feature
 
 MatchStatus = Literal["matched", "not_matched", "unknown", "not_scored"]
-_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel", "lifestyle", "transport", "other"}
+_SUPPORTED_KEYS = {"destination", "budget", "course_interest", "regional_travel", "lifestyle", "transport", "climate", "other"}
 _KEY_ORDER = {
     "destination": 0,
     "budget": 1,
@@ -31,7 +31,8 @@ _KEY_ORDER = {
     "regional_travel": 4,
     "lifestyle": 5,
     "transport": 6,
-    "other": 7,
+    "climate": 7,
+    "other": 8,
 }
 _GENERIC_NEARBY_PHRASES = (
     "nearby countries",

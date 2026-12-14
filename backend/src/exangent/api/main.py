@@ -14,6 +14,7 @@ from exangent.api.routes.documents import router as documents_router
 from exangent.api.routes.exploration import router as exploration_router
 from exangent.api.routes.recommendations import router as recommendations_router
 from exangent.api.routes.sessions import router as sessions_router
+from exangent.api.routes.speech import router as speech_router
 from exangent.config import ROOT, get_settings
 from exangent.services.azure_preflight import readiness
 
@@ -66,6 +67,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Exchangent", version="0.1.0", lifespan=lifespan)
 app.include_router(sessions_router)
+app.include_router(speech_router)
 app.include_router(documents_router)
 app.include_router(advisor_router)
 app.include_router(reference_router)

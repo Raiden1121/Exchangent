@@ -1,5 +1,6 @@
 import type { RankedExplorationSchool, SchoolComparisonResponse } from '../api/client'
 import { isSchoolResearchReady, schoolResearchStatusLabel } from './schoolResearchStatus'
+import { CityMonthlyCost, SourceQuote } from './SourceQuote'
 
 export function schoolSourceAnchor(schoolId: string, sourceId: string): string {
   return `school-source-${encodeURIComponent(schoolId)}-${encodeURIComponent(sourceId)}`
@@ -27,16 +28,6 @@ function qualificationSummary(school: RankedExplorationSchool | undefined): stri
   return labels.length ? labels.join('・') : '尚無資格摘要'
 }
 
-function monthlyBudgetSummary(school: SchoolComparisonResponse['schools'][number], rankedSchools: RankedExplorationSchool[]): string {
-  const budget = school.topics.living_cost?.monthly_budget
-  if (budget) return `${budget.currency} ${budget.lower}–${budget.upper}／月`
-
-  const estimate = rankedSchools.find((item) => item.school_id === school.school_id)?.preference_matches.find((match) =>
-    match.status !== 'unknown' && match.estimate_range?.includes_housing === true &&
-    match.estimate_range.lower >= 0 && match.estimate_range.upper >= match.estimate_range.lower)?.estimate_range
-  return estimate ? `預估 ${estimate.unit} ${estimate.lower}–${estimate.upper}／月` : '尚無完整月預算'
-}
-
 export function SchoolComparison({ comparison, selectedSchools, rankedSchools = [], selectedSchoolId, onSelect }: {
   comparison: SchoolComparisonResponse
   selectedSchools: Array<{ school_id: string; school_name: string }>
@@ -47,14 +38,14 @@ export function SchoolComparison({ comparison, selectedSchools, rankedSchools = 
   return <section className="school-comparison" aria-labelledby="school-comparison-heading">
     <div className="school-comparison-heading"><div>
       <h2 id="school-comparison-heading">已選學校比較</h2>
-      <p>先看各校資格條件與課程、住宿、交通、學生支援和完整月預算摘要，再開啟學校詳細資料。</p>
+      <p>先看各校資格條件與課程、住宿、交通、學生支援和城市月生活費總額，再開啟學校詳細資料。</p>
     </div><span>{selectedSchools.length}／5 校</span></div>
     <p className="school-comparison-scroll-hint">表格可左右捲動，查看各校摘要。</p>
     <div className="school-comparison-scroll" role="region" aria-label="已選學校比較表，手機可左右捲動" tabIndex={0}>
       <table><thead><tr>
         <th scope="col">學校</th><th scope="col">資格摘要</th>
         {summaryColumns.slice(0, 2).map(([, label]) => <th scope="col" key={label}>{label}</th>)}
-        <th scope="col">完整月預算</th>
+        <th scope="col">城市月生活費總額</th>
         {summaryColumns.slice(2).map(([, label]) => <th scope="col" key={label}>{label}</th>)}
       </tr></thead><tbody>{selectedSchools.map((selected) => {
         const school = comparison.schools.find((item) => item.school_id === selected.school_id)
@@ -78,10 +69,12 @@ export function SchoolComparison({ comparison, selectedSchools, rankedSchools = 
           <td>{qualificationSummary(rankedSchool)}</td>
           {summaryColumns.slice(0, 2).map(([field]) => <td key={field}>
             <span>{school.topics[field]?.summary || '尚無摘要'}</span>
+            {school.topics[field]?.source_quotes?.map((quote, index) => <SourceQuote key={index} {...quote} />)}
           </td>)}
-          <td><span>{monthlyBudgetSummary(school, rankedSchools)}</span></td>
+          <td><CityMonthlyCost total={school.topics.living_cost?.monthly_living_total} /></td>
           {summaryColumns.slice(2).map(([field]) => <td key={field}>
             <span>{school.topics[field]?.summary || '尚無摘要'}</span>
+            {school.topics[field]?.source_quotes?.map((quote, index) => <SourceQuote key={index} {...quote} />)}
           </td>)}
         </tr>
       })}</tbody></table>

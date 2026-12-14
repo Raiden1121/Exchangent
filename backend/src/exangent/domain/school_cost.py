@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field
 
 from exangent.domain.city_cost_index import CityCostIndex
 from exangent.domain.living_cost import ExchangeRateSnapshot
-from exangent.domain.school_information import SchoolFact, year_end
+from exangent.domain.preference_estimate import EstimateRange
+from exangent.domain.school_information import SchoolFact, city_identity_key, year_end
 from exangent.domain.student_budget import parse_monthly_total
 
 _RENT = re.compile(r"(?i)\b(?:housing|rent|accommodation|dormitory|residence|résidence|logement)\b|房租|住宿|宿舍")
@@ -43,6 +44,62 @@ class SchoolCostSummary(BaseModel):
     partial_prices: list[PartialPrice] = Field(default_factory=list)
     city_index: CityCostIndex | None = None
     comparison_reason: str
+
+
+class CityMonthlyTotal(BaseModel):
+    """One display-safe total, with provenance separate from internal price facts."""
+
+    city: str | None = None
+    origin: Literal["source", "ai_estimate", "unavailable"]
+    lower: str | None = None
+    upper: str | None = None
+    currency: str | None = None
+    source_id: str | None = None
+    source_title: str | None = None
+    source_url: str | None = None
+    source_excerpt: str | None = None
+    source_excerpt_zh_hant: str | None = None
+    document_year: str | None = None
+    note: str
+
+
+def city_monthly_total(
+    country: str, city: str | None, facts: list[SchoolFact], *, as_of: date,
+    estimate_range: EstimateRange | None = None, estimate_basis: str | None = None,
+) -> CityMonthlyTotal:
+    key = city_identity_key(country, city or "") if city else None
+    if not key:
+        return CityMonthlyTotal(origin="unavailable", note="尚未核對校區城市。")
+    city_facts = [fact for fact in facts if fact.school_id == key
+                  and fact.source_type == "city_web" and fact.field == "living_cost"]
+    housing_totals = [fact for fact in city_facts
+                      if _RENT.search(f"{fact.value}\n{fact.excerpt}")
+                      and not _EXCLUDES_RENT.search(f"{fact.value}\n{fact.excerpt}")]
+    summary = summarize_school_costs(housing_totals, None, as_of)
+    budget = summary.monthly_budget
+    if budget:
+        source = next((fact for fact in housing_totals if fact.source_id == budget.source_id), None)
+        if source:
+            return CityMonthlyTotal(
+                city=city, origin="source", lower=budget.lower, upper=budget.upper,
+                currency=budget.currency, source_id=budget.source_id,
+                source_title=source.source_title, source_url=source.source_url,
+                source_excerpt=source.excerpt, source_excerpt_zh_hant=source.excerpt_zh_hant,
+                document_year=budget.document_year, note=budget.reason,
+            )
+    if "互相矛盾" in summary.comparison_reason:
+        return CityMonthlyTotal(city=city, origin="unavailable", note=summary.comparison_reason)
+    if (estimate_range and estimate_basis not in {None, "unknown"}
+            and estimate_range.includes_housing is True
+            and (estimate_range.period or "").casefold() in {"month", "monthly", "per month", "月", "每月"}
+            and re.fullmatch(r"[A-Z]{3}", estimate_range.unit)):
+        return CityMonthlyTotal(
+            city=city, origin="ai_estimate",
+            lower=f"{estimate_range.lower:g}", upper=f"{estimate_range.upper:g}",
+            currency=estimate_range.unit,
+            note="AI 推估，缺少可核對的城市每月總額來源。",
+        )
+    return CityMonthlyTotal(city=city, origin="unavailable", note="尚無可核對的城市每月總額。")
 
 
 def summarize_school_costs(

@@ -11,6 +11,12 @@ export interface SessionResponse {
   expires_at?: string
 }
 
+export interface SpeechTokenResponse {
+  token: string
+  region: string
+  expires_in: number
+}
+
 export type AdvisorPhase = 'intake' | 'review' | 'research' | 'follow_up' | 'ready'
 
 export type AdvisorSlot =
@@ -34,6 +40,7 @@ export type PreferenceKey =
   | 'course_interest'
   | 'lifestyle'
   | 'transport'
+  | 'climate'
   | 'other'
 
 export interface LanguageTest {
@@ -83,6 +90,16 @@ export interface PreferenceFactor {
   negated: boolean
   confidence: number | null
   confirmed: boolean
+  item_id?: string
+  original_text?: string
+  subjective?: boolean
+}
+
+export interface PendingPreference {
+  id: string
+  original_text: string
+  latest_text: string
+  follow_up_count: number
 }
 
 export interface PreferenceDraft {
@@ -91,6 +108,8 @@ export interface PreferenceDraft {
   factors: PreferenceFactor[]
   entities: Array<{ text: string; category: string; offset: number; length: number }>
   unresolved: string[]
+  pending_items?: PendingPreference[]
+  active_pending_id?: string | null
 }
 
 export interface AdvisorHistoryEntry {
@@ -132,6 +151,7 @@ export interface AdvisorTurnRequest {
   skip?: boolean
   revise_field?: AdvisorSlot
   revise_preference_key?: PreferenceKey
+  revise_preference_id?: string
   retry?: boolean
 }
 
@@ -307,6 +327,7 @@ export interface EvidenceCitation {
   kind: 'home_pdf' | 'host_web' | 'geo_reference' | 'school_information'
   title: string
   excerpt: string
+  excerpt_zh_hant?: string | null
   page?: number | null
   url?: string | null
   document_id?: string | null
@@ -392,7 +413,7 @@ export interface PreferenceResearchTopic {
   intent: { preference_id: string; text: string; topic: string; scope: string; metric: string; direction: string }
   status: 'usable' | 'partial' | 'missing' | 'conflict' | 'unavailable'
   reason: string
-  evidence: Array<{ excerpt: string; source_id: string; source_title: string; source_url: string | null;
+  evidence: Array<{ excerpt: string; excerpt_zh_hant?: string | null; source_id: string; source_title: string; source_url: string | null;
     observed_at: string | null; document_year: string | null; numeric_value: number | null; unit: string | null }>
 }
 
@@ -448,6 +469,7 @@ export interface ExplorationSchoolFact {
   field: string
   value: string
   excerpt: string
+  excerpt_zh_hant?: string | null
   source_id: string
   source_type: 'school_material' | 'general_web' | 'city_web'
   source_title: string
@@ -480,12 +502,28 @@ export interface SchoolCostSummary {
   comparison_reason: string
 }
 
+export interface CityMonthlyTotal {
+  city: string | null
+  origin: 'source' | 'ai_estimate' | 'unavailable'
+  lower: string | null
+  upper: string | null
+  currency: string | null
+  source_id: string | null
+  source_title: string | null
+  source_url: string | null
+  source_excerpt: string | null
+  source_excerpt_zh_hant: string | null
+  document_year: string | null
+  note: string
+}
+
 export interface RankedExplorationSchool {
   school_id: string
   school_key: string
   school_name: string
   country: string
   city?: string | null
+  monthly_living_total?: CityMonthlyTotal | null
   monthly_cost?: {
     lower: string
     upper: string
@@ -654,6 +692,8 @@ export interface SchoolComparisonTopic {
   source_ids: string[]
   document_year?: string | null
   observed_at?: string | null
+  monthly_living_total?: CityMonthlyTotal | null
+  source_quotes?: Array<{ excerpt: string; excerpt_zh_hant?: string | null; title: string; url: string | null; relation: 'exact' | 'same_topic' }>
   monthly_budget?: SchoolCostSummary['monthly_budget']
   partial_prices?: SchoolCostSummary['partial_prices']
   city_index?: SchoolCostSummary['city_index']
@@ -676,6 +716,7 @@ export interface SchoolDetailResponse {
   country: string
   region: string | null
   city?: string | null
+  monthly_living_total?: CityMonthlyTotal | null
   detail_summary?: {
     status: 'ready' | 'insufficient' | 'failed'
     fingerprint: string
@@ -828,6 +869,14 @@ export function deleteSession(sessionId: string) {
   })
 }
 
+/** Obtain a short-lived Azure Speech token without exposing the resource key. */
+export function getSpeechToken(sessionId: string, signal?: AbortSignal): Promise<ApiResult<SpeechTokenResponse>> {
+  return requestJson<SpeechTokenResponse>(`sessions/${encodeURIComponent(sessionId)}/speech/token`, {
+    method: 'POST',
+    signal,
+  })
+}
+
 function jsonRequest<T>(path: string, method: 'POST' | 'PUT', body: unknown) {
   return requestJson<T>(path, {
     method,
@@ -886,6 +935,19 @@ export function previewLanguageTest(sessionId: string, test: LanguageTest) {
 export function removeAdvisorPreference(sessionId: string, key: PreferenceKey, request: AdvisorVersionRequest) {
   return requestJson<AdvisorResponse>(`sessions/${encodeURIComponent(sessionId)}/advisor/preferences/${encodeURIComponent(key)}`, {
     method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+  })
+}
+
+export function changeAdvisorPreferenceItem(
+  sessionId: string, itemId: string, action: 'remove_factor' | 'remove_pending' | 'accept_pending' | 'focus_pending',
+  request: AdvisorVersionRequest,
+) {
+  const path = `sessions/${encodeURIComponent(sessionId)}/advisor/preferences/${
+    action === 'remove_factor' ? 'items' : 'pending'}/${encodeURIComponent(itemId)}${
+    action === 'accept_pending' ? '/accept' : action === 'focus_pending' ? '/clarify' : ''}`
+  return requestJson<AdvisorResponse>(path, {
+    method: action.startsWith('remove') ? 'DELETE' : 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
   })
 }
 

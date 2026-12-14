@@ -219,10 +219,23 @@ class FoundryAdvisorAgent:
                                 "evidence": {"type": "string"},
                                 "negated": {"type": "boolean"},
                                 "confidence": {"type": ["number", "null"]},
+                                "subjective": {"type": "boolean"},
                             },
                             "required": ["key", "value", "evidence"],
                             "additionalProperties": False,
                         },
+                    },
+                    "pending_preference_quotes": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Exact latest-answer phrases that express a preference but still need clarification.",
+                    },
+                    "non_preference_quotes": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "Exact latest-answer phrases that explicitly say no more preferences or state only applicant facts.",
+                    },
+                    "clarified_preference_id": {
+                        "type": ["string", "null"],
+                        "description": "ID of the pending preference answered in this turn, if any.",
                     },
                     "clear_fields": {
                         "type": "array", "items": {"type": "string", "enum": allowed_slots}
@@ -259,6 +272,14 @@ class FoundryAdvisorAgent:
             "If a ranking wish is unclear or cannot map to the allowed preference keys, ask one "
             "natural follow-up question about what the applicant means; do not silently drop it, "
             "invent a ranking source, or force a fixed ranking standard. "
+            "For every preference clause in the latest redacted answer, return either a "
+            "preference_factor with exact evidence or an exact pending_preference_quote. "
+            "Put explicit no-more-preferences and applicant-fact clauses in non_preference_quotes. "
+            "If draft.active_pending_id is present and the latest answer clarifies it, return "
+            "that ID in clarified_preference_id. A clarification may also contain new preferences; "
+            "capture each separately. An unclear wish can use key other once the applicant "
+            "chooses to keep its original wording, but never invent a metric. Set subjective=true "
+            "when its evaluation depends on an unstated ranking source, year, or personal judgment. "
             "The applicant enters exam scores, degree, major, departure year, school, study year, "
             "and term in the form; never ask about or infer those fields during this mode. "
             "The system does not collect applicant GPA: do not ask for it, extract it, return it as a fact, "
@@ -271,6 +292,10 @@ class FoundryAdvisorAgent:
             "country travel in preference_factors with an exact short evidence quote from the "
             "latest redacted answer; each factor must have key, value, and evidence fields, "
             "never a category-named object. Leave them unconfirmed. Keep unanswered facts unresolved. "
+            "Use climate for a weather, temperature, or rainfall preference. A stated climate "
+            "range or rain condition is already a preference: save it and do not ask merely "
+            "whether it is the applicant's preference again. Ask only for a missing criterion "
+            "that materially changes evaluation; otherwise complete the preference question. "
             "When pending_prompts contains requirements, ask about the first pending prompt and follow "
             "its requested exam or other detail exactly; do not substitute a different "
             "credential. Requirements in deferred_prompts were skipped by the user; do not ask "

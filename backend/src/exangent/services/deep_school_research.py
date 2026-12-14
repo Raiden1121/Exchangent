@@ -19,12 +19,18 @@ from exangent.adapters.page_reader import PageReadError
 from exangent.adapters.school_store import SchoolStore
 from exangent.domain.exploration_ranking import SchoolRankingFacts
 from exangent.domain.models import Candidate
-from exangent.domain.school_information import SchoolSource, year_end
+from exangent.domain.school_cost import city_monthly_total
+from exangent.domain.school_information import (
+    SchoolSource,
+    city_identity_key,
+    verified_city,
+    year_end,
+)
 from exangent.domain.source_trust import host_page_relevant, is_usable_host_url
 from exangent.services.exploration import SelectedSchoolResearcher
 from exangent.services.school_information import SchoolInformationService
 
-DETAIL_RESEARCH_VERSION = 3
+DETAIL_RESEARCH_VERSION = 4
 TOPIC_QUERIES = (
     ("overview", "exchange university overview campus academic profile"),
     ("courses", "incoming exchange course catalogue ECTS language"),
@@ -78,7 +84,7 @@ class DeepSchoolResearcher:
 
         report("material", "running", "正在整理已保存的學校資料。")
         if isinstance(self.introduction, SelectedSchoolResearcher):
-            intro = self.introduction(candidate, school_id,
+            intro = self.introduction(candidate, school_id, intents=[],
                                       progress=lambda stage, status, detail: report(f"intro:{stage}", status, detail))
         else:
             intro = self.introduction(candidate, school_id)
@@ -93,11 +99,40 @@ class DeepSchoolResearcher:
             if source.source_type == "general_web" and source.url
         }
 
+        school_intro = self.information_service.get_intro_facts(school_id)
+        city = verified_city(candidate, school_intro.facts)
+        city_key = city_identity_key(candidate.country, city) if city else None
+        city_intro = self.information_service.get_intro_facts(city_key) if city_key else None
+        if city and city_key and city_intro:
+            current_total = city_monthly_total(candidate.country, city, city_intro.facts, as_of=self.today)
+            if current_total.origin == "unavailable":
+                report("city_budget", "running", f"正在查找 {city} 的學生每月生活費總額。")
+                city_researcher = (self.introduction if isinstance(self.introduction, SelectedSchoolResearcher)
+                                   else SelectedSchoolResearcher(self.school_store,
+                                       information_service=self.information_service, web_searcher=self.web_searcher,
+                                       today=self.today))
+                try:
+                    city_researcher._search_city_budget(candidate.country, city, city_key)
+                except (FoundryWebSearchUnavailable, OSError, RuntimeError, ValueError):
+                    pass
+                city_intro = self.information_service.get_intro_facts(city_key)
+                current_total = city_monthly_total(candidate.country, city, city_intro.facts, as_of=self.today)
+            report("city_budget", "complete" if current_total.origin == "source" else "missing",
+                   "已核對城市每月總額。" if current_total.origin == "source" else "未找到可核對的城市每月總額。")
+        else:
+            report("city_budget", "skipped", "校區城市尚未核對，沒有顯示生活費數字。")
+
         def emit(outcome: TopicResearchOutcome) -> None:
             if progress:
                 progress(outcome.field, outcome.status, outcome.model_dump(mode="json"))
 
         for field, search_terms in TOPIC_QUERIES:
+            if field == "living_cost":
+                if progress:
+                    progress(field, "usable" if city_intro and city_monthly_total(
+                        candidate.country, city, city_intro.facts, as_of=self.today).origin == "source"
+                        else "missing", None)
+                continue
             label = {"overview": "學校介紹", "courses": "課程", "programs": "交換方案",
                      "housing": "住宿", "living_cost": "生活費", "transport": "交通",
                      "support_services": "學生支援", "student_life": "學生生活"}[field]
@@ -221,12 +256,17 @@ class DeepSchoolResearcher:
         current = self.information_service.get_intro_facts(school_id)
         fields = {fact.field for fact in current.facts if fact.status == "usable"}
         for field, _query in TOPIC_QUERIES:
+            if field == "living_cost":
+                if not city_intro or city_monthly_total(candidate.country, city, city_intro.facts,
+                                                        as_of=self.today).origin != "source":
+                    gaps.append("living_cost：尚無可核對的城市每月總額。")
+                continue
             if field not in fields:
                 gaps.append(f"{field}：尚無可核對資料。")
         return SchoolRankingFacts(
-            facts=[*current.facts, *[fact for fact in intro.facts if fact.source_type == "city_web"]],
-            sources=[*current.sources, *[source for source in intro.sources if source.source_type == "city_web"]],
-            exchange_rates=intro.exchange_rates, city=intro.city,
+            facts=[*current.facts, *(city_intro.facts if city_intro else [])],
+            sources=[*current.sources, *(city_intro.sources if city_intro else [])],
+            exchange_rates=intro.exchange_rates, city=city,
             gaps=list(dict.fromkeys(gaps)), warnings=list(dict.fromkeys([*intro.warnings, *current.warnings])),
         )
 

@@ -1,13 +1,10 @@
 import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
-
 from exangent import config
 from exangent.adapters.azure import foundry_agent, language
 from exangent.adapters.azure.foundry_agent import FoundryAgentUnavailable
@@ -23,11 +20,13 @@ from exangent.domain.models import (
     Evidence,
     LanguageTest,
     MissingFieldPrompt,
+    PreferenceFactor,
     ProfileFacts,
     Requirement,
 )
 from exangent.services.advisor_evidence import fact_matches_quote
 from exangent.services.explicit_facts import extract_explicit_core_facts
+from fastapi.testclient import TestClient
 
 
 @pytest.mark.parametrize(
@@ -2873,6 +2872,7 @@ def test_nearby_country_answer_is_a_reviewable_soft_preference(advisor_client):
     body = response.json()
     factor = body["draft"]["preference_draft"]["factors"][0]
     assert factor["key"] == "regional_travel"
+    assert factor["original_text"] == "我想交換時可以去附近國家玩"
     assert factor["confirmed"] is False
     assert "grade" not in body["draft"]["facts"]
     assert body["phase"] == "intake"
@@ -2896,6 +2896,519 @@ def test_unclassified_preference_is_kept_and_agent_asks_what_user_means(advisor_
     assert body["draft"]["preference_draft"]["unresolved"] == ["排名可以好一點"]
     assert body["question_field"] == "preferences"
     assert "排名可以好一點" in body["question"]
+
+
+def test_mixed_clarification_keeps_pending_rank_and_budget_factor(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    state = AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="排名好一點是什麼意思？", pending_field="preferences",
+    )
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    store.create_advisor_state(session_id, state.model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {},
+        "preference_factors": [{"key": "budget", "value": "生活費不要太高",
+                                "evidence": "生活費不要太高"}],
+        "unresolved": [], "tool_call_count": 1,
+    })
+
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": "世界排名 500 名內，生活費不要太高"},
+    )
+
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert [factor["key"] for factor in draft["factors"]] == ["budget"]
+    assert len(draft["pending_items"]) == 1
+    assert draft["pending_items"][0]["original_text"] == "學校排名好一點"
+    assert draft["pending_items"][0]["latest_text"] == "世界排名 500 名內"
+    assert response.json()["question_field"] == "preferences"
+
+
+def test_weather_preference_is_named_and_does_not_trigger_redundant_confirmation(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="還有其他選校偏好嗎？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    answer = "天氣約20-30度 不要長年下雨"
+    agent.proposals.append({
+        "question": "你提到天氣約20-30度且不要長年下雨，這是你選校的主要氣候偏好嗎？",
+        "question_field": "preferences", "complete": False,
+        "fact_updates": {}, "preference_factors": [{
+            "key": "other", "value": answer, "evidence": answer, "subjective": True,
+        }], "unresolved": [], "tool_call_count": 1,
+    })
+
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={"answer": answer})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [(item["key"], item["value"]) for item in body["draft"]["preference_draft"]["factors"]] == [
+        ("climate", answer)
+    ]
+    assert body["question_field"] == "additional_info"
+    assert "主要氣候偏好嗎" not in body["question"]
+
+
+def test_existing_weather_preference_and_question_are_corrected_on_reload(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="這是你選校的主要氣候偏好嗎？", pending_field="preferences",
+    )
+    state.draft.preference_draft.factors = [
+        PreferenceFactor(key="other", value="天氣約20-30度 不要長年下雨",
+                         evidence="天氣約20-30度 不要長年下雨")
+    ]
+    legacy = state.model_dump(mode="json")
+    legacy["draft"]["preference_draft"]["factors"][0]["key"] = "other"
+    store.create_advisor_state(session_id, legacy)
+
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["draft"]["preference_draft"]["factors"][0]["key"] == "climate"
+    assert body["question_field"] == "additional_info"
+    assert store.get_advisor_state(session_id)["draft"]["preference_draft"]["factors"][0]["key"] == "climate"
+
+
+def test_rank_preference_does_not_become_weather():
+    factor = PreferenceFactor(key="other", value="世界排名 500 名內", evidence="世界排名 500 名內")
+    assert factor.key == "other"
+    revised = PreferenceFactor(key="other", value="世界排名 500 名內",
+                               evidence="世界排名 500 名內", original_text="天氣好一點")
+    assert revised.key == "other"
+
+
+def test_confirmed_legacy_weather_is_reclassified_and_requires_reconfirmation(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(
+        intake_mode="structured_preferences", phase="ready",
+        confirmed_at="2026-11-30T00:00:00Z", summary_revision=2,
+        confirmed_revision=2, research_status="complete", research_revision=2,
+    )
+    factor = PreferenceFactor(key="climate", value="天氣不要長年下雨", evidence="天氣不要長年下雨")
+    state.draft.preference_draft.factors = [factor]
+    state.confirmed_preferences = ConfirmedPreference(factors=[factor])
+    legacy = state.model_dump(mode="json")
+    legacy["draft"]["preference_draft"]["factors"][0]["key"] = "other"
+    legacy["confirmed_preferences"]["factors"][0]["key"] = "other"
+    store.create_advisor_state(session_id, legacy)
+
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["draft"]["preference_draft"]["factors"][0]["key"] == "climate"
+    assert body["confirmed_preferences"]["factors"][0]["key"] == "climate"
+    assert body["summary_revision"] == 3
+    assert body["pending_confirmation"] is True
+    assert body["research_status"] == "stale"
+
+
+def test_multiple_unclassified_preference_clauses_remain_separate(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [],
+        "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": "希望學校排名好一點，課程安排彈性一些"},
+    )
+    assert response.status_code == 200, response.text
+    items = response.json()["draft"]["preference_draft"]["pending_items"]
+    assert [item["original_text"] for item in items] == ["希望學校排名好一點", "課程安排彈性一些"]
+    assert items[0]["id"] != items[1]["id"]
+
+
+def test_no_other_and_redacted_identity_do_not_become_pending_preferences(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="還有其他偏好嗎？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [],
+        "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/turns",
+        json={"answer": "沒有其他，我是 Ray Lee，電話 0912345678"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["draft"]["preference_draft"]["pending_items"] == []
+
+
+def test_pending_preference_requires_resolution_before_summary(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="請釐清偏好", pending_field="preferences")
+    state.draft.preference_draft.unresolved = ["排名好一點"]
+    store.create_advisor_state(session_id, state.model_dump(mode="json"))
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    response = client.put(f"/api/sessions/{session_id}/advisor/summary", json={
+        "expected_revision": body["summary_revision"],
+        "expected_turn_count": body["turn_count"],
+        "facts": body["draft"]["facts"], "preferences": {"factors": []},
+    })
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "pending_preferences"
+
+
+def test_accept_pending_phrase_as_subjective_other_factor(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="請釐清偏好", pending_field="preferences")
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    store.create_advisor_state(session_id, raw)
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    item_id = body["draft"]["preference_draft"]["pending_items"][0]["id"]
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/preferences/pending/{item_id}/accept",
+        json={"expected_revision": body["summary_revision"],
+              "expected_turn_count": body["turn_count"]},
+    )
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert draft["pending_items"] == []
+    assert draft["factors"][0]["key"] == "other"
+    assert draft["factors"][0]["value"] == "學校排名好一點"
+    assert draft["factors"][0]["subjective"] is True
+
+
+def test_accepted_subjective_preference_enters_confirmed_step_four_input(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="review")
+    state.draft.facts.language_tests = [LanguageTest(exam="TOEIC", score=800)]
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    store.create_advisor_state(session_id, raw)
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    item_id = body["draft"]["preference_draft"]["pending_items"][0]["id"]
+    accepted = client.post(
+        f"/api/sessions/{session_id}/advisor/preferences/pending/{item_id}/accept",
+        json={"expected_revision": body["summary_revision"],
+              "expected_turn_count": body["turn_count"]},
+    ).json()
+    response = client.put(f"/api/sessions/{session_id}/advisor/summary", json={
+        "expected_revision": accepted["summary_revision"],
+        "expected_turn_count": accepted["turn_count"],
+        "facts": accepted["draft"]["facts"],
+        "preferences": {"factors": accepted["draft"]["preference_draft"]["factors"]},
+    })
+    assert response.status_code == 200, response.text
+    confirmed = response.json()["confirmed_preferences"]["factors"]
+    assert [(item["key"], item["value"], item["subjective"])
+            for item in confirmed] == [("other", "學校排名好一點", True)]
+    assert confirmed[0]["confirmed"] is True
+
+
+def test_remove_one_other_factor_keeps_the_other(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="review")
+    state.draft.preference_draft.factors = [
+        PreferenceFactor(key="other", value="學校排名好一點", evidence="排名好一點"),
+        PreferenceFactor(key="other", value="社團活躍", evidence="社團活躍"),
+    ]
+    store.create_advisor_state(session_id, state.model_dump(mode="json"))
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    item_id = body["draft"]["preference_draft"]["factors"][0]["item_id"]
+    response = client.request("DELETE", f"/api/sessions/{session_id}/advisor/preferences/items/{item_id}",
+        json={"expected_revision": body["summary_revision"],
+              "expected_turn_count": body["turn_count"]})
+    assert response.status_code == 200, response.text
+    factors = response.json()["draft"]["preference_draft"]["factors"]
+    assert [factor["value"] for factor in factors] == ["社團活躍"]
+
+
+def test_revise_one_other_factor_preserves_another(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="review")
+    state.draft.preference_draft.factors = [
+        PreferenceFactor(key="other", value="排名好一點", evidence="排名好一點"),
+        PreferenceFactor(key="other", value="社團活躍", evidence="社團活躍"),
+    ]
+    store.create_advisor_state(session_id, state.model_dump(mode="json"))
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    item_id = body["draft"]["preference_draft"]["factors"][0]["item_id"]
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [{
+            "key": "other", "value": "世界排名 500 名內", "evidence": "世界排名 500 名內",
+        }], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={
+        "answer": "世界排名 500 名內", "revise_field": "preferences",
+        "revise_preference_id": item_id,
+    })
+    assert response.status_code == 200, response.text
+    factors = response.json()["draft"]["preference_draft"]["factors"]
+    assert [factor["value"] for factor in factors] == ["社團活躍", "世界排名 500 名內"]
+
+
+def test_agent_links_clarification_to_pending_item_and_resolves_it(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="請釐清排名", pending_field="preferences")
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    store.create_advisor_state(session_id, raw)
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    pending_id = body["draft"]["preference_draft"]["pending_items"][0]["id"]
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [{
+            "key": "other", "value": "世界排名 500 名內", "evidence": "世界排名 500 名內",
+        }], "clarified_preference_id": pending_id,
+        "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "世界排名 500 名內"})
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert draft["pending_items"] == []
+    assert [factor["value"] for factor in draft["factors"]] == ["世界排名 500 名內"]
+    assert len(agent.seen_drafts) == 1
+
+
+def test_old_session_rebuilds_latest_unresolved_clarification_from_redacted_history(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="還有其他偏好嗎？", pending_field="preferences",
+                         history=[
+                             AdvisorTurnHistory(question="有哪些偏好？", redacted_answer="學校排名好一點",
+                                                field="preferences"),
+                             AdvisorTurnHistory(question="排名好一點是什麼意思？",
+                                                redacted_answer="世界排名 500 名內，生活費不要太高",
+                                                field="preferences"),
+                         ])
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    state.draft.preference_draft.factors = [
+        PreferenceFactor(key="budget", value="生活費不要太高", evidence="生活費不要太高")
+    ]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    raw["draft"]["preference_draft"].pop("active_pending_id")
+    store.create_advisor_state(session_id, raw)
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
+    assert response.status_code == 200, response.text
+    item = response.json()["draft"]["preference_draft"]["pending_items"][0]
+    assert item["original_text"] == "學校排名好一點"
+    assert item["latest_text"] == "世界排名 500 名內"
+    assert "世界排名 500 名內" in response.json()["question"]
+
+
+def test_old_session_repeated_original_phrase_still_recovers_new_clarification(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="請釐清", pending_field="preferences",
+                         history=[
+                             AdvisorTurnHistory(question="有哪些偏好？", redacted_answer="學校排名好一點",
+                                                field="preferences"),
+                             AdvisorTurnHistory(question="什麼意思？",
+                                                redacted_answer="學校排名好一點，世界排名 500 名內",
+                                                field="preferences"),
+                         ])
+    state.draft.preference_draft.unresolved = ["學校排名好一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    raw["draft"]["preference_draft"].pop("active_pending_id")
+    store.create_advisor_state(session_id, raw)
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={})
+    assert response.status_code == 200, response.text
+    items = response.json()["draft"]["preference_draft"]["pending_items"]
+    assert len(items) == 1
+    assert items[0]["latest_text"] == "世界排名 500 名內"
+
+
+def test_agent_gets_one_repair_chance_for_uncovered_preference_clause(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.extend([
+        {"question": None, "question_field": None, "complete": True,
+         "fact_updates": {}, "preference_factors": [
+             {"key": "budget", "value": "生活費不要太高", "evidence": "生活費不要太高"}],
+         "unresolved": [], "tool_call_count": 1},
+        {"question": None, "question_field": None, "complete": True,
+         "fact_updates": {}, "preference_factors": [
+             {"key": "other", "value": "世界排名 500 名內", "evidence": "世界排名 500 名內"},
+             {"key": "budget", "value": "生活費不要太高", "evidence": "生活費不要太高"}],
+         "unresolved": [], "tool_call_count": 1},
+    ])
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "世界排名 500 名內，生活費不要太高"})
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert [item["key"] for item in draft["factors"]] == ["budget", "other"]
+    assert draft["pending_items"] == []
+    assert len(agent.seen_drafts) == 2
+
+
+def test_conjoined_answer_keeps_uncovered_wish_with_saved_factor(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [
+            {"key": "budget", "value": "生活費低", "evidence": "生活費低"}],
+        "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "希望學校排名好一點且生活費低"})
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert [item["value"] for item in draft["factors"]] == ["生活費低"]
+    assert [item["latest_text"] for item in draft["pending_items"]] == ["希望學校排名好一點"]
+
+
+def test_english_mixed_answer_does_not_drop_unclassified_clause(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [
+            {"key": "budget", "value": "low living costs", "evidence": "low living costs"}],
+        "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "better world ranking and low living costs"})
+    assert response.status_code == 200, response.text
+    assert [item["latest_text"] for item in response.json()["draft"]["preference_draft"]["pending_items"]] == ["better world ranking"]
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ("我有預算限制", "我有預算限制"),
+    ("Ray Lee 希望學校排名好一點", "希望學校排名好一點"),
+])
+def test_unclassified_wish_survives_broad_fact_words_and_pii_mask(advisor_client, answer, expected):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns", json={"answer": answer})
+    assert response.status_code == 200, response.text
+    assert [item["latest_text"] for item in response.json()["draft"]["preference_draft"]["pending_items"]] == [expected]
+
+
+def test_agent_cannot_supply_unredacted_original_text_or_item_id(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [{
+            "key": "regional_travel", "value": "附近國家", "evidence": "附近國家",
+            "original_text": "Ray Lee", "item_id": "forged",
+        }], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "Ray Lee 想去附近國家"})
+    assert response.status_code == 200, response.text
+    factor = response.json()["draft"]["preference_draft"]["factors"][0]
+    assert factor["original_text"] == "想去附近國家"
+    assert factor["item_id"] != "forged"
+
+
+def test_explicitly_unimportant_rank_is_not_saved_as_a_preference(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    store.create_advisor_state(session_id, AdvisorState(
+        intake_mode="structured_preferences", phase="intake",
+        pending_question="有哪些偏好？", pending_field="preferences",
+    ).model_dump(mode="json"))
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [{
+            "key": "other", "value": "排名", "evidence": "不在意排名", "negated": True,
+        }], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "我不在意排名"})
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert draft["factors"] == []
+    assert draft["pending_items"] == []
+
+
+def test_focusing_second_pending_preference_keeps_follow_up_on_that_item(advisor_client):
+    client, store, session_id, _, agent = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="intake",
+                         pending_question="請釐清第一項", pending_field="preferences")
+    state.draft.preference_draft.unresolved = ["排名好一點", "社團活躍一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    store.create_advisor_state(session_id, raw)
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    second_id = body["draft"]["preference_draft"]["pending_items"][1]["id"]
+    focused = client.post(
+        f"/api/sessions/{session_id}/advisor/preferences/pending/{second_id}/clarify",
+        json={"expected_revision": body["summary_revision"],
+              "expected_turn_count": body["turn_count"]},
+    )
+    assert focused.status_code == 200, focused.text
+    agent.proposals.append({
+        "question": None, "question_field": None, "complete": True,
+        "fact_updates": {}, "preference_factors": [], "unresolved": [], "tool_call_count": 1,
+    })
+    response = client.post(f"/api/sessions/{session_id}/advisor/turns",
+                           json={"answer": "希望每週都有社團活動"})
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]["preference_draft"]
+    assert draft["pending_items"][0]["latest_text"] == "排名好一點"
+    assert draft["pending_items"][1]["latest_text"] == "希望每週都有社團活動"
+    assert draft["active_pending_id"] == second_id
+    assert "希望每週都有社團活動" in response.json()["question"]
+
+
+def test_focus_pending_from_review_reopens_preference_question(advisor_client):
+    client, store, session_id, _, _ = advisor_client
+    state = AdvisorState(intake_mode="structured_preferences", phase="review")
+    state.draft.preference_draft.unresolved = ["排名好一點"]
+    raw = state.model_dump(mode="json")
+    raw["draft"]["preference_draft"].pop("pending_items")
+    store.create_advisor_state(session_id, raw)
+    body = client.post(f"/api/sessions/{session_id}/advisor/turns", json={}).json()
+    item_id = body["draft"]["preference_draft"]["pending_items"][0]["id"]
+    response = client.post(
+        f"/api/sessions/{session_id}/advisor/preferences/pending/{item_id}/clarify",
+        json={"expected_revision": body["summary_revision"],
+              "expected_turn_count": body["turn_count"]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["phase"] == "intake"
+    assert response.json()["question_field"] == "preferences"
+    assert "排名好一點" in response.json()["question"]
 
 
 def test_preference_draft_preserves_the_original_phrase_for_review(advisor_client):
@@ -3624,11 +4137,14 @@ def test_foundry_adapter_uses_one_function_proposal_and_deletes_conversation(
     assert properties["fact_updates"]["additionalProperties"] is False
     preference_item = properties["preference_factors"]["items"]
     assert set(preference_item["properties"]) == {
-        "key", "value", "evidence", "negated", "confidence",
+        "key", "value", "evidence", "negated", "confidence", "subjective",
     }
+    assert "pending_preference_quotes" in properties
+    assert "non_preference_quotes" in properties
+    assert "clarified_preference_id" in properties
     assert set(preference_item["properties"]["key"]["enum"]) == {
         "destination", "regional_travel", "budget", "course_interest",
-        "lifestyle", "transport", "other",
+            "lifestyle", "transport", "climate", "other",
     }
     assert set(preference_item["required"]) == {"key", "value", "evidence"}
     first_response = next(

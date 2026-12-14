@@ -20,6 +20,9 @@ function detail(schoolId = 'school-1', overrides: Record<string, unknown> = {}) 
   return {
     school_id: schoolId, school_name: schoolId === 'school-1' ? '哥白尼大學' : '第二所大學',
     country: 'Poland', city: 'Toruń', region: null,
+    monthly_living_total: { city: 'Toruń', origin: 'unavailable', lower: null, upper: null,
+      currency: null, source_id: null, source_title: null, source_url: null,
+      source_excerpt: null, source_excerpt_zh_hant: null, document_year: null, note: '尚無可核對的城市每月總額。' },
     detail_summary: { status: 'ready', fingerprint: 'summary-1', sections: { overview: { text: '哥白尼大學位於托倫。', fact_ids: [overview.id] } }, missing_fields: [] },
     programs: [{ candidate_id: 'program-1', program: '秋季交換', quota: '2', language: 'English B2', notes: '',
       home_status: 'unknown', home_issues: ['home_rules_missing'], home_checks: [], supplemental_prompts: [], administrative_todos: [],
@@ -61,8 +64,8 @@ function mockApi(details: Record<string, ReturnType<typeof detail>>, histories: 
       topics: { programs: { status: 'available', summary: '秋季交換', reason: null, source_ids: [] },
         courses: { status: 'missing', summary: null, reason: '尚無可核對的課程資料。', source_ids: [] },
         housing: { status: 'missing', summary: null, reason: '尚無可核對的住宿資料。', source_ids: [] },
-        living_cost: { status: 'reference', summary: '部分價格', reason: '尚無完整月費', source_ids: item.sources.length ? [item.sources[0].source_id] : [],
-          partial_prices: item.sources.length ? [{ fact_id: 'price', item: '餐飲', currency: 'PLN', amount: '100', period: '月', source_id: item.sources[0].source_id }] : [] },
+        living_cost: { status: 'missing', summary: null, reason: '尚無完整月費', source_ids: [],
+          monthly_living_total: item.monthly_living_total },
         transport: { status: 'missing', summary: null, reason: '尚無可核對的交通資料。', source_ids: [] },
         support_services: { status: 'missing', summary: null, reason: '尚無可核對的學生支援資料。', source_ids: [] } },
     })) })
@@ -91,7 +94,10 @@ function comparisonRow(schoolId: string, status: SchoolDetailResearchProgress['s
       courses: { status: 'available', summary: 'Private course detail', reason: null, source_ids: ['private-source'] },
       housing: { status: 'missing', summary: null, reason: '尚無住宿資料', source_ids: [] },
       living_cost: { status: 'available', summary: 'EUR 900–1200／月', reason: null, source_ids: ['private-source'],
-        monthly_budget: { status: 'comparable', currency: 'EUR', lower: '900', upper: '1200', reason: 'school estimate', source_id: 'private-source', document_year: null } },
+        monthly_living_total: { city: 'Lille', origin: 'source', lower: '900', upper: '1200', currency: 'EUR',
+          source_id: 'private-source', source_title: 'City budget', source_url: 'https://example.edu/city',
+          source_excerpt: 'Lille students spend EUR 900–1200 per month including rent.', source_excerpt_zh_hant: null,
+          document_year: '2026', note: '已核對城市月總額。' } },
     },
   }
 }
@@ -176,7 +182,7 @@ it('keeps unfinished comparison rows as status only, including rows not yet retu
 
   const table = screen.getByRole('table')
   expect(within(table).getAllByRole('columnheader').map((item) => item.textContent)).toEqual([
-    '學校', '資格摘要', '課程', '住宿', '完整月預算', '交通', '學生支援',
+    '學校', '資格摘要', '課程', '住宿', '城市月生活費總額', '交通', '學生支援',
   ])
   expect(within(table).getAllByRole('row')).toHaveLength(6)
   expect(within(table).getByRole('row', { name: /finished-school/ }).textContent).toContain('Private course detail')
@@ -199,7 +205,7 @@ it('shows the completed parts of a partial comparison row', () => {
   expect(row.textContent).toContain('Private course detail')
   expect(row.textContent).toContain('尚無摘要')
   expect(row.querySelectorAll('th, td')).toHaveLength(7)
-  expect(within(row).queryByRole('link')).toBeNull()
+  expect(within(row).getByRole('link', { name: 'City budget' })).toBeTruthy()
   expect(row.textContent).not.toContain('已有資料')
   expect(row.textContent).not.toContain('部分價格')
   expect(row.textContent).not.toContain('相對指標')
@@ -389,7 +395,8 @@ it('lists actual missing research topics for a partially completed school', asyn
 
 it('reuses the current Step 4 Chinese introduction and monthly estimate in Step 5', async () => {
   const overview = fact('overview', 'The university is an international research institution.')
-  mockApi({ 'school-1': detail('school-1', { facts: [overview], overview: [overview], detail_summary: null }) }, {}, {
+  const monthly_living_total = { ...detail().monthly_living_total, origin: 'ai_estimate', lower: '1800', upper: '2800', currency: 'CAD', note: 'AI 推估。' }
+  mockApi({ 'school-1': detail('school-1', { facts: [overview], overview: [overview], detail_summary: null, monthly_living_total }) }, {}, {
     rankingSchools: [{ school_id: 'school-1', summary: { status: 'ready', sentences: [
       { text: '這所大學重視國際研究合作。', fact_ids: [overview.id] },
     ] }, preference_matches: [{ preference_id: 'cost', key: 'lifestyle', value: '生活費低一點',
@@ -400,9 +407,9 @@ it('reuses the current Step 4 Chinese introduction and monthly estimate in Step 
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   expect((await screen.findByRole('region', { name: '學校介紹' })).textContent).toContain('這所大學重視國際研究合作')
   expect(screen.getByRole('region', { name: '生活費' }).textContent).toContain('CAD 1800–2800')
-  expect(screen.getByRole('region', { name: '生活費' }).textContent).toContain('模型預估')
+  expect(screen.getByRole('region', { name: '生活費' }).textContent).toContain('AI 推估')
   expect(screen.getByRole('region', { name: '已選學校比較表，手機可左右捲動' }).textContent).toContain('CAD 1800–2800')
-  expect(screen.getByRole('region', { name: '偏好預估' }).textContent).toContain('生活費低一點')
+  expect(screen.queryByRole('region', { name: '偏好預估' })).toBeNull()
 })
 
 it('removes the stale-source warning and keeps source text in the footer', async () => {
@@ -424,7 +431,8 @@ it('does not treat a Chinese label attached to English source text as a Chinese 
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const topic = await screen.findByRole('region', { name: '課程' })
   expect(topic.textContent).toContain('已找到課程來源，中文說明暫時未完成')
-  expect(topic.textContent).not.toContain('English faculty catalogue')
+  expect(topic.textContent).toContain('English faculty catalogue')
+  expect(topic.textContent).toContain('同主題來源英文原句')
 })
 
 it('does not reuse a Step 4 estimate from a different selection version', async () => {
@@ -446,7 +454,7 @@ it('batch starts selected schools, shows a single home notice and a footer sourc
   expect(screen.getAllByText(/本校資格待核對：缺少本校甄選公告/)).toHaveLength(1)
   expect(screen.getByText(/申請者所屬大學/)).toBeTruthy()
   expect(screen.getByRole('region', { name: '交換方案' }).textContent).not.toContain('待補本校甄選公告')
-  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')).toBeNull()
+  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')?.getAttribute('href')).toBe(source.url)
   expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('University official page')
   expect(screen.getByRole('region', { name: /研究 Agent 對話/ }).compareDocumentPosition(screen.getByRole('region', { name: '資料來源' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(calls.filter((call) => call.url.endsWith('/research-batch'))).toHaveLength(1)
@@ -464,11 +472,11 @@ it('keeps source text in the footer and shows Chinese status when no topic summa
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const topic = await screen.findByRole('region', { name: '學校介紹' })
   expect(topic.textContent).toContain('已找到學校介紹來源，中文說明暫時未完成')
-  expect(topic.textContent).not.toContain('This university offers')
+  expect(topic.textContent).toContain('This university offers')
   expect(within(screen.getByRole('region', { name: '資料來源' })).getByText(/This university offers a broad range/)).toBeTruthy()
 })
 
-it('shows the program summary and keeps its source only in the footer', async () => {
+it('shows the program summary with its expandable source', async () => {
   const programs = fact('programs', 'Minimum B1 French, B2 recommended.', { id: 'program-fact', source_id: 'home-row:document-1:4', source_type: 'school_material' })
   const current = detail('school-1', {
     facts: [fact('overview', '哥白尼大學。'), programs],
@@ -482,8 +490,8 @@ it('shows the program summary and keeps its source only in the footer', async ()
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const section = await screen.findByRole('region', { name: '交換方案' })
   expect(section.textContent).toContain('交換方案的法語條件至少為 B1')
-  expect(section.textContent).not.toContain('Minimum of B1 level of French')
-  expect(section.querySelector('a')).toBeNull()
+  expect(section.textContent).toContain('Minimum B1 French')
+  expect(section.textContent).toContain('查看英文原句與來源')
   expect(section.querySelector('.school-topic-originals')).toBeNull()
   expect(screen.getByRole('region', { name: '資料來源' }).textContent).toContain('Minimum of B1 level of French, B2 and above recommended.')
 })
@@ -504,8 +512,8 @@ it('shows LLM summaries based on topic facts even when citation IDs do not map',
 
   expect((await screen.findByRole('region', { name: '學校介紹' })).textContent).toContain(text)
   expect(screen.getByRole('region', { name: '交換方案' }).textContent).toContain(text)
-  expect(screen.getByRole('region', { name: '學校介紹' }).querySelector('a')).toBeNull()
-  expect(screen.getByRole('region', { name: '交換方案' }).querySelector('a')).toBeNull()
+  expect(screen.getByRole('region', { name: '學校介紹' }).textContent).toContain('同主題來源英文原句')
+  expect(screen.getByRole('region', { name: '交換方案' }).textContent).toContain('同主題來源英文原句')
 })
 
 it('collects linked uploads and deduplicated conversation citations in the footer', async () => {
@@ -526,8 +534,8 @@ it('collects linked uploads and deduplicated conversation citations in the foote
   const log = await screen.findByRole('log')
   expect(within(log).queryByRole('link')).toBeNull()
   expect(log.textContent).not.toMatch(/\[\d+\]/)
-  expect(log.textContent).not.toContain('Chat source title')
-  expect(log.textContent).not.toContain('Citation without source ID')
+  expect(log.textContent).toContain('Chat source title')
+  expect(log.textContent).toContain('Citation without source ID')
 
   expect(screen.queryByRole('region', { name: '已對應的上傳學校資料' })).toBeNull()
   expect(screen.getByText(/來源資料與原文集中在頁尾/)).toBeTruthy()
@@ -555,21 +563,19 @@ it('preserves bracketed numbers in user messages while hiding assistant citation
   expect(log.textContent).not.toContain('B2 [1]')
 })
 
-it('shows incomplete Toruń price and explains why it cannot be compared', async () => {
+it('does not show an incomplete city price as a monthly total', async () => {
   const price = fact('living_cost', 'zł1,931.52 without rent', { id: 'price-1', source_id: 'city-source', source_type: 'city_web', source_title: 'Toruń prices', source_url: 'https://prices.example.org/torun', school_id: 'city:POL:torun', status: 'stale' })
   const costs = [{ ...price, monthly_range: null, estimate: null, unknown_reason: '不含房租，不能合計為完整月生活費。' }]
   mockApi({ 'school-1': detail('school-1', { facts: [fact('overview', '哥白尼大學。'), price], living_cost: costs,
     sources: [source, { source_id: 'city-source', source_type: 'city_web', title: 'Toruń prices', url: 'https://prices.example.org/torun', observed_at: '2026-11-17' }] }) })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const living = await screen.findByRole('region', { name: '生活費' })
-  expect(living.textContent).toContain('尚無可比較的完整月生活費')
-  expect(living.textContent).toContain('zł1,931.52 without rent')
-  expect(living.textContent).toContain('不含房租')
-  expect(living.textContent).toContain('資料年度未明')
-  expect(living.textContent).toContain('不參與預算排名')
+  expect(living.textContent).toContain('尚無可核對的城市每月總額')
+  expect(living.textContent).not.toContain('1,931.52')
+  expect(living.textContent).not.toContain('不含房租')
 })
 
-it('shows structured prices and a relative index without dumping long prose into cost section', async () => {
+it('hides price items and relative index when no city monthly total exists', async () => {
   const prose = fact('living_cost', 'Insurance and gym activities are arranged by the student. '.repeat(20), { id: 'prose' })
   mockApi({ 'school-1': detail('school-1', { facts: [prose], living_cost: [{ ...prose, monthly_range: null, unknown_reason: '資料不足' }],
     school_cost: { monthly_budget: null, partial_prices: [{ fact_id: 'price', item: '不含房租的生活費', currency: 'PLN', amount: '1931.52', period: '月', source_id: 'city-source' }],
@@ -580,27 +586,32 @@ it('shows structured prices and a relative index without dumping long prose into
   }) })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const living = await screen.findByRole('region', { name: '生活費' })
-  expect(living.textContent).toContain('PLN 1931.52')
-  expect(living.textContent).toContain('相對消費指標 42.5')
+  expect(living.textContent).toContain('尚無可核對的城市每月總額')
+  expect(living.textContent).not.toContain('PLN 1931.52')
+  expect(living.textContent).not.toContain('相對消費指標 42.5')
   expect(living.textContent).not.toContain('Insurance and gym activities')
   expect(living.querySelector('a')).toBeNull()
 
   const footer = screen.getByRole('region', { name: '資料來源' })
-  expect(footer.textContent).toContain('fixture 生活成本指標')
-  expect(footer.textContent).toContain('查閱日期：2026-11-17')
-  expect([...footer.querySelectorAll('a')].some((link) => link.href === 'https://licensed.example.org/torun')).toBe(true)
+  expect(footer.textContent).not.toContain('fixture 生活成本指標')
+  expect(footer.textContent).not.toContain('Insurance and gym activities')
+  expect([...footer.querySelectorAll('a')].some((link) => link.href === 'https://licensed.example.org/torun')).toBe(false)
 })
 
-it('keeps cross-currency budget comparison unknown when the exchange rate is missing', async () => {
+it('shows a sourced city monthly total in its original currency without an exchange rate', async () => {
   const price = fact('living_cost', 'PLN 2500 per month')
   const cost = { ...price, monthly_range: { currency: 'PLN', lower: '2500', upper: '2500',
     lower_twd: null, upper_twd: null, source_scope: 'school' },
   estimate: { status: 'unknown', unknown_reason: '匯率日期不明。' }, unknown_reason: null }
-  mockApi({ 'school-1': detail('school-1', { facts: [price], living_cost: [cost] }) })
+  const total = { ...detail().monthly_living_total, origin: 'source', lower: '2500', upper: '2500', currency: 'PLN',
+    source_id: 'city-source', source_title: 'Student budget', source_url: 'https://city.example.org/budget',
+    source_excerpt: 'Toruń student living costs including rent are PLN 2500 per month.' }
+  mockApi({ 'school-1': detail('school-1', { facts: [price], living_cost: [cost], monthly_living_total: total }) })
   render(<SchoolDetail sessionId="session-1" schoolId="school-1" onBackToRanking={vi.fn()} />)
   const living = await screen.findByRole('region', { name: '生活費' })
-  expect(living.textContent).toContain('完整月費（原幣）：PLN 2500–2500／月')
-  expect(living.textContent).toContain('跨幣別預算比較仍未知：匯率日期不明')
+  expect(living.textContent).toContain('PLN 2500／月')
+  expect(living.textContent).toContain('來源資料')
+  expect(living.textContent).not.toContain('匯率')
 })
 
 it('keeps school conversation history separate when switching schools', async () => {
@@ -631,7 +642,7 @@ it('puts a concise seven-column comparison before details without inline source 
   expect(within(table).getAllByRole('row')).toHaveLength(3)
   expect(within(table).getByRole('columnheader', { name: '住宿' })).toBeTruthy()
   expect(within(table).getAllByRole('columnheader').map((item) => item.textContent)).toEqual([
-    '學校', '資格摘要', '課程', '住宿', '完整月預算', '交通', '學生支援',
+    '學校', '資格摘要', '課程', '住宿', '城市月生活費總額', '交通', '學生支援',
   ])
   expect(screen.getByRole('region', { name: '已選學校比較表，手機可左右捲動' }).getAttribute('tabindex')).toBe('0')
   expect(table.compareDocumentPosition(screen.getByRole('heading', { name: '哥白尼大學', level: 2 })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -643,7 +654,7 @@ it('puts a concise seven-column comparison before details without inline source 
   await userEvent.keyboard(' ')
   expect(onSelect).toHaveBeenCalledTimes(2)
   expect(within(secondRow).queryByRole('link')).toBeNull()
-  expect(screen.getByText('依主題整理學校資訊；來源與原文集中在頁尾。')).toBeTruthy()
+  expect(screen.getByText('依主題整理學校資訊；中文說明旁可展開英文原句與來源。')).toBeTruthy()
 })
 
 it('shows each missing topic plainly without exposing internal source errors', async () => {
